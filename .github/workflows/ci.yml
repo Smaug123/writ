@@ -30,8 +30,6 @@ jobs:
 
     - name: Install Nix
       uses: DeterminateSystems/nix-installer-action@ab0a9732c6464e5bb81efb82a2103c7d98f0946f
-    - name: Enable Nix cache
-      uses: DeterminateSystems/magic-nix-cache-action@b8276522d77f21bf19d3574e5bc99186a6c7aa6c
 
     # rust-cache computes its key from `rustc -vV` and `Cargo.lock`, so the
     # devshell's toolchain has to be on PATH for the step itself. The cargo
@@ -96,19 +94,12 @@ jobs:
 
     - name: Install Nix
       uses: DeterminateSystems/nix-installer-action@ab0a9732c6464e5bb81efb82a2103c7d98f0946f
-    - name: Enable Nix cache
-      uses: DeterminateSystems/magic-nix-cache-action@b8276522d77f21bf19d3574e5bc99186a6c7aa6c
 
-    # With the token the action's post step pushes every store path this job
-    # built, so the next run whose sources hash the same fetches the result
-    # instead of rebuilding it. Without the token the cache was pull-only, and
-    # nothing had ever been pushed for x86_64-linux, so every run rebuilt from
-    # scratch.
     - name: Use Cachix
-      uses: cachix/cachix-action@ad2ddac53f961de1989924296a1f236fcfbaa4fc # v15
+      uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866 # v17
       with:
         name: ${{ env.CACHIX_CACHE }}
-        authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+        skipPush: true
 
     - name: Build Nix package
       run: |
@@ -132,14 +123,15 @@ jobs:
 
     - name: Install Nix
       uses: DeterminateSystems/nix-installer-action@ab0a9732c6464e5bb81efb82a2103c7d98f0946f
-    - name: Enable Nix cache
-      uses: DeterminateSystems/magic-nix-cache-action@b8276522d77f21bf19d3574e5bc99186a6c7aa6c
 
     - name: Use Cachix
-      uses: cachix/cachix-action@ad2ddac53f961de1989924296a1f236fcfbaa4fc # v15
+      uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866 # v17
       with:
         name: ${{ env.CACHIX_CACHE }}
         authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+
+    - name: Populate Cachix for the package and guest image on main
+      run: nix build --no-link --print-build-logs .#packages.x86_64-linux.default .#agent-vm-guest-image-x86_64-linux
 
     - name: Run the test suite under Nix
       run: |
@@ -162,19 +154,12 @@ jobs:
 
     - name: Install Nix
       uses: DeterminateSystems/nix-installer-action@ab0a9732c6464e5bb81efb82a2103c7d98f0946f
-    - name: Enable Nix cache
-      uses: DeterminateSystems/magic-nix-cache-action@b8276522d77f21bf19d3574e5bc99186a6c7aa6c
 
-    # With the token the action's post step pushes every store path this job
-    # built, so the next run whose sources hash the same fetches the result
-    # instead of rebuilding it. Without the token the cache was pull-only, and
-    # nothing had ever been pushed for x86_64-linux, so every run rebuilt from
-    # scratch.
     - name: Use Cachix
-      uses: cachix/cachix-action@ad2ddac53f961de1989924296a1f236fcfbaa4fc # v15
+      uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866 # v17
       with:
         name: ${{ env.CACHIX_CACHE }}
-        authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+        skipPush: true
 
     - name: Build the guest image
       run: |
