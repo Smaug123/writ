@@ -4,6 +4,83 @@
 use super::test_support::*;
 use super::*;
 use crate::git_push_trailers::{TrailerKey, TrailerValue};
+use proptest::prelude::*;
+
+/// The trailers that Git finds in a message.
+fn git_trailers(git: &Path, dir: &Path, message: &str) -> Vec<String> {
+    let file = dir.join("message");
+    std::fs::write(&file, message).unwrap();
+    let args = [
+        "interpret-trailers",
+        "--parse",
+        "--no-divider",
+        file.to_str().unwrap(),
+    ];
+    git_stdout(git, dir, &args)
+        .lines()
+        .map(String::from)
+        .collect()
+}
+
+fn arb_line() -> impl Strategy<Value = &'static str> {
+    prop::sample::select(vec![
+        "",
+        "",
+        " ",
+        "\r",
+        "subject",
+        "Some prose.",
+        "feat: a subject",
+        "Signed-off-by: A <a@example.invalid>",
+        "signed-off-by: A <a@example.invalid>\r",
+        "Reviewed-by:\tB",
+        "Refs:1",
+        "Key : spaced",
+        "-dash: x",
+        "2nd: x",
+        ": no key",
+        "two words: x",
+        "  an indented line",
+        "\tanother",
+        "(cherry picked from commit 0123)",
+        "# a comment",
+        "\u{c}",
+        "Conflicts:",
+        "\tpath/to/file",
+        "  Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>",
+        "Co-authored-by: Claude Opus 5.6 <noreply@anthropic.com>",
+    ])
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    /// After we add trailers, Git finds every trailer that it found before,
+    /// followed by the ones that we added.
+    #[test]
+    fn git_finds_the_old_trailers_and_the_new_ones(
+        lines in prop::collection::vec(arb_line(), 1..10),
+        end in prop::sample::select(vec!["", "\n", "\n\n"]),
+    ) {
+        let (_dir, repo, git) = init_test_repo();
+        let message = lines.join("\n") + end;
+        prop_assume!(!message.trim_matches('\n').is_empty());
+        let credit = "Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>";
+        let trailers = [("Co-Authored-By", "Claude Opus 5.6 <noreply@anthropic.com>"), ("Via", "writ")]
+            .map(|(key, value)| TrailerSource::Fixed {
+                key: TrailerKey::new(key).unwrap(),
+                value: TrailerValue::new(value).unwrap(),
+            });
+
+        let mut expected = git_trailers(&git, &repo, &message);
+        if !expected.iter().any(|have| have.eq_ignore_ascii_case(credit)) {
+            expected.push(credit.into());
+        }
+        expected.push("Via: writ".into());
+        let rendered = render_replay_message(&message, &trailers, &sample_object_id('a'));
+        prop_assert_eq!(git_trailers(&git, &repo, &rendered), expected, "{:?}", rendered);
+    }
+}
 
 #[test]
 fn render_message_returns_original_when_no_trailers() {
@@ -130,4 +207,33 @@ fn trailer_block_detection_rejects_mixed_paragraph() {
     assert!(!message_ends_with_trailer_block(
         "subject\n\nCo-authored-by: Alice <a@x>\nand some prose here\n",
     ));
+}
+
+/// If the agent has already credited itself, don't add the same trailer again,
+/// even if it used different capital letters. A similar line in the body of the
+/// message isn't a trailer.
+#[test]
+fn a_trailer_the_message_already_has_is_not_repeated() {
+    let trailer = TrailerSource::Fixed {
+        key: TrailerKey::new("Co-Authored-By").unwrap(),
+        value: TrailerValue::new("Claude Opus 5.6 <noreply@anthropic.com>").unwrap(),
+    };
+    let sha = sample_object_id('a');
+    let render = |message: &str| render_message(message, std::slice::from_ref(&trailer), &sha);
+
+    let credited = "subject\n\nCo-authored-by: Claude Opus 5.6 <noreply@anthropic.com>\n";
+    assert_eq!(render(credited), credited);
+
+    let other = "subject\n\nCo-authored-by: Claude Haiku 5.5 <noreply@anthropic.com>\n";
+    assert_eq!(
+        render(other),
+        format!("{other}Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\n"),
+    );
+
+    let prose =
+        "subject\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nsays the body\n";
+    assert_eq!(
+        render(prose),
+        format!("{prose}\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\n"),
+    );
 }

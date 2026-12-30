@@ -17,6 +17,7 @@ use crate::audit::UncertainAttempt;
 use crate::clean_git::{
     self, CleanGitEnv, CleanGitError, CleanGitInvocation, SMALL_STDOUT_CAP, clean_git_config_env,
 };
+use crate::commit_publisher::PublishAs;
 use crate::core::{ApproveAttemptId, RepoRef};
 use crate::git_push_objects_cat_file::{CatFileObjectSource, OpenError};
 use crate::git_push_promote::{
@@ -29,7 +30,6 @@ use crate::git_push_walker::{
     plan_fast_forward_via_rev_list,
 };
 use crate::github_git_db::{BranchState, GitDataClient, GitDataError, GitDataHttp};
-use crate::signing::WritSigningKey;
 use crate::vm_git::{GitBranchName, GitCloneRepo, GitObjectId};
 use crate::vm_git_bundle::GitSecretValue;
 
@@ -189,12 +189,12 @@ impl PreparedApprove {
     }
 }
 
-/// Prepare a staged bundle for publication using this attempt’s token and
-/// signing key. `lease` says what the branch must look like on GitHub: at a
-/// particular commit, or absent. The bundle must build on that commit. For a
-/// new branch, it must build on a commit that is already on GitHub. Return a
-/// [`PreparedApprove`] for the caller to commit after recording the attempt as
-/// `Uncertain`.
+/// Prepare a staged bundle for publication using this attempt’s token.
+/// `publish_as` is the committer and signing key for the new commits. `lease`
+/// says what the branch must look like on GitHub: at a particular commit, or
+/// absent. The bundle must build on that commit. For a new branch, it must
+/// build on a commit that is already on GitHub. Return a [`PreparedApprove`]
+/// for the caller to commit after recording the attempt as `Uncertain`.
 ///
 /// The temporary repository is cleaned up separately on success. Cleanup errors
 /// are logged and do not change the result.
@@ -209,7 +209,7 @@ pub async fn prepare_approve(
     lease: &BranchState,
     bundle_tip: &GitObjectId,
     bundle_bytes: &[u8],
-    signing_key: &WritSigningKey,
+    publish_as: PublishAs<'_>,
     trailers: &[TrailerSource],
     attempt_id: ApproveAttemptId,
 ) -> Result<PreparedApprove, RunApproveError> {
@@ -235,7 +235,7 @@ pub async fn prepare_approve(
         repo.as_repo_ref(),
         branch,
         bundle_tip,
-        signing_key,
+        publish_as,
         trailers,
         attempt_id,
     )
@@ -284,7 +284,7 @@ pub async fn prepare_approve_with_staging_repo(
     repo: &RepoRef,
     branch: &GitBranchName,
     bundle_tip: &GitObjectId,
-    signing_key: &WritSigningKey,
+    publish_as: PublishAs<'_>,
     trailers: &[TrailerSource],
     attempt_id: ApproveAttemptId,
 ) -> Result<PreparedApprove, RunApproveError> {
@@ -344,7 +344,7 @@ pub async fn prepare_approve_with_staging_repo(
         &source,
         plan,
         trailers,
-        Some(signing_key),
+        Some(publish_as),
     )
     .await;
     // Unconditional: on the error paths the walker may still have

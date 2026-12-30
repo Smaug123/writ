@@ -18,7 +18,7 @@
 
 use std::path::PathBuf;
 
-use super::test_support::{InMemorySecretStore, open_session};
+use super::test_support::{InMemorySecretStore, open_session, sample_committer};
 use super::*;
 use crate::audit::{GitPushApproveAttemptOutcome, GitPushApproveAttemptState, GitPushResolution};
 use crate::core::AgentKind;
@@ -262,7 +262,10 @@ fn build_state(
     state.staging_store = Some(Arc::new(
         GitPushStagingStore::open(staging_path.to_path_buf()).expect("staging store opens"),
     ));
-    state.signing_key = Some(WritSigningKey::from_openssh_pem(SIGNING_PEM).unwrap());
+    state.commit_publisher = Some(Arc::new(CommitPublisher {
+        committer: sample_committer(),
+        signing_key: WritSigningKey::from_openssh_pem(SIGNING_PEM).unwrap(),
+    }));
     state.promote_runtime = Some(Arc::new(promote_runtime));
     Arc::new(state)
 }
@@ -1057,4 +1060,80 @@ async fn torn_staging_residue_never_blocks_the_retry() {
             assert_single_publish(&world, &label);
         }
     }
+}
+
+/// A published commit uses writ as the committer and keeps the agent's author
+/// and message. It credits every model that the broker saw working on the
+/// change, once each, in the order they were first used. Models that the
+/// session only used after the push aren't included.
+#[tokio::test]
+async fn a_published_commit_is_committed_by_writ_and_credits_the_models_used() {
+    use crate::audit::{
+        ClaudeProxyAuditDecision, ClaudeProxyAuditRoute, ClaudeProxyAuditTable,
+        ClaudeProxyOutcomeRecord, ClaudeProxyRequestRecord,
+    };
+    use crate::core::ModelId;
+
+    let world = ApproveWorld::start(PushShape::FastForward).await;
+    let pushed = world
+        .state
+        .audit
+        .get_git_push(world.request_id)
+        .unwrap()
+        .unwrap();
+    for (model, status, after_push) in [
+        ("claude-haiku-5-5-20261001", 200, -4),
+        ("claude-opus-5-6", 200, -3),
+        ("claude-haiku-5-5-20261001", 200, -2),
+        ("claude-fable-5-2", 529, -1),
+        ("claude-sonnet-5-6", 200, 1),
+    ] {
+        let model = ModelId::try_new(model).unwrap();
+        let request_id = RequestId::new();
+        let at = UnixMillis::from_millis(pushed.received_at.as_millis() + after_push);
+        world
+            .state
+            .audit
+            .record_effect_coalesced::<ClaudeProxyAuditTable>(
+                &ClaudeProxyRequestRecord {
+                    request_id,
+                    session_id: pushed.session_id,
+                    received_at: at,
+                    method: "POST",
+                    target: "/anthropic/v1/messages",
+                    route: ClaudeProxyAuditRoute::Messages,
+                    decision: &ClaudeProxyAuditDecision::Allow,
+                    model: Some(&model),
+                },
+                &ClaudeProxyOutcomeRecord {
+                    request_id,
+                    completed_at: at,
+                    http_status: status,
+                    upstream_url: Some("https://api.example.invalid/v1/messages"),
+                    upstream_status: Some(status),
+                    response_bytes: 1,
+                    error: None,
+                },
+            )
+            .unwrap();
+    }
+
+    let resp = dispatch_message(world.approve_message(), &world.state).await;
+    assert!(
+        matches!(resp, ServerMessage::StagedPushApproved { .. }),
+        "{resp:?}"
+    );
+
+    let [commit] = &world.github.commit_bodies()[..] else {
+        panic!("one commit was pushed");
+    };
+    assert_eq!(commit["committer"]["name"], "Writ Operator");
+    assert_eq!(commit["committer"]["email"], "operator@example.invalid");
+    assert_eq!(commit["author"]["email"], "test@example.invalid");
+    assert_eq!(
+        commit["message"],
+        "feature\n\n\
+         Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>\n\
+         Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\n",
+    );
 }

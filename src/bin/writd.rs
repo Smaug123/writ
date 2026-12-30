@@ -153,6 +153,7 @@ async fn run_host_daemon(
         audit_db: audit_db_config,
         ui_http,
         run_agent,
+        git_push_publish,
         agent_run_log_root,
         max_concurrent_agent_runs,
         max_pending_agent_runs,
@@ -446,6 +447,32 @@ async fn run_host_daemon(
         }
     };
 
+    let commit_publisher = match git_push_publish {
+        Some(cfg) => {
+            let publisher = cfg
+                .materialize(&*store)
+                .map_err(|e| format!("cannot load the git_push_publish signing key: {e}"))?;
+            let public_key = publisher
+                .signing_key
+                .verifying_key()
+                .to_openssh()
+                .map_err(|e| format!("cannot serialise writ's public key: {e}"))?;
+            // Print the key every time writd starts. Approve doesn't work until
+            // the key has been added to the GitHub account, so people need to
+            // be able to find it.
+            tracing::info!(
+                committer_email = %publisher.committer.email(),
+                fingerprint = %publisher.signing_key.fingerprint(),
+                public_key = %public_key,
+                "approved pushes will be committed and signed as this; the public key must be \
+                 registered as a signing key (not an authentication key) on the GitHub account \
+                 that owns the email",
+            );
+            Some(Arc::new(publisher))
+        }
+        None => None,
+    };
+
     let promote_runtime = agent_vm
         .as_ref()
         .map(|cfg| Arc::new(cfg.vm_http().git_clone().to_promote_runtime_config()));
@@ -458,6 +485,7 @@ async fn run_host_daemon(
         staging_store,
         notes_repo,
         signing_key,
+        commit_publisher,
         run_agent_spawn,
         agent_run_slots,
         promote_runtime,

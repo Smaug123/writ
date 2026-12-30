@@ -1,6 +1,8 @@
 //! Add Git trailers to commits the broker recreates on GitHub. A trailer can
-//! identify the operator for the entire push or name the original commit in the
-//! guest’s bundle.
+//! identify the operator for the entire push, name the original commit in the
+//! guest’s bundle, or credit a model that worked on the change.
+
+use crate::core::{ModelId, ModelVendor};
 
 /// How to fill in one trailer for each recreated commit.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -12,6 +14,71 @@ pub enum TrailerSource {
     },
     /// Use the current commit’s original ID as the value.
     OriginalCommitSha { key: TrailerKey },
+}
+
+/// A `Co-Authored-By: <model> <noreply address>` trailer for a model that
+/// worked on the change.
+///
+/// Claude Code writes names like `Claude Opus 5.6`, so we do the same.
+/// Otherwise a commit where the agent had already added a trailer would credit
+/// the model twice. If we don't recognise a name, use it unchanged.
+fn co_authored_by(vendor: ModelVendor, model: &ModelId) -> TrailerSource {
+    let (name, email) = match vendor {
+        ModelVendor::Anthropic => (
+            claude_display_name(model.as_str()).unwrap_or_else(|| model.to_string()),
+            "noreply@anthropic.com",
+        ),
+        ModelVendor::OpenAi => (model.to_string(), "noreply@openai.com"),
+    };
+    TrailerSource::Fixed {
+        key: TrailerKey::new("Co-Authored-By").expect("a literal trailer key"),
+        value: TrailerValue::new(format!("{name} <{email}>"))
+            .expect("a model id holds no control byte"),
+    }
+}
+
+/// A trailer for each model, in the same order. Two model names can refer to the
+/// same model, such as `claude-haiku-5-5` with and without a release date. Only
+/// credit it once.
+pub fn co_authors(models: &[(ModelVendor, ModelId)]) -> Vec<TrailerSource> {
+    let mut trailers = Vec::new();
+    for (vendor, model) in models {
+        let trailer = co_authored_by(*vendor, model);
+        if !trailers.contains(&trailer) {
+            trailers.push(trailer);
+        }
+    }
+    trailers
+}
+
+/// Turn `claude-opus-5-6` into `Claude Opus 5.6`. The name can end with a
+/// release date. This also handles older names such as
+/// `claude-3-5-sonnet-20241022`.
+fn claude_display_name(id: &str) -> Option<String> {
+    let mut parts: Vec<&str> = id.strip_prefix("claude-")?.split('-').collect();
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    if parts
+        .last()
+        .is_some_and(|part| part.len() == 8 && digits(part))
+    {
+        parts.pop();
+    }
+    let (version, family): (Vec<&str>, Vec<&str>) = parts.into_iter().partition(|p| digits(p));
+    let [family] = family[..] else { return None };
+    let mut letters = family.chars();
+    let first = letters.next()?;
+    if !family.bytes().all(|b| b.is_ascii_lowercase())
+        || !(1..=2).contains(&version.len())
+        || version.iter().any(|part| part.len() > 2)
+    {
+        return None;
+    }
+    Some(format!(
+        "Claude {}{} {}",
+        first.to_ascii_uppercase(),
+        letters.as_str(),
+        version.join(".")
+    ))
 }
 
 /// The key before the colon in a Git trailer, such as `Co-authored-by`.
@@ -120,6 +187,65 @@ fn is_trailer_key_byte(byte: u8) -> bool {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn a_model_with_two_names_is_credited_once() {
+        let models = [
+            "claude-haiku-5-5-20261001",
+            "claude-opus-5-6",
+            "claude-haiku-5-5",
+        ]
+        .map(|id| (ModelVendor::Anthropic, ModelId::try_new(id).unwrap()));
+        assert_eq!(co_authors(&models), co_authors(&models[..2]));
+        assert_eq!(co_authors(&models).len(), 2);
+    }
+
+    #[test]
+    fn co_authored_by_names_models_as_people_know_them() {
+        let trailer =
+            |vendor, id: &str| match co_authored_by(vendor, &ModelId::try_new(id).unwrap()) {
+                TrailerSource::Fixed { key, value } => format!("{key}: {value}"),
+                other => panic!("{other:?}"),
+            };
+        for (id, name) in [
+            ("claude-opus-5-6", "Claude Opus 5.6"),
+            ("claude-haiku-5-5-20261001", "Claude Haiku 5.5"),
+            ("claude-sonnet-4-20250514", "Claude Sonnet 4"),
+            ("claude-3-5-sonnet-20241022", "Claude Sonnet 3.5"),
+            // Leave a name unchanged if we don't recognise its format.
+            ("claude-opus-latest", "claude-opus-latest"),
+            ("claude-opus-5-6-1", "claude-opus-5-6-1"),
+            ("claude-", "claude-"),
+            ("claude-5", "claude-5"),
+            ("opus", "opus"),
+        ] {
+            assert_eq!(
+                trailer(ModelVendor::Anthropic, id),
+                format!("Co-Authored-By: {name} <noreply@anthropic.com>"),
+            );
+        }
+        assert_eq!(
+            trailer(ModelVendor::OpenAi, "gpt-6-astra"),
+            "Co-Authored-By: gpt-6-astra <noreply@openai.com>",
+        );
+    }
+
+    proptest! {
+        /// Any model name that we can store also works in a trailer, and stays
+        /// on one line.
+        #[test]
+        fn co_authored_by_is_total(id in "(claude-)?[A-Za-z0-9._:/@-]{1,40}") {
+            for vendor in [ModelVendor::Anthropic, ModelVendor::OpenAi] {
+                let TrailerSource::Fixed { value, .. } =
+                    co_authored_by(vendor, &ModelId::try_new(id.clone()).unwrap())
+                else {
+                    panic!("a co-author is the same on every commit");
+                };
+                prop_assert_eq!(value.as_str().matches(" <").count(), 1);
+                prop_assert!(value.as_str().ends_with('>'));
+            }
+        }
+    }
 
     #[test]
     fn trailer_source_exposes_its_key() {

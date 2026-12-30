@@ -108,6 +108,36 @@ The daemon refuses to launch the broker VM if the directory contains
 anything except the database and its `-wal`, `-shm` and `-journal` files.
 Keep the socket, configuration and secret store elsewhere.
 
+### `git_push_publish`
+
+The committer and signing key to use when you approve a push. Without this
+section, `writ promote approve` doesn't work. You can still stage, list and
+reject pushes.
+
+```json
+"git_push_publish": {
+  "committer": {
+    "name": "Your Name",
+    "email": "12345+you@users.noreply.github.com"
+  }
+}
+```
+
+| Field                | Required | Description |
+| -------------------- | -------- | ----------- |
+| `committer`          | yes      | `name` and `email` of the committer for every published commit. The author is still the agent. |
+| `signing_key_secret` | no       | Name of the SSH signing key in the secret store. Defaults to `writ-signing-key`. writd creates the key if it doesn't exist. |
+
+You also need to add the signing key to the GitHub account that owns the
+committer's email address, because writ only publishes commits that GitHub marks
+as Verified. `writd` logs its public key every time it starts. Add it at
+<https://github.com/settings/ssh/new> and choose the type **Signing Key**. Don't
+choose "Authentication Key", because that would let anyone who has the private
+key push to your repositories.
+
+Each published commit gets a `Co-Authored-By` trailer for every model that worked
+on it, according to the audit log.
+
 ### `ui_http`
 
 Optional. When present, `writd` opens a read-only JSON HTTP listener

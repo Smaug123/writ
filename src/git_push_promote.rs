@@ -14,13 +14,13 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::commit_publisher::PublishAs;
 use crate::core::RepoRef;
 use crate::git_push_trailers::TrailerSource;
 use crate::git_push_walker::{
     BranchCreationPlan, FastForwardPlan, GitObjectSource, ReplayError, ShaMap, replay_commits,
 };
 use crate::github_git_db::{BranchState, GitDataClient, GitDataError};
-use crate::signing::WritSigningKey;
 use crate::vm_git::{GitBranchName, GitObjectId};
 use crate::vm_git_bundle::{GitCloneBaseUrl, GitCredentialBoundary};
 
@@ -258,8 +258,9 @@ pub enum PromotionPlan {
 }
 
 /// Upload the commits in `plan` without changing the branch. Include the
-/// supplied trailers and sign each new commit if `signing_key` is present. If
-/// there are no commits to upload, this makes no requests.
+/// supplied trailers. If `publish_as` is present, use its committer and signing
+/// key for each new commit. If there are no commits to upload, this makes no
+/// requests.
 ///
 /// Every error from this function means that the branch is untouched, so the
 /// caller can safely retry.
@@ -295,7 +296,7 @@ pub async fn prepare_promotion<S: GitObjectSource>(
     source: &S,
     plan: PromotionPlan,
     trailers: &[TrailerSource],
-    signing_key: Option<&WritSigningKey>,
+    publish_as: Option<PublishAs<'_>>,
 ) -> Result<PreparedPromotion, ExecuteError> {
     let replay = async |lease: BranchState, commits: Vec<GitObjectId>, seed: ShaMap| {
         let actual = client
@@ -309,7 +310,7 @@ pub async fn prepare_promotion<S: GitObjectSource>(
             });
         }
         let (new_app_tip, _final_map) =
-            replay_commits(client, repo, source, &commits, seed, trailers, signing_key).await?;
+            replay_commits(client, repo, source, &commits, seed, trailers, publish_as).await?;
         let actual = client.branch_state(repo, branch).await.map_err(|source| {
             ExecuteError::LeaseRecheckFailed {
                 uploaded_tip: new_app_tip.clone(),
@@ -445,7 +446,7 @@ mod tests {
         source: &S,
         plan: FastForwardPlan,
         trailers: &[TrailerSource],
-        signing_key: Option<&WritSigningKey>,
+        publish_as: Option<PublishAs<'_>>,
     ) -> Result<ExecuteOutcome, PromoteError> {
         let prepared = prepare_promotion(
             client,
@@ -457,7 +458,7 @@ mod tests {
                 plan,
             },
             trailers,
-            signing_key,
+            publish_as,
         )
         .await?;
         Ok(commit_prepared_promotion(client, repo, branch, prepared).await?)
@@ -1396,13 +1397,10 @@ mod tests {
         }
     }
 
-    /// `signing_key: Some(&key)` reaches the walker: the recorded
-    /// create_commit body carries an SSHSIG signature that verifies
-    /// under the `"git"` namespace against canonical bytes assembled
-    /// from the same wire fields. The walker's own tests already
-    /// cover the canonical-bytes ↔ signature relationship; this test
-    /// pins the *plumbing* — that `execute_fast_forward_plan`
-    /// forwards the key through without dropping or substituting it.
+    /// If we pass `publish_as`, the request to create the commit contains a
+    /// signature that matches the fields in the request. The walker's tests
+    /// check signatures in more detail. This one checks that
+    /// `prepare_promotion` passes the key on.
     #[tokio::test]
     async fn execute_threads_signing_key_to_walker_and_published_commit_is_signed() {
         use crate::git_commit_sign::{CommitSigningInput, canonical_commit_bytes};
@@ -1487,7 +1485,10 @@ mod tests {
                 seed,
             },
             &[],
-            Some(&key),
+            Some(PublishAs {
+                committer: &sample_identity("Writ"),
+                signing_key: &key,
+            }),
         )
         .await
         .expect("replay path ok");
@@ -1512,7 +1513,7 @@ mod tests {
             tree: &empty_tree_app,
             parents: std::slice::from_ref(&expected),
             author: &author,
-            committer: &committer,
+            committer: &sample_identity("Writ"),
             message,
         })
         .expect("canonicalise");
@@ -1600,7 +1601,10 @@ mod tests {
                 seed,
             },
             &[],
-            Some(&key),
+            Some(PublishAs {
+                committer: &sample_identity("Writ"),
+                signing_key: &key,
+            }),
         )
         .await
         .expect_err("an unverified commit must abort the promote, not publish");

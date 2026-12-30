@@ -15,6 +15,7 @@ use super::*;
 use crate::git_push_promote::UpdateRefError;
 use crate::git_push_walker::{GitObjectSourceError, ReplayError};
 use crate::github_git_db::{CommitIdentity, GitDataError};
+use crate::signing::WritSigningKey;
 use crate::test_support::{find_in_path, required_tool, rev_parse, run_git, sample_object_id};
 use crate::vm_git::GitBranchName;
 use crate::vm_git_bundle::{GitCloneBaseUrl, GitCredentialBoundary, GitSecretEnvVar};
@@ -55,12 +56,15 @@ fn sample_client(api_base: impl Into<String>) -> GitDataClient {
 
 use crate::test_support::ED25519_SIGNING_PEM as PRIVATE_PEM;
 
-fn sample_signing_key() -> WritSigningKey {
-    // Re-uses the same test fixture the promote/walker tests use so
-    // signed commit bodies stay byte-identical across the B-track
-    // test suite — useful when a regression somewhere downstream
-    // changes the canonicalisation.
-    WritSigningKey::from_openssh_pem(PRIVATE_PEM).expect("fixture private key parses")
+fn sample_publish_as() -> PublishAs<'static> {
+    use std::sync::LazyLock;
+    static KEY: LazyLock<WritSigningKey> =
+        LazyLock::new(|| WritSigningKey::from_openssh_pem(PRIVATE_PEM).unwrap());
+    static COMMITTER: LazyLock<CommitIdentity> = LazyLock::new(sample_identity);
+    PublishAs {
+        committer: &COMMITTER,
+        signing_key: &KEY,
+    }
 }
 
 fn sample_runtime(work_root: PathBuf) -> PromoteRuntimeConfig {
@@ -283,7 +287,7 @@ async fn prepare_and_commit(
         repo,
         branch,
         bundle_tip,
-        &sample_signing_key(),
+        sample_publish_as(),
         &[],
         attempt_id,
     )
@@ -663,7 +667,7 @@ async fn prepare_approve_uploads_every_new_object_but_never_patches() {
         &sample_repo().as_repo_ref().clone(),
         &GitBranchName::new("main").unwrap(),
         &child,
-        &sample_signing_key(),
+        sample_publish_as(),
         &[],
         ApproveAttemptId::new(),
     )
@@ -776,7 +780,7 @@ async fn prepare_approve_bounds_a_stalled_cat_file_traversal() {
             &sample_repo().as_repo_ref().clone(),
             &GitBranchName::new("main").unwrap(),
             &child,
-            &sample_signing_key(),
+            sample_publish_as(),
             &[],
             ApproveAttemptId::new(),
         ),
@@ -857,7 +861,7 @@ async fn commit_rechecks_lease_and_refuses_when_branch_moved_after_prepare() {
         &sample_repo().as_repo_ref().clone(),
         &branch,
         &child,
-        &sample_signing_key(),
+        sample_publish_as(),
         &[],
         attempt_id,
     )
@@ -925,7 +929,7 @@ async fn commit_under_another_attempts_witness_panics() {
         &sample_repo().as_repo_ref().clone(),
         &GitBranchName::new("main").unwrap(),
         &child,
-        &sample_signing_key(),
+        sample_publish_as(),
         &[],
         ApproveAttemptId::new(),
     )
