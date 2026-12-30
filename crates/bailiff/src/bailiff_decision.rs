@@ -1,31 +1,27 @@
-//! Bailiff-owned decision-note primitives.
-//!
-//! Types in this module model the operator-driven accept/reject
-//! verdict bailiff records against a previously-submitted plan.
+//! The decision on a reviewed plan and the name of whoever made it. Both go
+//! in a [`DecisionNote`](crate::bailiff_plan_note::DecisionNote).
 
 use std::fmt;
 use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-/// Largest byte length accepted for a [`Decider`] string. Operator
-/// attribution strings take the form `cli:<user>` or `agent:<run_id>`.
+/// Maximum length of a [`Decider`] in UTF-8 bytes.
 pub const MAX_DECIDER_BYTES: usize = 256;
 
-/// Operator verdict on a submitted plan. We use bare `Rejected` (no
-/// `Restart` suffix) because bailiff does no auto-anything: "rejected"
-/// is "this plan is dead; the operator does whatever they want next."
-///
-/// Serialised as `"accepted"` / `"rejected"` — short, snake_case,
-/// matching the surrounding convention.
+/// The operator’s verdict on a reviewed plan.
 #[derive(Copy, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Decision {
+    /// The plan is ready for implementation.
     Accepted,
+    /// This plan is closed. To try again, submit a new plan.
     Rejected,
 }
 
 impl Decision {
+    /// The spelling used in Git notes and by the CLI, either `accepted` or
+    /// `rejected`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Accepted => "accepted",
@@ -40,6 +36,7 @@ impl fmt::Display for Decision {
     }
 }
 
+/// The text didn’t match either spelling of a [`Decision`].
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 #[error("unknown decision {0:?}; expected accepted or rejected")]
 pub struct DecisionParseError(String);
@@ -55,35 +52,29 @@ impl FromStr for Decision {
     }
 }
 
+/// Why a name couldn’t be recorded as the [`Decider`].
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum DeciderError {
+    /// No name was supplied.
     #[error("decider must not be empty")]
     Empty,
+    /// The name exceeds [`MAX_DECIDER_BYTES`] bytes.
     #[error("decider is {byte_len} bytes, exceeding the {max_bytes}-byte limit")]
     TooLong { byte_len: usize, max_bytes: usize },
+    /// The name contains a NUL byte.
     #[error("decider contains an embedded NUL byte")]
     EmbeddedNul,
 }
 
-/// Free-form attribution for a [`Decision`]: who (or what) made the
-/// call. Today the bailiff CLI writes `cli:<user>`; a future
-/// orchestrator agent may write `agent:<run_id>`. The string is
-/// opaque to bailiff and stored verbatim, but parsed at the wire
-/// boundary so invariant violations surface as typed errors rather
-/// than as JSON-deserialise failures with poor messages.
-///
-/// Invariants:
-/// - non-empty
-/// - byte length ≤ [`MAX_DECIDER_BYTES`]
-/// - no embedded NUL (decision notes round-trip through JSON whose
-///   string type accepts `\0`, but downstream tooling — `git
-///   notes show`, terminal pagers, audit-log replay — treats NULs as
-///   string terminators; rejecting them up front keeps the wire
-///   form free of footguns).
+/// Who made the decision. For example, when Alice runs `bailiff plan decide`
+/// with `USER=alice`, the CLI records `cli:alice` by default. Bailiff stores
+/// the supplied name verbatim.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct Decider(String);
 
 impl Decider {
+    /// Check that a name is nonempty, fits in [`MAX_DECIDER_BYTES`] bytes and
+    /// contains no NUL.
     pub fn try_new(decider: impl Into<String>) -> Result<Self, DeciderError> {
         let decider = decider.into();
         if decider.is_empty() {
@@ -95,12 +86,14 @@ impl Decider {
                 max_bytes: MAX_DECIDER_BYTES,
             });
         }
+        // Programs that read the note may treat a NUL as the end of the name.
         if decider.as_bytes().contains(&0) {
             return Err(DeciderError::EmbeddedNul);
         }
         Ok(Self(decider))
     }
 
+    /// The name as it appears in the note.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -131,10 +124,7 @@ mod tests {
 
     // --- Decision enum -------------------------------------------------------
 
-    /// Every variant's `as_str`, `Display`, serde serialisation, and
-    /// `FromStr` agree on the canonical form. Locks the wire shape:
-    /// a future rename to (say) `Decision::Accept` would have to
-    /// change four projections at once, none of which can drift.
+    // A decision must have the same spelling in JSON and on the command line.
     #[test]
     fn decision_text_projections_agree_for_every_variant() {
         for d in [Decision::Accepted, Decision::Rejected] {
@@ -151,20 +141,15 @@ mod tests {
         }
     }
 
-    /// Pin the on-wire strings explicitly — `decision_text_projections`
-    /// above checks self-consistency but a typo'd `as_str` would still
-    /// be self-consistent. This test breaks if anyone renames the
-    /// serialised form.
+    // Even if the parser and writer change together, existing notes must
+    // still be readable.
     #[test]
     fn decision_wire_form_is_pinned() {
         assert_eq!(Decision::Accepted.as_str(), "accepted");
         assert_eq!(Decision::Rejected.as_str(), "rejected");
     }
 
-    /// `FromStr` rejects strings that aren't a known variant. The
-    /// `rejected_restart` spelling from writ's former decision enum is
-    /// explicitly **not** accepted: bailiff's `Decision` is a distinct
-    /// shape, not an alias.
+    // Writ’s `rejected_restart` would suggest a rejected plan starts again.
     #[test]
     fn decision_from_str_rejects_unknown_and_legacy_spellings() {
         for bad in [
@@ -182,8 +167,6 @@ mod tests {
         }
     }
 
-    /// `Decision` round-trips through JSON. Standard pin; matches the
-    /// pattern in `bailiff_plan_note::tests`.
     #[test]
     fn decision_round_trips_through_json() {
         for d in [Decision::Accepted, Decision::Rejected] {
@@ -193,9 +176,6 @@ mod tests {
         }
     }
 
-    /// JSON deserialise rejects unknown variants. `deny_unknown_fields`
-    /// only catches extra struct fields; a bogus enum tag has to bounce
-    /// here.
     #[test]
     fn decision_json_rejects_unknown_variant() {
         assert!(serde_json::from_str::<Decision>("\"rejected_restart\"").is_err());
@@ -242,9 +222,7 @@ mod tests {
         assert_eq!(back, d);
     }
 
-    /// Deserialising the wire form runs through `try_new`, so a JSON
-    /// string that violates the invariants is rejected at the wire
-    /// boundary rather than reaching the note body.
+    // Deserialising a name must check the same rules as constructing one.
     #[test]
     fn decider_deserialization_runs_validation() {
         assert!(serde_json::from_str::<Decider>("\"\"").is_err());
@@ -253,10 +231,6 @@ mod tests {
         assert!(serde_json::from_str::<Decider>("\"cli:al\\u0000ce\"").is_err());
     }
 
-    /// `Display` matches `as_str`. A divergence here would mean a
-    /// `{decider}` interpolation in tracing output disagrees with the
-    /// serialised wire form, which is exactly the kind of bug an
-    /// audit trail makes impossible to chase down.
     #[test]
     fn decider_display_matches_as_str() {
         let d = Decider::try_new("cli:alice").unwrap();

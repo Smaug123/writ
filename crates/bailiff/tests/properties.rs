@@ -1,7 +1,5 @@
-//! Property-based tests for bailiff's plan/decision data model. The
-//! invariants mirror the writ-side core round-trip properties: every
-//! bailiff value round-trips cleanly through its wire form (JSON or
-//! canonical bytes), and the per-plan seed bytes never collide.
+//! Check that plan identifiers and decisions survive serialisation and that
+//! the submission and decision for a plan always have distinct Git targets.
 
 use bailiff::bailiff_decision::{Decider, Decision, MAX_DECIDER_BYTES};
 use bailiff::bailiff_plan_note::{
@@ -15,12 +13,8 @@ fn arb_bailiff_decision() -> impl Strategy<Value = Decision> {
     prop_oneof![Just(Decision::Accepted), Just(Decision::Rejected)]
 }
 
-/// Strategy over `Decider` values that span the whole acceptable
-/// input space: any printable ASCII string of 1..=MAX bytes.
-/// Printable ASCII suffices to cover the invariants (non-empty,
-/// bounded length, no embedded NUL); UTF-8 multi-byte characters
-/// would only stress the byte-length bound, which the deterministic
-/// unit test for `TooLong` already pins.
+/// Generate printable ASCII names so each character counts as one byte
+/// towards the size limit.
 fn arb_decider() -> impl Strategy<Value = Decider> {
     let max_bytes = MAX_DECIDER_BYTES;
     (1usize..=max_bytes)
@@ -55,10 +49,7 @@ fn arb_decision_note() -> impl Strategy<Value = DecisionNote> {
 }
 
 proptest! {
-    /// Bailiff-side `Decision` enum: every variant's text projections
-    /// agree. The same shape as `decision_outcome_all_text_projections_agree`
-    /// but pinned against the renamed, two-variant enum that bailiff
-    /// owns.
+    // Check JSON, Display and the parser agree on both verdicts.
     #[test]
     fn bailiff_decision_all_text_projections_agree(d in arb_bailiff_decision()) {
         prop_assert_eq!(d.as_str().parse::<Decision>().unwrap(), d);
@@ -69,10 +60,7 @@ proptest! {
         prop_assert_eq!(back, d);
     }
 
-    /// Any valid `Decider` round-trips through JSON and its on-wire
-    /// form is its bare string content (no escaping for the
-    /// printable-ASCII subset the strategy explores, which is what
-    /// real `cli:<user>` / `agent:<uuid>` strings live in).
+    // Store the name as a JSON string.
     #[test]
     fn bailiff_decider_roundtrips_through_json(d in arb_decider()) {
         let j = serde_json::to_string(&d).unwrap();
@@ -80,22 +68,14 @@ proptest! {
         prop_assert_eq!(back, d);
     }
 
-    /// `Decider::try_new(d.as_str())` is idempotent: parsing the
-    /// already-validated string yields an equal value. Together with
-    /// the JSON round-trip property this proves the type's identity
-    /// is its byte content, not anything stored alongside it.
     #[test]
     fn bailiff_decider_try_new_is_idempotent_on_valid_input(d in arb_decider()) {
         let again = Decider::try_new(d.as_str()).unwrap();
         prop_assert_eq!(again, d);
     }
 
-    /// `DecisionNote` round-trips through its canonical-bytes wire
-    /// form. The body of the git note bailiff writes is
-    /// `note.canonical_bytes()`; a reader hashing the seed OID and
-    /// reading the body must recover the same struct. This covers
-    /// the same invariant the unit-test sample-instance pins, but
-    /// across the full space of valid field values.
+    // Serialise each generated decision exactly as bailiff would store it in
+    // Git.
     #[test]
     fn bailiff_decision_note_roundtrips_through_canonical_bytes(note in arb_decision_note()) {
         let bytes = note.canonical_bytes();
@@ -103,11 +83,7 @@ proptest! {
         prop_assert_eq!(back, note);
     }
 
-    /// Submission and decision seed bytes never collide for the same
-    /// plan id, for any plan id we can construct. Unit test pins one
-    /// case; this confirms the invariant across the full PlanId
-    /// space, so a future suffix change can't accidentally make the
-    /// two seeds equal for some specific UUID shape.
+    // A decision and submission share a ref, so their seeds must differ.
     #[test]
     fn bailiff_submission_and_decision_seeds_differ_for_every_plan_id(
         plan_id in arb_bailiff_plan_id(),

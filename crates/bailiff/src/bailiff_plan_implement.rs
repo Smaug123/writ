@@ -1,52 +1,9 @@
-//! Workflow function that drives `bailiff plan implement`:
-//! read the planner's submission note, gate on bailiff's decision note
-//! recording an *accepted* verdict, fetch + verify the signed planner
-//! envelope, decode the planner's stdout as the plan body, compose the
-//! implementer's effective prompt from the operator's feature prompt
-//! and the approved plan body, request the implementer run via writ's
-//! `RunAgent` RPC (which dispatches to writd's VM arm: the broker
-//! mints its own audit session, runs the agent inside a per-run VM,
-//! and closes the session before returning), persist a
-//! [`crate::bailiff_plan_note::ImplementNote`] in bailiff's repo.
-//!
-//! Sibling to [`crate::bailiff_plan_review::submit_review`], with the
-//! same pre-RPC fetch-verify-decode chain via the lifted
-//! `read_plan_body_bytes` helper. The two novelties of the implement
-//! workflow are:
-//!
-//! 1. The workflow gate: refuse to compose unless bailiff's own notes
-//!    say the plan is `Accepted`, which requires a review and a verdict.
-//!    The gate is one call to [`crate::bailiff_plan_state::allows`]; the
-//!    single `IllegalTransition` variant names the observed state, so
-//!    an operator sees exactly which precondition tripped.
-//! 2. The composed prompt uses the separator
-//!    [`crate::bailiff_stage::PlanBodyStage::Implement`] names
-//!    (`# Approved plan`), not the reviewer's `# Proposed plan`. The
-//!    implementer is acting on an accepted artefact and the prompt
-//!    framing makes that explicit so an LLM reading the combined
-//!    prompt cannot mistake the plan's status.
-//!
-//! # Composition
-//!
-//! The implementer prompt is `feature_prompt` + that separator + the
-//! plan body bytes, joined inline (rather than re-wrapping the bytes
-//! in a structured plan-body type first) to avoid unwrapping them
-//! again for signing.
-//!
-//! Reviewer feedback stays *out* of the composed prompt: it drives the
-//! *decision*, not the execution. The review note is therefore not
-//! read for prompt composition, though the workflow requires one to
-//! exist, because `implement` runs only from `accepted` and a verdict
-//! is only reachable through `review`.
-//!
-//! # Error handling
-//!
-//! Pre-RPC failures (read-side, decision gate, prompt composition)
-//! return without ever invoking writ, so writ's audit log stays
-//! clean. VM mode mints its own audit session and closes it on the
-//! broker side before `RunAgent` returns, so bailiff has no session
-//! to clean up on a post-RPC failure: the audit window is entirely
-//! broker-managed.
+//! Run an implementer on an accepted plan. Each call to [`submit_implement`]
+//! starts a separate attempt once the plan and prompt pass their checks. For
+//! example, you can give two implementers different instructions for the same
+//! plan and [compare their outputs](crate::bailiff_plan_read::read_dossier).
+//! Each agent can propose changes. Writ holds each push for an operator
+//! to approve before updating the branch on GitHub.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -74,118 +31,60 @@ use writ::run_verify::AllowedSigners;
 use writ::vm_git::{AgentVmWorkspaceBootstrap, GitObjectId};
 use writ::writ_client::{RunAgentCompleted, WritClient, WritClientError};
 
-/// Inputs to [`submit_implement`]. Mirror of
-/// [`crate::bailiff_plan_review::SubmitReviewInputs`] with
-/// `feature_prompt` carrying the operator's original feature request
-/// — the composed implementer prompt is built inside
-/// [`submit_implement`] and never appears on the input struct.
+/// The plan, instructions and VM settings for one implementation attempt.
 #[derive(Debug)]
 pub struct SubmitImplementInputs {
-    /// Plan to implement. It must be in
-    /// [`crate::bailiff_plan_state::PlanState::Reviewed`] — submission,
-    /// an *accepted* decision, and a review note all attached under
-    /// [`crate::bailiff_plan_note::plan_notes_ref`]`(plan_id)` — or
-    /// [`submit_implement`] surfaces
-    /// [`SubmitImplementError::IllegalTransition`] naming the state it
-    /// actually found.
+    /// A plan the operator has accepted. It can be awaiting its first attempt
+    /// or already have recorded attempts.
     pub plan_id: PlanId,
-    /// The operator's original feature prompt — the request that
-    /// triggered the plan. The composed prompt is `feature_prompt` +
-    /// separator + plan body; the boundary byte-cap check fires on
-    /// the *composed* prompt, so a near-cap feature prompt can still
-    /// overflow even though it parsed cleanly here.
+    /// The feature request. Leave room for the heading and verified plan that
+    /// bailiff appends to it.
     pub feature_prompt: AgentPrompt,
-    /// Capabilities granted to the implementer run. The CLI builds a
-    /// single-element `Vec` with `WorkspaceWrite` on the
-    /// implementer's target repo; the field is a `Vec` because the
-    /// wire shape is and a future stage may grant several.
+    /// Permissions requested for this run. To let the agent submit pushes
+    /// for review, include `WorkspaceWrite` for the repository in
+    /// [`Self::workspace`].
     pub capabilities: Vec<CapabilitySet>,
-    /// Opaque tag bailiff sends on `RunAgent`. Writ stores it
-    /// verbatim in its audit row and on the implement note in
-    /// bailiff's repo; useful for cross-correlation, never
-    /// policy-interpreted.
-    ///
-    /// Parsed at bailiff's CLI boundary, so a purpose writ would refuse
-    /// fails before any session is opened or audit row spent.
+    /// A label that identifies the run in both writ’s audit log and bailiff’s
+    /// note.
     pub purpose: RunPurpose,
-    /// Notes ref bailiff asks writ to write the implementer envelope
-    /// to. Today this is always `refs/notes/writ/v1/agent-outputs`;
-    /// surfacing it as a parameter (rather than a constant) keeps
-    /// the function honest about the same ref bailiff later passes
-    /// to [`crate::bailiff_plan_write::write_stage_note`].
+    /// The Git notes ref for the planner’s signed result and this run’s
+    /// result. Use the same ref you supplied at submission.
     pub writ_output_ref: NotesRef,
-    /// Coarse agent identity. Writ uses it for GitHub-App selection
-    /// on credential mints; with a `WorkspaceWrite` capability set
-    /// the field selects which GitHub App to use for the
-    /// implementer's push credentials. Required (not optional) here
-    /// because writd's VM dispatch arm rejects a `RunAgent` carrying
-    /// a workspace bootstrap but no `agent_kind`.
+    /// Writ uses this agent identity to choose a GitHub App when an
+    /// operator approves a push.
     pub session_agent_kind: AgentKind,
-    /// Model identifier (e.g. `"claude-opus-4-7"`). Stored on writ's
-    /// audit session row alongside `agent_kind`. Required (not
-    /// optional) here because writd's VM dispatch arm rejects a
-    /// `RunAgent` carrying a workspace bootstrap but no
-    /// `agent_model`.
+    /// The model name to record on the session.
     pub session_agent_model: String,
-    /// Workspace bootstrap describing the per-run VM checkout the
-    /// implementer agent runs in. The implementer always carries a
-    /// `WorkspaceWrite` capability, so the broker rejects the
-    /// request unless a workspace is supplied; the bootstrap is what
-    /// routes the run into writd's VM dispatch arm.
-    ///
-    /// The bootstrap's `repo` should match the `repo` referenced by
-    /// the `WorkspaceWrite` element of [`Self::capabilities`] (the
-    /// agent's cwd inside the VM is the checkout, and the
-    /// capability tells writd which credential to mint for the push
-    /// — the two must agree or the push will be denied at policy
-    /// time). The CLI binding takes both from the same `--repo`
-    /// flag.
+    /// The checkout to prepare inside the VM. The CLI uses `--repo` for
+    /// both the checkout and the `WorkspaceWrite` request.
     pub workspace: AgentVmWorkspaceBootstrap,
 }
 
-/// Outcome of a successful [`submit_implement`] call. Carries the
-/// inputs a caller needs to refer back to the persisted artefacts
-/// without re-deriving them.
+/// The saved implementation attempt and the writ run that produced it.
 #[derive(Clone, Debug)]
 pub struct SubmitImplementOutcome {
-    /// The plan id implemented (passed through from
-    /// [`SubmitImplementInputs::plan_id`]; surfaced again so the CLI
-    /// can print it without juggling the input back to the call
-    /// site).
+    /// The accepted plan the agent worked on.
     pub plan_id: PlanId,
-    /// Bailiff-side OID where the implement note is attached. The
-    /// deterministic seed-blob OID
-    /// [`crate::bailiff_plan_note::plan_implement_seed_blob_bytes`]
-    /// hashes to; callable readers can recompute it but having it
-    /// on the result avoids the recomputation.
+    /// The object in bailiff’s repository that this attempt’s note is
+    /// attached to.
     pub implement_note_oid: GitObjectId,
-    /// Writ's session id for the *implementer run only* — the
-    /// authority/audit window writ minted for this `RunAgent` call,
-    /// closed on the happy path before this outcome is returned.
-    /// Surfaced so callers can correlate the run with writ's audit
-    /// row; not a handle later workflow stages reuse.
+    /// The VM session writ created for this attempt. Use it to locate the run
+    /// in writ’s audit log.
     pub implementer_session_id: SessionId,
-    /// What writ returned for the implementer run — the OID of the
-    /// signed envelope note in writ's repo, plus the signed metadata
-    /// and signature. Lets a caller verify or display the run
-    /// without a second round-trip.
+    /// The object ID of writ’s output, the signed metadata and the signature.
     pub run: RunAgentCompleted,
 }
 
-/// Drive the full plan-implement workflow against a live writ broker.
+/// Ask writ to run an implementer in a new VM session. Bailiff fetches the
+/// planner’s result from `writ_repo_path`, verifies it against
+/// `allowed_signers` and appends the plan to your instructions under an
+/// `Approved plan` heading. The prompt excludes the review.
 ///
-/// Three phases from [`crate::bailiff_stage`], composed: gate, compose
-/// the prompt from the verified plan body, then run under a session
-/// **the broker** owns. The plan lock
-/// [`crate::bailiff_stage::open_plan_stage`] returns is held until this
-/// function returns, so the gate and the eventual note write cannot be
-/// interleaved by another workflow — in this process or another.
-///
-/// The third phase is [`run_under_broker_session`], not its
-/// owned-session sibling, and that is a type-level distinction rather
-/// than a runtime flag: there is no code path from here that could
-/// open or close a writ session, because the VM dispatch arm owns
-/// both ends.
+/// Bailiff records up to
+/// [`ImplementAttempt::MAX`](crate::bailiff_plan_note::ImplementAttempt::MAX)
+/// attempts per plan. If saving a result fails, Writ may already be holding
+/// pushes from that run. Before trying again, check for pending pushes with
+/// `writ promote list --session-id <session-id>`.
 pub async fn submit_implement(
     client: &WritClient,
     bailiff_repo: Arc<NotesRepo>,
@@ -193,21 +92,8 @@ pub async fn submit_implement(
     allowed_signers: AllowedSigners,
     inputs: SubmitImplementInputs,
 ) -> Result<SubmitImplementOutcome, SubmitImplementError> {
-    // One gate, one definition. This replaces a 25-line hand-rolled
-    // sequence (submission? decision? is it Accepted? no implement
-    // note yet?) that was one of four disagreeing encodings of the
-    // workflow's transition relation — see
-    // `docs/plans/2026-07-26-bailiff-workflow-as-data.md`. The old
-    // duplicate-implement check is subsumed: `Implement` is illegal
-    // from `Implemented`.
-    //
-    // The guard `open_plan_stage` returns is what makes the gate
-    // load-bearing rather than advisory: a second caller blocks on
-    // acquisition until the first either writes the implement note (so
-    // its read observes it) or fails and releases. Without it, both
-    // callers could pass the gate and both open `WorkspaceWrite`
-    // sessions whose side effects no later note-write rejection can
-    // undo.
+    // Keep the plan lock until we’ve recorded the result. A second caller
+    // must see that result when choosing an attempt number.
     let plan_id = inputs.plan_id;
     let mut guard = open_plan_stage(
         bailiff_repo,
@@ -216,10 +102,7 @@ pub async fn submit_implement(
     )
     .await?;
 
-    // Pre-RPC: read the submission note, fetch+verify+decode the
-    // planner envelope, splice the plan body under `# Approved plan`.
-    // Done before invoking writ so any missing or unverifiable
-    // precondition never burns a writ audit row.
+    // Check the plan before asking writ to start a VM.
     let implementer_prompt = compose_with_plan_body(
         &mut guard,
         writ_repo_path,
@@ -231,12 +114,8 @@ pub async fn submit_implement(
     )
     .await?;
 
-    // Which attempt this run is. Chosen here, under the same guard the
-    // gate ran under, so "read the attempts, then write the next one"
-    // is atomic against another process — the same reason the gate and
-    // the note write share a lock. An operator never names an index:
-    // tracking them by hand is exactly the bookkeeping the plan lock
-    // already does correctly.
+    // A gap or a full set of attempts must stop the run before the agent can
+    // push anything.
     let attempts = guard
         .run_blocking(move |repo| read_implement_attempts(repo, plan_id))
         .await
@@ -246,14 +125,8 @@ pub async fn submit_implement(
         .next_free
         .ok_or(SubmitImplementError::AttemptsExhausted { plan_id })?;
 
-    // VM mode mints its own audit session (the broker rejects a
-    // caller-supplied `session_id` alongside a workspace bootstrap),
-    // and `agent_vm.stop_session` closes that session on the broker
-    // side before `RunAgent` returns. Bailiff therefore neither opens
-    // nor closes a session here: the run's audit window is entirely
-    // broker-managed. The session id surfaces back via the signed
-    // envelope's metadata, which is where the workflow's
-    // `implementer_session_id` field comes from.
+    // Writ creates and closes the session for a VM run. It rejects a request
+    // that supplies both a checkout and an existing session ID.
     let stage = run_under_broker_session(
         client,
         &mut guard,
@@ -285,9 +158,6 @@ pub async fn submit_implement(
     })
 }
 
-/// Total map from the gate phase's failures onto this workflow's. All
-/// four variants are produced by [`open_plan_stage`] for every caller,
-/// so the match is exhaustive with no unreachable arm.
 impl From<OpenPlanStageError> for SubmitImplementError {
     fn from(source: OpenPlanStageError) -> Self {
         match source {
@@ -301,8 +171,6 @@ impl From<OpenPlanStageError> for SubmitImplementError {
     }
 }
 
-/// Total map from the prompt-composition phase's failures onto this
-/// workflow's.
 impl From<ComposePlanPromptError> for SubmitImplementError {
     fn from(source: ComposePlanPromptError) -> Self {
         match source {
@@ -314,14 +182,6 @@ impl From<ComposePlanPromptError> for SubmitImplementError {
     }
 }
 
-/// Total map from the broker-session run phase's failures onto this
-/// workflow's.
-///
-/// Three variants, not six: [`BrokerSessionRunError`] has no
-/// `OpenSession`, `SessionIdMismatch`, or `CloseSession`, because the
-/// path that would produce them does not exist on this side. A single
-/// shared run-phase error would have forced this workflow to name
-/// three failures it cannot have.
 impl From<BrokerSessionRunError> for SubmitImplementError {
     fn from(source: BrokerSessionRunError) -> Self {
         match source {
@@ -336,101 +196,58 @@ impl From<BrokerSessionRunError> for SubmitImplementError {
     }
 }
 
-/// Tagged failure modes of [`submit_implement`]. Pre-RPC variants
-/// return before writ is invoked; post-RPC variants surface either
-/// the `RunAgent` failure itself (no session id is available — the
-/// VM dispatch arm mints its own and closes it before returning)
-/// or a failure that happens after `RunAgent` succeeded, in which
-/// case the variant carries the [`SessionId`] writ stamped into the
-/// signed metadata. The broker-side session is already closed by
-/// the time any post-RPC variant returns.
+/// Why an implementation attempt failed. Once writ has returned a result, the
+/// error includes its session ID so you can check what the agent did.
 #[derive(Debug, Error)]
 pub enum SubmitImplementError {
-    /// This plan's lock could not be taken — another bailiff process
-    /// is working on it, or the lockfile is unusable. Pre-RPC: no
-    /// session was opened and no note was read.
+    /// Bailiff couldn’t acquire the plan lock. A busy lock causes a wait.
     #[error("locking plan: {0}")]
     PlanLock(#[source] PlanGuardError),
-    /// The `spawn_blocking` task that owns the pre-RPC read chain
-    /// panicked or was cancelled. Surfaces separately from
-    /// `ReadPlanNote` / `ReadDecisionNote` / `ReadPlanEnvelope`
-    /// because the cause is a tokio-runtime condition, not a
-    /// bailiff/writ contract violation. Pre-RPC: no session was
-    /// opened.
+    /// The task reading the plan panicked or was cancelled.
     #[error("plan-body read task failed: {0}")]
     ReadTaskFailed(#[source] JoinError),
-    /// [`crate::bailiff_plan_read::read_plan_note`] returned an error.
-    /// The gate has already
-    /// passed by the time this read runs, so this is "bailiff's repo
-    /// broke between two reads", not "the plan is in the wrong
-    /// state" — that is [`Self::IllegalTransition`]. Pre-RPC.
+    /// Bailiff couldn’t read the local submission.
     #[error("reading the plan submission note failed: {0}")]
     ReadPlanNote(#[source] ReadPlanError),
-    /// Reading the four notes to determine the plan's state failed.
-    /// Distinct from [`Self::IllegalTransition`] (the state was read
-    /// fine and forbids the stage) so the operator can tell
-    /// "bailiff's repo is broken" from "this plan is not ready".
-    /// Pre-RPC.
+    /// Bailiff couldn’t read the notes that determine the plan’s state.
     #[error("reading the plan's state failed: {0}")]
     ReadPlanState(#[source] SummarizePlanError),
-    /// The plan is not in a state from which `implement` may run.
-    ///
-    /// The wrapped [`IllegalTransition`] names the observed state, the
-    /// blocked stage, and the operator's next command, all derived
-    /// from the one transition relation rather than hand-written per
-    /// failure mode. Pre-RPC: no session was opened.
+    /// The plan must be accepted before an implementer can work on it. A
+    /// rejected plan needs a fresh submission.
     #[error("plan {plan_id}: {source}")]
     IllegalTransition {
         plan_id: PlanId,
         #[source]
         source: IllegalTransition,
     },
-    /// Scanning the plan's existing implementer attempts failed, so
-    /// which attempt this run would be is unknown. Includes the
-    /// not-dense anomaly, where a gap in the sequence makes the count
-    /// untrustworthy. Pre-RPC.
+    /// Bailiff couldn’t read the recorded attempts or found a gap in the
+    /// numbering.
     #[error("reading the plan's implementer attempts failed: {0}")]
     ReadImplementAttempts(#[source] ReadImplementError),
-    /// The plan already carries [`crate::bailiff_plan_note::ImplementAttempt::MAX`]
-    /// attempts. The bound exists so the upward probe for a free
-    /// attempt is finite; hitting it means fan-out on this plan is
-    /// over, and the recourse is a fresh plan. Pre-RPC.
+    /// The plan has reached its limit of recorded attempts. Submit a new plan
+    /// to continue.
     #[error("plan {plan_id} has no free implementer attempt left")]
     AttemptsExhausted { plan_id: PlanId },
-    /// The fetch / verify / decode chain that extracts the plan
-    /// body from the planner envelope failed. The wrapped
-    /// [`ReadPlanBodyError`] names the specific step. Pre-RPC.
+    /// Bailiff couldn’t retrieve a complete, verified plan from writ.
     #[error("reading the planner envelope failed: {0}")]
     ReadPlanEnvelope(#[source] ReadPlanBodyError),
-    /// The composed implementer prompt (`feature_prompt` +
-    /// separator + `plan_body`) exceeded
-    /// [`writ::agent_run::MAX_AGENT_PROMPT_BYTES`]. Either the
-    /// feature prompt is large, the plan body is large, or both —
-    /// the operator's recourse is to narrow one side. Pre-RPC.
+    /// The combined feature request and plan failed validation, for example
+    /// because the prompt was too long.
     #[error("composing the implementer prompt failed: {0}")]
     ComposeImplementerPrompt(#[source] AgentPromptError),
-    /// The `RunAgent` RPC failed. The VM dispatch arm mints its
-    /// own audit session and closes it on the broker side before
-    /// returning, so no caller-side cleanup is needed; there is
-    /// also no session id to surface (one was never returned).
+    /// Writ couldn’t complete the request. No session ID was returned.
     #[error("RunAgent RPC failed: {0}")]
     RunAgent(#[source] WritClientError),
-    /// Fetch/verify/write of the bailiff-side implement note failed.
-    /// Writ already ran the implementer agent and signed the envelope,
-    /// so an operator can re-attempt the implement-note write against
-    /// the same envelope without re-running the agent. Includes the
-    /// idempotency-conflict case
-    /// ([`crate::bailiff_plan_write::WriteStageNoteError::AlreadyRecorded`]).
+    /// The implementer ran, but bailiff couldn’t verify or save the result.
+    /// Use `session_id` to check for pushes awaiting approval.
     #[error("writing the bailiff-side implement note failed (session {session_id}): {source}")]
     WriteImplementNote {
         session_id: SessionId,
         #[source]
         source: WriteStageNoteError,
     },
-    /// The `spawn_blocking` task that owns the `write_implement_note`
-    /// call panicked or was cancelled. Surfaces separately from
-    /// `WriteImplementNote` because the cause is a tokio-runtime
-    /// condition, not a bailiff/writ contract violation.
+    /// The task writing the note panicked or was cancelled. Inspect the plan
+    /// before trying again.
     #[error("implement-note write task failed (session {session_id}): {source}")]
     WriteTaskFailed {
         session_id: SessionId,
@@ -441,13 +258,9 @@ pub enum SubmitImplementError {
 
 #[cfg(test)]
 mod end_to_end_tests {
-    //! End-to-end against a real writ broker. Pattern mirrors
-    //! [`crate::bailiff_plan_review::end_to_end_tests`]: bring up
-    //! the broker, plant a planner envelope so a submission note
-    //! can be recorded, plant a decision note (the implementer
-    //! gate), drive `submit_implement`, assert the implement note
-    //! lands in bailiff's repo and the session row in writ's audit
-    //! log transitions open → closed.
+    //! Exercise implementation through a real broker. Tests that need a VM
+    //! are marked as ignored. The checks that reject a plan before running an
+    //! agent can run without one.
     use std::sync::Arc;
     use std::time::Duration;
     use writ::test_support::{
@@ -482,8 +295,7 @@ mod end_to_end_tests {
         }
     }
 
-    /// Build a broker, return (state, socket path, broker join
-    /// handle). Reused across the end-to-end tests.
+    /// Start the broker used by this test.
     async fn spawn_broker(
         tmp: &tempfile::TempDir,
         signing_key: WritSigningKey,
@@ -504,9 +316,7 @@ mod end_to_end_tests {
         (state, socket_path, broker_task)
     }
 
-    /// Run `submit_plan` against the broker so a submission note is
-    /// recorded in bailiff's repo. Returns the plan id so the caller
-    /// can plant a decision and drive `submit_implement`.
+    /// Submit a plan and return the ID that identifies its notes.
     async fn record_submission(
         bailiff: &Arc<NotesRepo>,
         client: &WritClient,
@@ -539,9 +349,7 @@ mod end_to_end_tests {
         plan_id
     }
 
-    /// Plant a decision note on `plan_id` with the supplied outcome,
-    /// using `write_decision_note` so the on-disk shape matches what
-    /// the production `bailiff plan decide` verb produces.
+    /// Write a decision without running the CLI.
     async fn record_decision(bailiff: &Arc<NotesRepo>, plan_id: PlanId, outcome: Decision) {
         let bailiff = Arc::clone(bailiff);
         let note = DecisionNote {
@@ -558,17 +366,9 @@ mod end_to_end_tests {
         .unwrap();
     }
 
-    /// Plant a review note on `plan_id` so the plan reaches
-    /// `PlanState::Reviewed`, the only state `implement` is legal
-    /// from.
-    ///
-    /// Written directly rather than through `submit_review` because
-    /// the implement gate reads note *presence*, never the review
-    /// note's envelope — running a second real agent to produce a
-    /// verifiable one would slow every implement test for no extra
-    /// coverage. The signed metadata and signature are copied off the
-    /// plan note so the planted note is still structurally
-    /// well-formed.
+    // The decision requires a review. Only its presence matters when
+    // preparing an implementer’s prompt, so we can write a sample note
+    // directly.
     async fn record_review(bailiff: &Arc<NotesRepo>, plan_id: PlanId) {
         let bailiff = Arc::clone(bailiff);
         tokio::task::spawn_blocking(move || {
@@ -614,10 +414,8 @@ mod end_to_end_tests {
         }
     }
 
-    /// Happy path: submit a plan, plant an `accepted` decision, then
-    /// drive `submit_implement`. The implement note must decode from
-    /// bailiff's repo and reference the implementer's writ-side OID;
-    /// the implementer's session must close.
+    // After acceptance, an implementation run should leave a note pointing to
+    // writ’s result.
     #[tokio::test]
     #[ignore = "the implementer's WorkspaceWrite run carries a workspace bootstrap, which routes RunAgent to the VM arm; the in-process test broker has no VM to serve it"]
     async fn submit_implement_round_trips_through_open_run_write_close() {
@@ -631,10 +429,8 @@ mod end_to_end_tests {
         let allowed = AllowedSigners::from_openssh_lines(SIGNING_PUB).unwrap();
         let client = WritClient::new(&socket_path);
 
-        // `cat` echoes its stdin to stdout — submitting "the plan
-        // body" produces an envelope whose stdout *is* "the plan
-        // body". This is the round-trip property the implement
-        // workflow hangs on for prompt composition.
+        // The planner is `cat`, so the instructions we submit become the plan
+        // text.
         let plan_body = "# Plan\n\nReplace bar with baz.\n";
         let plan_id =
             record_submission(&bailiff, &client, &writ_repo_path, &allowed, plan_body).await;
@@ -698,12 +494,7 @@ mod end_to_end_tests {
         broker_task.stop().await;
     }
 
-    /// Pre-RPC: `submit_implement` against a plan id that has no
-    /// submission note returns `IllegalTransition` *without
-    /// opening a session*. The variant alone witnesses that
-    /// `open_session` was never reached — `submit_implement` returns
-    /// `IllegalTransition` strictly before the
-    /// `client.open_session` call.
+    // An unused plan ID must fail before writ is contacted.
     #[tokio::test]
     async fn submit_implement_returns_plan_submission_missing_without_opening_session() {
         let tmp = tempfile::tempdir().unwrap();
@@ -737,9 +528,6 @@ mod end_to_end_tests {
                 source,
             } => {
                 assert_eq!(found, plan_id);
-                // Strictly more informative than the old
-                // `PlanSubmissionMissing`: the error now names the
-                // state observed, not just the note that was missing.
                 assert_eq!(source.state, PlanState::Absent);
                 assert_eq!(source.stage, PlanStage::Implement);
             }
@@ -749,10 +537,7 @@ mod end_to_end_tests {
         broker_task.stop().await;
     }
 
-    /// Pre-RPC: a plan with a submission note but *no decision note*
-    /// surfaces `IllegalTransition` without opening a session. Verifies
-    /// that the decision gate fires distinctly from the submission
-    /// gate so an operator can tell which precondition tripped.
+    // A submission alone doesn’t authorise an implementation.
     #[tokio::test]
     async fn submit_implement_returns_plan_not_decided_when_no_decision_recorded() {
         let tmp = tempfile::tempdir().unwrap();
@@ -799,10 +584,7 @@ mod end_to_end_tests {
         broker_task.stop().await;
     }
 
-    /// Pre-RPC: a plan with a *rejected* decision note surfaces
-    /// `IllegalTransition` without opening a session. Verifies the gate's
-    /// negative-acceptance branch fires distinctly from the
-    /// no-decision branch.
+    // A rejected plan must never start an implementer.
     #[tokio::test]
     async fn submit_implement_returns_plan_rejected_when_decision_is_rejected() {
         let tmp = tempfile::tempdir().unwrap();
@@ -851,14 +633,8 @@ mod end_to_end_tests {
         broker_task.stop().await;
     }
 
-    /// Implementing a reviewed plan that has **no verdict yet** is
-    /// refused, pre-RPC: the operator's verdict is the last gate before
-    /// a `WorkspaceWrite`-capable agent run, so "reviewed but nobody
-    /// has decided" must not reach it.
-    ///
-    /// Unlike its siblings this test needs no VM: the gate fires
-    /// before any RPC, so it does not depend on the workspace
-    /// plumbing that has the round-trip tests ignored.
+    // A review alone doesn’t authorise an implementation. This check runs
+    // before any VM is needed.
     #[tokio::test]
     async fn submit_implement_refuses_an_undecided_plan_before_any_rpc() {
         let tmp = tempfile::tempdir().unwrap();
@@ -924,24 +700,9 @@ mod end_to_end_tests {
         broker_task.stop().await;
     }
 
-    /// A repeat call starts a **new attempt** rather than being
-    /// refused.
-    ///
-    /// Was `submit_implement_returns_already_implemented_on_repeat_call`,
-    /// which asserted the opposite: the pre-slice-4 duplicate gate
-    /// existed so an accidental double-click could not push twice.
-    /// Slice 4 made repeating this stage the point — fan-out is N
-    /// implementer runs on one accepted plan — so the guarantee moves
-    /// rather than disappearing: the *earlier attempt's note is
-    /// untouched*, which is what stops a repeat from rewriting a
-    /// completed run's audit record.
-    ///
-    /// Still `#[ignore]`d (the attribute says why), so this encodes the
-    /// intended contract without having been observed to hold. The
-    /// runnable half of the same claim is
-    /// `several_implementer_attempts_coexist_on_one_plan` in
-    /// `bailiff_plan_write::stage_tests`, which drives the note writes
-    /// directly.
+    // The second call must record a new attempt without changing the first
+    // note. The separate stage writer tests cover both notes without
+    // requiring a VM.
     #[tokio::test]
     #[ignore = "the implementer's WorkspaceWrite run carries a workspace bootstrap, which routes RunAgent to the VM arm; the in-process test broker has no VM to serve it"]
     async fn submit_implement_repeat_call_starts_a_new_attempt() {
@@ -1010,11 +771,7 @@ mod end_to_end_tests {
             "first implementer session must remain closed",
         );
 
-        // Witness 2: attempt zero's note still records the *first*
-        // run's envelope. This is the guarantee the old duplicate gate
-        // provided and the one that must survive repeatability — a
-        // second attempt may not rewrite a completed run's audit
-        // record.
+        // Read the first note again to catch an overwrite.
         let bailiff_for_read = Arc::clone(&bailiff);
         let plan_ref = plan_notes_ref(plan_id);
         let oid = first.implement_note_oid.clone();
@@ -1049,32 +806,9 @@ mod end_to_end_tests {
         broker_task.stop().await;
     }
 
-    /// Concurrent `submit_implement` against the same plan:
-    /// **every** call succeeds, and they land on distinct, dense
-    /// attempts.
-    ///
-    /// Was `concurrent_submit_implement_serialises_on_the_duplicate_gate`,
-    /// which required one success and two `IllegalTransition`s. Slice
-    /// 4 made the stage repeatable, so the thing being witnessed
-    /// changes but does not weaken: the guard still serialises the
-    /// callers, and what serialisation buys is now *distinct attempt
-    /// indices* rather than *one winner*.
-    ///
-    /// That is still the in-process atomicity invariant [`PlanGuard`]
-    /// is the primitive of. Each caller reads the attempt set and
-    /// writes its note under one held lock, so a second caller blocks
-    /// until the first has either landed its note (making the next
-    /// index free) or failed and released. Without the
-    /// workflow-spanning guard two callers could read the same
-    /// `next_free`, both open `WorkspaceWrite` sessions, both run
-    /// agents, and only one survive the write — by which time the
-    /// loser's side effects are already loose. So the load-bearing
-    /// assertion is that **no call fails with `AlreadyRecorded`**:
-    /// that variant means two callers picked the same index, which is
-    /// exactly the race the lock exists to prevent.
-    ///
-    /// Still `#[ignore]`d (the attribute says why), so this encodes the
-    /// intended contract without having been observed to hold.
+    // Three simultaneous calls should get three consecutive attempt numbers.
+    // If two chose the same number, both agents could push changes before one
+    // note write failed.
     #[tokio::test]
     #[ignore = "the implementer's WorkspaceWrite run carries a workspace bootstrap, which routes RunAgent to the VM arm; the in-process test broker has no VM to serve it"]
     async fn concurrent_submit_implement_serialises_into_distinct_attempts() {
@@ -1096,11 +830,7 @@ mod end_to_end_tests {
         record_review(&bailiff, plan_id).await;
         record_decision(&bailiff, plan_id, Decision::Accepted).await;
 
-        // Three concurrent calls is enough to exercise the
-        // queue-on-`acquire` path while keeping the test runtime
-        // modest. `tokio::join!` polls the three futures on a single
-        // task, which is exactly the in-process-concurrency case the
-        // guard exists to make atomic.
+        // Three callers exercise both acquiring the lock and waiting for it.
         let call = |label: &str| {
             let label = label.to_string();
             let client_ref = &client;
@@ -1127,9 +857,7 @@ mod end_to_end_tests {
 
         let successes: Vec<_> = outcomes.iter().filter_map(|r| r.as_ref().ok()).collect();
         let failures: Vec<_> = outcomes.iter().filter_map(|r| r.as_ref().err()).collect();
-        // Any failure is a bug now, but `AlreadyRecorded` is the
-        // specific one that means the lock did not hold: two callers
-        // read the same `next_free` and raced for the same seed.
+        // AlreadyRecorded would mean two callers chose the same number.
         for err in &failures {
             assert!(
                 !matches!(err, SubmitImplementError::WriteImplementNote { .. }),
@@ -1170,11 +898,7 @@ mod end_to_end_tests {
             vec![0, 1, 2],
         );
 
-        // All three sessions writ recorded must be closed — both the
-        // succeeding caller and the two callers that surfaced
-        // `IllegalTransition` before opening any session leave a
-        // tidy audit trail. The losers never opened sessions, so
-        // only the winner's session id should appear in the log.
+        // Every session should be closed after the calls return.
         let winner_session = successes[0].implementer_session_id;
         let audit = Arc::clone(&state.audit);
         let row = tokio::task::spawn_blocking(move || audit.get_session(winner_session))
