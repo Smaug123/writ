@@ -15,6 +15,7 @@
 //! stderr and exit with code 1.
 
 use std::io::{BufRead, BufReader, Write};
+use std::os::fd::AsFd as _;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
@@ -22,6 +23,10 @@ use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
 
 use writ::agent_run::{AgentPrompt, CorrelationId};
 use writ::cli::identity::{capture_operator_identity, resolve_reconcile_outcome};
+use writ::cli::interactive::{
+    NOT_INTERACTIVE, attach_container_args, commands_for_running_vm, hold_guest_command,
+    wait_for_input,
+};
 use writ::cli::output::{
     write_agent_vm_sessions, write_staged_push_changes, write_staged_push_detail,
     write_staged_push_summaries, write_untrusted_text,
@@ -217,6 +222,43 @@ enum AgentCmd {
         /// digits, underscores or hyphens.
         #[arg(long, value_parser = parse_correlation_id)]
         correlation_id: Option<CorrelationId>,
+    },
+    /// Start a VM with a copy of a repository, and work with an agent in this
+    /// terminal.
+    ///
+    /// When you leave the agent, you are asked whether to stop the VM. If you
+    /// don't, or if you lose the terminal, use `writ agent attach` to go back
+    /// to it.
+    Interactive {
+        /// GitHub repository to clone into the VM.
+        #[arg(long)]
+        repo: String,
+        /// Which agent to run. This also decides which GitHub App to use.
+        #[arg(long, value_parser = parse_agent_kind)]
+        agent: AgentKind,
+        /// Model to pass to the agent.
+        #[arg(long)]
+        model: String,
+        /// Human-readable description stored in the audit log.
+        #[arg(long)]
+        label: Option<String>,
+        /// Destination path for the clean checkout. Defaults to /workspace/<repo-name>.
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        /// Workspace warmup level to complete before starting the agent.
+        #[arg(long, value_enum, default_value = "devshell")]
+        warm: WorkspaceWarmArg,
+        /// Apple's `container` program. Set this if it isn't on your PATH.
+        #[arg(long, default_value = "container")]
+        container: PathBuf,
+    },
+    /// Go back to a VM that `writ agent interactive` started. This starts a new
+    /// agent in the same directory.
+    Attach {
+        session_id: String,
+        /// Apple's `container` program. Set this if it isn't on your PATH.
+        #[arg(long, default_value = "container")]
+        container: PathBuf,
     },
     /// Compare a signed run note with this daemon's audit log and output files.
     ///
@@ -445,12 +487,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let id: SessionId = session_id
                     .parse()
                     .map_err(|e| format!("invalid session ID: {e}"))?;
-                let msg = ClientMessage::StopAgentVm { session_id: id };
-                match call_with_timeout(&socket_path(&socket)?, &msg, AGENT_VM_CALL_TIMEOUT)? {
-                    ServerMessage::AgentVmStopped => {}
-                    ServerMessage::Error { message } => return Err(message.into()),
-                    other => return Err(format!("unexpected response: {other:?}").into()),
-                }
+                stop_agent_vm(&socket_path(&socket)?, id)?;
             }
             AgentVmCmd::List => {
                 let msg = ClientMessage::ListAgentVms {};
@@ -499,6 +536,42 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     AgentPrompt::try_new(prompt)?,
                     correlation_id,
                 )?;
+            }
+            AgentCmd::Interactive {
+                repo,
+                agent,
+                model,
+                label,
+                workspace,
+                warm,
+                container,
+            } => {
+                require_terminal()?;
+                let warm = warm.into();
+                let workspace = build_workspace_bootstrap_from_repo(repo, workspace, warm)?;
+                let guest_command = hold_guest_command(agent, &model, warm);
+                let socket = socket_path(&socket)?;
+                eprintln!("starting the VM and preparing the checkout; this can take minutes");
+                let (session_id, _) = request_agent_vm(
+                    &socket,
+                    label,
+                    Some(agent),
+                    Some(model),
+                    Some(workspace),
+                    guest_command,
+                )?;
+                println!("session_id={session_id}");
+                attach_to_agent(&socket, &container, session_id)?;
+            }
+            AgentCmd::Attach {
+                session_id,
+                container,
+            } => {
+                require_terminal()?;
+                let session_id = session_id
+                    .parse()
+                    .map_err(|e| format!("invalid session ID: {e}"))?;
+                attach_to_agent(&socket_path(&socket)?, &container, session_id)?;
             }
             AgentCmd::Verify { envelope } => {
                 verify_agent_run(&socket_path(&socket)?, &envelope)?;
@@ -717,6 +790,27 @@ fn start_agent_vm(
     workspace: Option<AgentVmWorkspaceBootstrap>,
     guest_command: Vec<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let (session_id, broker_url) = request_agent_vm(
+        socket_path,
+        label,
+        agent_kind,
+        agent_model,
+        workspace,
+        guest_command,
+    )?;
+    println!("session_id={session_id}");
+    println!("broker_url={broker_url}");
+    Ok(())
+}
+
+fn request_agent_vm(
+    socket_path: &Path,
+    label: Option<String>,
+    agent_kind: Option<AgentKind>,
+    agent_model: Option<String>,
+    workspace: Option<AgentVmWorkspaceBootstrap>,
+    guest_command: Vec<String>,
+) -> Result<(SessionId, String), Box<dyn std::error::Error>> {
     let timeout = if workspace.is_some() {
         AGENT_VM_WORKSPACE_CALL_TIMEOUT
     } else {
@@ -733,14 +827,96 @@ fn start_agent_vm(
         ServerMessage::AgentVmStarted {
             session_id,
             broker_url,
-        } => {
-            println!("session_id={session_id}");
-            println!("broker_url={broker_url}");
-            Ok(())
-        }
+        } => Ok((session_id, broker_url)),
         ServerMessage::Error { message } => Err(message.into()),
         other => Err(format!("unexpected response: {other:?}").into()),
     }
+}
+
+fn stop_agent_vm(
+    socket_path: &Path,
+    session_id: SessionId,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let msg = ClientMessage::StopAgentVm { session_id };
+    match call_with_timeout(socket_path, &msg, AGENT_VM_CALL_TIMEOUT)? {
+        ServerMessage::AgentVmStopped => Ok(()),
+        ServerMessage::Error { message } => Err(message.into()),
+        other => Err(format!("unexpected response: {other:?}").into()),
+    }
+}
+
+fn require_terminal() -> Result<(), &'static str> {
+    use std::io::IsTerminal;
+    if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+        Ok(())
+    } else {
+        Err(
+            "`writ agent interactive` has to be run in a terminal; use `writ agent run` instead if you don't have one",
+        )
+    }
+}
+
+/// Run the agent for a session in this terminal. When it exits, ask whether to
+/// stop the VM, and only stop it if the answer is yes.
+fn attach_to_agent(
+    socket: &Path,
+    container: &Path,
+    session_id: SessionId,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let msg = ClientMessage::ListAgentVms {};
+    let sessions = match call_with_timeout(socket, &msg, AGENT_VM_CALL_TIMEOUT)? {
+        ServerMessage::AgentVmSessions { sessions } => sessions,
+        ServerMessage::Error { message } => return Err(message.into()),
+        other => return Err(format!("unexpected response: {other:?}").into()),
+    };
+    let session = sessions
+        .into_iter()
+        .find(|session| session.session_id == session_id)
+        .ok_or_else(|| format!("there is no agent VM with session id {session_id}"))?;
+
+    let terminal: Vec<_> = ["TERM", "COLORTERM"]
+        .into_iter()
+        .filter_map(|name| Some((name, std::env::var_os(name)?)))
+        .collect();
+    let default_socket = socket_path(&None).ok();
+    let still_running = format!(
+        "The VM is still running. Go back to it or stop it with:\n{}",
+        commands_for_running_vm(
+            session_id,
+            (Some(socket) != default_socket.as_deref()).then_some(socket),
+            container,
+        ),
+    );
+    let ended = writ_core::process_spawn::spawn(
+        std::process::Command::new(container)
+            .args(attach_container_args(&session.vm_name, &terminal)),
+    )
+    .map_err(|e| format!("cannot run {}: {e}\n{still_running}", container.display()))?
+    .wait();
+    wait_for_input(std::io::stdin().as_fd())
+        .map_err(|e| format!("cannot use the terminal again: {e}\n{still_running}"))?;
+    let status = ended.map_err(|e| format!("lost track of the agent: {e}\n{still_running}"))?;
+    if status.code() == Some(NOT_INTERACTIVE) {
+        return Err(format!("cannot attach to session {session_id}").into());
+    }
+
+    let mut out = std::io::stdout();
+    write!(
+        out,
+        "Stop the VM and discard everything in it that was not pushed? [y/N] "
+    )?;
+    out.flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    if matches!(answer.trim(), "y" | "Y" | "yes") {
+        stop_agent_vm(socket, session_id)?;
+    } else {
+        writeln!(out, "{still_running}")?;
+    }
+    if !status.success() {
+        return Err(format!("the agent ended with {status}").into());
+    }
+    Ok(())
 }
 
 /// Check the output digest locally and prepare the metadata and signature for the

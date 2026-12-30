@@ -349,6 +349,14 @@ deadline, and with it the reason to abandon a run writd has already named.
 Refusals happen at `enqueue`, before the per-session lock is registered and
 before any ids are handed out, so a rejected start leaves nothing behind.
 
+**Interactive agents** (`cli/interactive.rs`). `writ agent interactive` uses
+`StartAgentVm` with a guest command that prepares the workspace, saves its environment
+to a file and then sleeps. The CLI starts the agent itself, by running
+`container exec` in the operator's terminal. Apart from the commands that build images,
+nothing else in the CLI runs `container` directly. The VM keeps running until the
+operator stops it, so they can lose their terminal and use `writ agent attach` to go
+back.
+
 **`StartAgentRun` is accept-then-start.** `accept_agent_run_session` is not
 `async`: it validates, mints the session and run ids, takes a place in the queue,
 and returns. Dispatch answers `AgentRunAccepted { session_id, run_id }` from that
