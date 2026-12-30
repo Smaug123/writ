@@ -157,14 +157,55 @@ impl GitDataClient {
         Ok(parsed.sha)
     }
 
-    /// Return the current commit ID of the named branch. Pass the branch name as
-    /// written in Git, including any slashes. The response must identify a
-    /// commit.
-    pub async fn get_branch_head(
+    /// List every branch and the commit it points to.
+    ///
+    /// Branches can move while we fetch the pages, so the result isn't a
+    /// snapshot. Every commit in it was on GitHub at some point during the
+    /// call. Return an error if there are more than [`MAX_LISTED_BRANCHES`]
+    /// branches.
+    pub async fn list_branch_heads(
+        &self,
+        repo: &RepoRef,
+    ) -> Result<Vec<(String, GitObjectId)>, GitDataError> {
+        let mut heads = Vec::new();
+        // A full page means that there might be another one, so allow one extra
+        // request in case the repository has exactly the maximum number of
+        // branches.
+        for page in 1..=MAX_LISTED_BRANCHES / BRANCHES_PER_PAGE + 1 {
+            let path = format!("branches?per_page={BRANCHES_PER_PAGE}&page={page}");
+            let response = self
+                .request(reqwest::Method::GET, repo, &path)
+                .timeout(self.small_call)
+                .send()
+                .await?;
+            let response = into_success(response).await?;
+            let listed: Vec<ListedBranch> = response.json().await?;
+            let last = listed.len() < BRANCHES_PER_PAGE;
+            heads.extend(listed.into_iter().map(|b| (b.name, b.commit.sha)));
+            if heads.len() > MAX_LISTED_BRANCHES {
+                break;
+            }
+            if last {
+                return Ok(heads);
+            }
+        }
+        Err(GitDataError::TooManyBranches {
+            max: MAX_LISTED_BRANCHES,
+        })
+    }
+
+    /// Return where the named branch is, or [`BranchState::Absent`] if it
+    /// doesn't exist. Pass the branch name as written in Git, including any
+    /// slashes. The branch must point to a commit.
+    ///
+    /// GitHub also returns 404 if the token can't see the repository, so
+    /// `Absent` doesn't prove that the branch is missing. That's safe, because
+    /// [`create_ref`](Self::create_ref) then fails.
+    pub async fn branch_state(
         &self,
         repo: &RepoRef,
         branch: &GitBranchName,
-    ) -> Result<GitObjectId, GitDataError> {
+    ) -> Result<BranchState, GitDataError> {
         // Keep separators in names such as feature/foo, but encode characters
         // such as # in release#1 so the URL has no unintended fragment.
         let path = format!(
@@ -176,6 +217,9 @@ impl GitDataClient {
             .timeout(self.small_call)
             .send()
             .await?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(BranchState::Absent);
+        }
         let response = into_success(response).await?;
         let parsed: GetRefResponse = response.json().await?;
         if parsed.object.object_type != "commit" {
@@ -184,14 +228,14 @@ impl GitDataClient {
                 object_type: parsed.object.object_type,
             });
         }
-        Ok(parsed.object.sha)
+        Ok(BranchState::At(parsed.object.sha))
     }
 
     /// Ask GitHub to fast-forward the branch to `new_head`. The client always
     /// sends `force: false`. A successful response confirms the update. GitHub
     /// can reject it if the branch has moved.
     ///
-    /// Check the expected tip separately with [`Self::get_branch_head`]. The two
+    /// Check the expected tip separately with [`Self::branch_state`]. The two
     /// requests are not atomic.
     pub async fn update_ref(
         &self,
@@ -217,14 +261,49 @@ impl GitDataClient {
         into_success(response).await?;
         Ok(())
     }
+
+    /// Create the named branch at `head`, which must be a commit that GitHub
+    /// already has.
+    ///
+    /// GitHub rejects this if the branch already exists, even if it points at
+    /// the same commit. This means we can't move a branch that someone else
+    /// created first.
+    pub async fn create_ref(
+        &self,
+        repo: &RepoRef,
+        branch: &GitBranchName,
+        head: &GitObjectId,
+    ) -> Result<(), GitDataError> {
+        let body = CreateRefBody {
+            ref_name: &branch.as_heads_ref(),
+            sha: head,
+        };
+        let response = self
+            .request(reqwest::Method::POST, repo, "git/refs")
+            .timeout(self.small_call)
+            .json(&body)
+            .send()
+            .await?;
+        // Only a 201 means that the branch was created. If GitHub redirects the
+        // request, the HTTP client follows it with a `GET`, which could return
+        // 200 without creating anything.
+        if response.status() == reqwest::StatusCode::CREATED {
+            return Ok(());
+        }
+        Err(api_error(response).await)
+    }
 }
 
 /// The response if GitHub answered 2xx, else the status and body it sent.
 async fn into_success(response: reqwest::Response) -> Result<reqwest::Response, GitDataError> {
-    let status = response.status();
-    if status.is_success() {
+    if response.status().is_success() {
         return Ok(response);
     }
+    Err(api_error(response).await)
+}
+
+async fn api_error(response: reqwest::Response) -> GitDataError {
+    let status = response.status();
     let body = response.text().await.unwrap_or_default();
-    Err(GitDataError::ApiError { status, body })
+    GitDataError::ApiError { status, body }
 }
