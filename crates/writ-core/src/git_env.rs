@@ -1,167 +1,54 @@
-//! The one hardened Git environment recipe, shared by every crate.
+//! Choose the Git settings for a command that Writ runs.
 //!
-//! Shelling out to `git` against untrusted input is only safe if git cannot
-//! discover configuration the caller did not choose. That means denying *every*
-//! config source at once: an override covering all but one still lets that one
-//! through, and the resulting hole is invisible at the call site because the code
-//! there looks careful.
+//! For a repository Writ manages, use [`apply_clean_git_config`]. It disables
+//! automatic maintenance so the broker can inspect the object store after Git
+//! exits. For example, a detached maintenance process started by `git fetch` could
+//! remove a temporary pack index between listing it and opening it. The broker can
+//! still request compaction explicitly with `git gc`.
 //!
-//! The recipe must be sufficient on its own: production callers also call
-//! `env_clear`, but "safe because every caller does something else too" is not
-//! a property worth relying on, and the test helpers layer the recipe over an
-//! inherited environment.
+//! For the guest's Git or a Nix process that needs its own writable home directory,
+//! use [`apply_git_config_denials`]. Those repositories manage their own
+//! maintenance.
 //!
-//! It lives in `writ-core` so that the host daemon, the guest client, and every
-//! crate's test helpers derive from the same constant, and
-//! `a_git_named_helper_must_apply_the_recipe_to_its_own_command` in
-//! `tests/shared_hardening_helpers.rs` checks that each git-named helper applies
-//! it. That guard is a backstop: the durable form of the invariant is a
-//! construction boundary, where a runnable git `Command` cannot be obtained
-//! without the recipe having been applied.
+//! Both helpers disable system and global Git configuration and remove inherited
+//! Git configuration overrides. They leave repository configuration and unrelated
+//! environment variables alone. If a child must inherit only selected variables,
+//! call `env_clear` first and add back what it needs, such as `PATH`.
 //!
-//! ## What each variable denies
-//!
-//! * `GIT_CONFIG_NOSYSTEM=1` — `/etc/gitconfig`. Preferred over
-//!   `GIT_CONFIG_SYSTEM=/dev/null`: it is a categorical refusal rather than a
-//!   redirect, so it cannot be defeated by a path that becomes readable.
-//! * `GIT_CONFIG_GLOBAL=/dev/null` — `~/.gitconfig` and
-//!   `$XDG_CONFIG_HOME/git/config`.
-//! * `GIT_CONFIG_COUNT` — bounds the numbered `GIT_CONFIG_KEY_<n>` /
-//!   `GIT_CONFIG_VALUE_<n>` pairs: git reads slots `0..count` and ignores the
-//!   rest. `0` in [`GIT_CONFIG_DENY_ENV`], which denies the channel outright and
-//!   is easy to forget precisely because it looks like a no-op.
-//!   [`CLEAN_GIT_CONFIG_ENV`] instead sets the count to the number of pairs *it*
-//!   fills, which denies inherited pairs just as completely — an inherited slot
-//!   below the count is overwritten, and one at or above it is out of range. See
-//!   "What the clean recipe imposes" below.
-//! * `GIT_CONFIG_PARAMETERS=` (empty) — the *separate* channel git uses
-//!   internally to propagate `-c` overrides to subprocesses. Git parses it
-//!   independently of `GIT_CONFIG_COUNT`, so zeroing the count does **not**
-//!   neutralise it: with `GIT_CONFIG_COUNT=0` set, an inherited
-//!   `GIT_CONFIG_PARAMETERS="'core.pager=INJECTED'"` still reaches git
-//!   (verified against git 2.x). Empty parses as "no parameters"; unsetting
-//!   would also work, but an explicit empty value survives being merged into an
-//!   env a caller builds up in any order.
-//!
-//! And one variable that must be *removed* rather than set
-//! ([`GIT_CONFIG_REMOVE_ENV`]):
-//!
-//! * `GIT_CONFIG` — `git config` treats this as `--file`, so it overrides the
-//!   whole recipe for exactly the command writ uses to *validate* a repo
-//!   (`core.bare`, `extensions.objectformat`). None of the settings above
-//!   neutralises it. It cannot be handled by setting a value: `GIT_CONFIG=/dev/null`
-//!   makes `git config <name> <value>` fail to lock and silently lose the write,
-//!   which is worse than the disease. It also cannot be expressed as a
-//!   `(name, value)` pair at all — which is why [`apply_clean_git_config`] and its
-//!   siblings, not the constants, are the sanctioned way to apply the recipe.
-//!   (Scope, measured on git 2.54: `GIT_CONFIG` affects `git config` only — a
-//!   non-config command ignores it — and with an explicit selector like `--local`
-//!   git errors rather than silently reading the wrong file.)
-//!
-//! * `HOME=/dev/null` — dotfiles that helpers read regardless of the
-//!   `GIT_CONFIG_*` overrides: credential helpers, hook scripts, and anything
-//!   invoked via `core.editor` / `pre-receive`. Only in
-//!   [`CLEAN_GIT_CONFIG_ENV`], because a caller that needs a real `HOME` (nix
-//!   fetching a flake input) must still get the config denials.
-//!
-//! ## What the clean recipe *imposes*: no background maintenance
-//!
-//! Everything above denies configuration. [`GIT_IMPOSED_CONFIG`] asserts some,
-//! and it is in [`CLEAN_GIT_CONFIG_ENV`] only:
-//!
-//! * `maintenance.auto=false` — stops `git maintenance run --auto --quiet
-//!   --detach`, a process that outlives the command that spawned it and keeps
-//!   writing to `objects/`.
-//! * `gc.auto=0` — the older `git gc --auto` path. Measured on git 2.54 this is
-//!   *not* what suppresses the spawn: `maintenance.auto=false` alone takes it to
-//!   zero and `gc.auto=0` alone leaves it at one. It is kept for older git and
-//!   for a direct `git gc --auto`, not because it is load-bearing here.
-//!
-//! writd runs git against repositories it owns and then reasons about what is in
-//! them — object graphs, ancestry, which refs exist. A detached process
-//! rewriting the store underneath that reasoning is exactly the nonlocal effect
-//! this codebase rejects, and it is not hypothetical: it produced a CI failure
-//! where `clone_local` enumerated `objects/pack/`, saw maintenance's transient
-//! `.tmp-<pid>-pack-*.idx`, and got ENOENT when it opened it a moment later. The
-//! pid in that filename belonged to neither the test nor its clone.
-//!
-//! `git fetch` is the whole live blast radius, which is worth knowing precisely
-//! because it is smaller than it sounds. Measured on git 2.54, `fetch` spawns
-//! maintenance and `notes add`, `hash-object -w` and `bundle unbundle` do not —
-//! so of writd's own commands it is the notes-repo fetch and the push staging
-//! store's fetch that were leaving a second writer behind. (`git commit` spawns
-//! it too, which is what the fixtures hit.)
-//!
-//! **This does not remove writ's ability to compact.** The `*.auto` knobs gate
-//! only the *uninvited* run: an explicit `git gc` still packs (verified — 90
-//! loose objects to 0 under this recipe), as does `git maintenance run
-//! --task=gc`. What the recipe buys is that compaction happens when writ says
-//! so, not concurrently with a read writ is midway through. Deciding *when* writ
-//! says so is a separate, still-open question; until it is answered these repos
-//! accumulate loose objects, which is a disk cost rather than a correctness one.
-//!
-//! ### Why the denial set does not impose this
-//!
-//! [`GIT_CONFIG_DENY_ENV`]'s callers are nix fetching a flake input (git
-//! operating on *nix's* caches) and the guest's own git inside the agent VM.
-//! Suppressing auto-maintenance there would make writ responsible for compacting
-//! directories it does not own, in the nix case, and would be pointless in the
-//! guest case, where the whole filesystem dies with the VM. The denial set keeps
-//! `GIT_CONFIG_COUNT=0`.
-//!
-//! ### What this mechanism cannot reach
-//!
-//! `git push` to a local path **strips `GIT_CONFIG_COUNT`** from the environment
-//! it hands `receive-pack` (it is in git's `local_repo_env`, so config does not
-//! leak across a repository boundary). The `GIT_CONFIG_KEY_<n>` variables
-//! survive, but with no count git reads none of them, so `receive-pack` runs
-//! with `maintenance.auto` unset and spawns maintenance in the destination
-//! repository. Passing `-c` on the pushing command does not help either, for the
-//! same reason. Verified directly, via a `--receive-pack` wrapper that dumped
-//! what the child saw.
-//!
-//! Nothing in writd pushes into a repository it owns, so this is not a live hole
-//! — but it is the kind of gap that reads as covered. A future path that does
-//! would have to set the config *in the destination repository* instead.
+//! A local `git push` starts `receive-pack` without the numbered settings. To
+//! control maintenance at that destination, configure the receiving repository
+//! itself.
 
-/// The `GIT_CONFIG_*` overrides that deny git every configuration source.
-///
-/// Use this when the caller supplies its own `HOME` for another reason; use
-/// [`CLEAN_GIT_CONFIG_ENV`] otherwise. Never use a subset.
+/// Environment settings that ignore system and global configuration and inherited
+/// Git options. Use [`apply_git_config_denials`] to remove `GIT_CONFIG` as well.
 pub const GIT_CONFIG_DENY_ENV: [(&str, &str); 4] = [
     ("GIT_CONFIG_NOSYSTEM", "1"),
     ("GIT_CONFIG_GLOBAL", "/dev/null"),
+    // Git reads GIT_CONFIG_PARAMETERS independently of the numbered key/value
+    // pairs. Clear both channels.
     ("GIT_CONFIG_COUNT", "0"),
     ("GIT_CONFIG_PARAMETERS", ""),
 ];
 
-/// Git config settings the clean recipe *imposes*, as `(name, value)` config
-/// pairs rather than environment variables.
-///
-/// Different in kind from everything else in this module: the rest of the recipe
-/// denies configuration, and this asserts some. See the module docs for what
-/// writd is buying and what it is taking on.
+// Modern Git can start detached maintenance even with gc.auto=0. Keep both settings
+// to cover older Git and explicit git gc --auto calls.
+/// Git options that prevent automatic maintenance in Writ's repositories. Explicit
+/// maintenance commands still work.
 pub const GIT_IMPOSED_CONFIG: [(&str, &str); 2] = [("maintenance.auto", "false"), ("gc.auto", "0")];
 
-/// Variables the recipe must *remove* rather than set. See the module docs for
-/// why `GIT_CONFIG` cannot be neutralised with a value.
-///
-/// Because this exists, the constants alone are never the whole recipe. Prefer
-/// [`apply_clean_git_config`] / [`apply_git_config_denials`].
+// git config treats GIT_CONFIG as --file. Redirecting it to /dev/null would also
+// redirect writes intended for the repository.
+/// Environment variables that must be absent. Both command helpers remove these as
+/// well as adding their settings.
 pub const GIT_CONFIG_REMOVE_ENV: [&str; 1] = ["GIT_CONFIG"];
 
-/// [`GIT_CONFIG_DENY_ENV`] plus `HOME=/dev/null` plus [`GIT_IMPOSED_CONFIG`]:
-/// the full recipe for a caller operating on a repository writd owns.
-///
-/// Note `GIT_CONFIG_COUNT` is **not** `0` here, which is the one place this
-/// recipe reads differently from the denial set. The numbered channel is how the
-/// imposed settings are delivered, and the count is what makes an *inherited*
-/// numbered pair unreachable: git reads slots `0..count`, and every slot below
-/// the count is filled below. Keep them in step — `git_env`'s tests fail if the
-/// count and the pairs ever disagree.
+/// Settings for a repository Writ owns. Use [`apply_clean_git_config`] to apply
+/// these settings and remove [`GIT_CONFIG_REMOVE_ENV`] in one step.
 pub const CLEAN_GIT_CONFIG_ENV: [(&str, &str); 9] = [
     ("GIT_CONFIG_NOSYSTEM", "1"),
     ("GIT_CONFIG_GLOBAL", "/dev/null"),
+    // Git only reads numbered pairs below GIT_CONFIG_COUNT. Set every slot below
+    // that count to keep inherited pairs from taking effect.
     ("GIT_CONFIG_COUNT", "2"),
     ("GIT_CONFIG_PARAMETERS", ""),
     ("HOME", "/dev/null"),
@@ -171,25 +58,14 @@ pub const CLEAN_GIT_CONFIG_ENV: [(&str, &str); 9] = [
     ("GIT_CONFIG_VALUE_1", "0"),
 ];
 
-/// Apply the full hardened recipe to `command`: set [`CLEAN_GIT_CONFIG_ENV`] and
-/// remove [`GIT_CONFIG_REMOVE_ENV`].
+/// Configure a Git command for a repository Writ manages. This suppresses system
+/// and global configuration, inherited Git configuration overrides, home directory
+/// lookups via `HOME` and automatic maintenance.
 ///
-/// **Use this rather than `.envs(CLEAN_GIT_CONFIG_ENV)`.** The recipe is not just
-/// a set of values — `GIT_CONFIG` has to be *removed* — so applying the constant
-/// alone leaves a hole that looks nothing like a hole at the call site.
-/// `tests/shared_hardening_helpers.rs` enforces this: using the constants outside
-/// this module fails that guard.
-///
-/// Returns `command` so it drops into a builder chain:
-/// `apply_clean_git_config(&mut Command::new(git)).args(args).output()`.
-///
-/// Note this *adds* the overrides; it does not clear the inherited environment.
-/// A caller that must also strip inherited `GIT_DIR` / `GIT_WORK_TREE` /
-/// `GIT_OBJECT_DIRECTORY` has to call `env_clear` itself and re-add whatever it
-/// genuinely needs (typically just `PATH`) — the two concerns are separate, and
-/// conflating them here would silently break callers that rely on inheritance.
-/// A caller that does `env_clear` gets the removal for free but should still call
-/// this, so the recipe stays correct if the `env_clear` is ever dropped.
+/// The returned command can be used immediately, for example
+/// `apply_clean_git_config(&mut command).arg("fetch")`. Other variables, including
+/// `GIT_DIR` and `GIT_WORK_TREE`, are preserved. Call `env_clear` first if the
+/// child must start with an empty environment.
 pub fn apply_clean_git_config(command: &mut std::process::Command) -> &mut std::process::Command {
     for (name, value) in CLEAN_GIT_CONFIG_ENV {
         command.env(name, value);
@@ -200,8 +76,7 @@ pub fn apply_clean_git_config(command: &mut std::process::Command) -> &mut std::
     command
 }
 
-/// [`apply_clean_git_config`] for a tokio command: the same recipe applied
-/// to the `std` command tokio wraps, so the two cannot drift.
+/// Apply [`apply_clean_git_config`] to a Tokio command.
 #[cfg(feature = "host")]
 pub fn apply_clean_git_config_async(
     command: &mut tokio::process::Command,
@@ -210,16 +85,10 @@ pub fn apply_clean_git_config_async(
     command
 }
 
-/// The config *denials* only, for a caller that supplies its own `HOME` (nix
-/// fetching a flake input needs a writable one). Still removes `GIT_CONFIG`.
-///
-/// Note the difference from [`apply_clean_git_config`] is not only `HOME`: this
-/// also imposes nothing, so a caller using it gets no auto-maintenance
-/// suppression and its git *may* leave a detached background writer in whatever
-/// repository it touches. That is deliberate for the two callers this has — nix's
-/// own caches and the guest's git inside the VM, neither of which writd should
-/// take over compacting — and wrong for anything operating on a repository writd
-/// owns. See the module docs.
+/// Ignore system and global Git configuration and inherited Git configuration
+/// overrides. Leave `HOME` and automatic maintenance alone. Use this for Nix and
+/// guest commands that manage their own repositories. For Writ's repositories, use
+/// [`apply_clean_git_config`].
 pub fn apply_git_config_denials(command: &mut std::process::Command) -> &mut std::process::Command {
     for (name, value) in GIT_CONFIG_DENY_ENV {
         command.env(name, value);
@@ -230,8 +99,7 @@ pub fn apply_git_config_denials(command: &mut std::process::Command) -> &mut std
     command
 }
 
-/// [`apply_git_config_denials`] for a tokio command, by the same route as
-/// [`apply_clean_git_config_async`].
+/// Apply [`apply_git_config_denials`] to a Tokio command.
 #[cfg(feature = "host")]
 pub fn apply_git_config_denials_async(
     command: &mut tokio::process::Command,

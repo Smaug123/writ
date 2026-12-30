@@ -1,40 +1,25 @@
-//! Owner-only directories and files: the one place the mode-`0700`/`0600`
-//! recipe lives.
+//! Create directories and files that only the owner can access. The directory
+//! helpers use mode `0700` and the file helpers use `0600`. These operations block,
+//! so consider `spawn_blocking` on an async runtime.
 //!
-//! Every helper here requests the private mode **in the creating syscall**
-//! (`mkdir(2)` / `open(2)` with `O_CREAT|O_EXCL`), then sets it again
-//! afterwards. Both halves matter:
-//!
-//! - The kernel ANDs the requested mode with the inverse of the process
-//!   umask, so the *created* mode is never looser than requested. Creating at
-//!   the default mode and tightening afterwards would open a window in which
-//!   another local user could `openat` into the directory (or read the file)
-//!   and keep the descriptor across the later `chmod`, because POSIX checks
-//!   permissions at open time, not at use time.
-//! - Under a restrictive umask the created mode can be *tighter* than
-//!   requested (`0o600` on a directory the daemon then cannot write into, or
-//!   `0o000` on a file git must reopen by path), so the follow-up
-//!   `set_permissions` widens it back to exactly what was asked for. That step
-//!   is about the daemon's own access, not about anyone else's.
-//!
-//! The helpers are synchronous. Callers on an async runtime wrap them in
-//! `spawn_blocking` if the latency matters to them.
+//! Use trusted paths. When reusing a directory or file, some helpers change
+//! permissions on the existing path. Use [`create_dir_0700`] or [`create_new_0600`]
+//! if an existing entry should be an error.
 
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
+// Request private permissions at creation. Another user could open a file created
+// with looser permissions and keep the descriptor after chmod. Set the mode again
+// afterwards because umask can remove permissions the owner needs.
 const DIR_MODE: u32 = 0o700;
 const FILE_MODE: u32 = 0o600;
 
-/// `mkdir(path, 0700)`, failing with [`io::ErrorKind::AlreadyExists`] if
-/// anything is already there, then chmod to exactly `0700`.
-///
-/// For a directory the caller must own *exclusively*: a concurrent duplicate
-/// should be refused, not silently joined onto the same path. If the chmod
-/// fails after the `mkdir` succeeded the directory is removed again, so a
-/// retry can mint it afresh rather than colliding with a half-made one.
+/// Create a directory with mode `0700`. If anything already exists at `path`,
+/// return [`io::ErrorKind::AlreadyExists`]. If setting the final permissions fails,
+/// try to remove the new directory before returning the error.
 pub fn create_dir_0700(path: &Path) -> io::Result<()> {
     fs::DirBuilder::new().mode(DIR_MODE).create(path)?;
     if let Err(err) = fs::set_permissions(path, Permissions::from_mode(DIR_MODE)) {
@@ -44,9 +29,9 @@ pub fn create_dir_0700(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// `mkdir -p` with mode `0700` requested for every component it creates, then
-/// chmod the leaf to exactly `0700`. Only the leaf is pinned: an existing
-/// parent belongs to whoever made it.
+/// Create missing directories along `path`, requesting mode `0700` for each. Set
+/// the final directory to exactly `0700`, even if it already existed. Existing
+/// parents keep their permissions.
 pub fn create_dir_all_0700(path: &Path) -> io::Result<()> {
     fs::DirBuilder::new()
         .recursive(true)
@@ -55,11 +40,9 @@ pub fn create_dir_all_0700(path: &Path) -> io::Result<()> {
     fs::set_permissions(path, Permissions::from_mode(DIR_MODE))
 }
 
-/// [`create_dir_0700`], or, if `path` already exists, chmod it to exactly
-/// `0700` so a looser pre-existing directory cannot expose what is put in it.
-///
-/// For a *shared* directory any caller may lazily materialise: the first
-/// caller creates it, later ones tighten it.
+/// Create one directory or set the existing entry's permissions to `0700`. Use this
+/// when several callers share the directory and its parent already exists. The
+/// caller must ensure that any existing entry is the intended directory.
 pub fn ensure_dir_0700(path: &Path) -> io::Result<()> {
     match create_dir_0700(path) {
         Ok(()) => Ok(()),
@@ -70,9 +53,8 @@ pub fn ensure_dir_0700(path: &Path) -> io::Result<()> {
     }
 }
 
-/// `open(path, O_WRONLY|O_CREAT|O_EXCL, 0600)`, then chmod to exactly `0600`.
-/// Fails with [`io::ErrorKind::AlreadyExists`] if anything is already there.
-/// For callers that write the file themselves.
+/// Create a file with mode `0600` and return it open for writing. Returns
+/// [`io::ErrorKind::AlreadyExists`] if anything is already at `path`.
 pub fn create_new_0600(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
         .write(true)
@@ -83,9 +65,9 @@ pub fn create_new_0600(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-/// [`create_new_0600`], write `contents`, and `fsync` before returning, so
-/// the bytes are durable by the time the caller goes on to name the file to
-/// something else.
+/// Create a new file with mode `0600`, write `contents` and sync the file before
+/// returning. An existing entry is an error. A failed write can leave a partial
+/// file.
 pub fn write_new_0600(path: &Path, contents: &[u8]) -> io::Result<()> {
     use std::io::Write as _;
     let mut file = create_new_0600(path)?;
@@ -93,10 +75,9 @@ pub fn write_new_0600(path: &Path, contents: &[u8]) -> io::Result<()> {
     file.sync_all()
 }
 
-/// Create or truncate `path` at mode `0600`, chmod it to exactly `0600`
-/// (an existing inode keeps its old mode otherwise), and write `contents`.
-/// For a file that is legitimately rewritten, such as a token re-issued on a
-/// retried launch. Not fsynced.
+/// Create or truncate a file, set its mode to `0600` and write `contents`. For
+/// example, a retried launch can replace an earlier token. This does not sync the
+/// file.
 pub fn write_0600(path: &Path, contents: &[u8]) -> io::Result<()> {
     use std::io::Write as _;
     let mut file = OpenOptions::new()

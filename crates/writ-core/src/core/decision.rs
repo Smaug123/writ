@@ -1,42 +1,35 @@
 use super::{GitHubAccess, RepoRef};
 use serde::{Deserialize, Serialize};
 
-/// Access level for the `metadata` GitHub App permission. GitHub does not
-/// offer `metadata: write` — the permission is read-only by construction —
-/// so this one-variant enum keeps that invariant checkable by the type
-/// system. The request side achieves the same thing by giving
-/// [`super::GitHubRequest::Metadata`] no `access` field at all; this is the
-/// matching constraint on the grant side.
+/// GitHub grants read access to repository metadata. The corresponding request is
+/// [`super::GitHubRequest::Metadata`].
 #[derive(Copy, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MetadataAccess {
     Read,
 }
 
-/// The output of the policy engine: grant the request (possibly with narrowed
-/// scope and bounded TTL), or deny it.
+/// What policy permits for one request. Even after a grant decision, issuing the
+/// credential can still fail.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "result")]
 pub enum PolicyDecision {
+    /// Allow the broker to issue a credential with these permissions and maximum
+    /// lifetime.
     Grant {
         scope: GrantedScope,
         ttl: TtlSeconds,
     },
-    Deny {
-        reason: String,
-    },
+    /// Refuse the request and tell the agent why.
+    Deny { reason: String },
 }
 
-/// Ceiling on the effective lifetime of a grant, in seconds. Positive and
-/// bounded at construction time so that interior code can rely on
-/// `ttl > 0` and `ttl <= 3600`. Deserialisation runs the same check, so
-/// config-loaded values can't slip past the bounds.
+/// Maximum lifetime of a grant in seconds, from 1 to 3,600 inclusive. Configuration
+/// values must satisfy the same bounds.
 ///
-/// This is a *ceiling*, not an exact lifetime: backend mint steps compare
-/// the backend-reported expiry against `issued_at + ttl` (with a small
-/// skew tolerance) and refuse to produce a grant that would outlive it.
-/// The audit log's `expires_at` is always the backend-reported value, and
-/// may be shorter than `ttl` would imply.
+/// The broker checks the backend's expiry against this limit with a small allowance
+/// for clock skew. To find when a credential actually expires, use the grant's
+/// `expires_at` field.
 #[derive(Copy, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(try_from = "i64", into = "i64")]
 pub struct TtlSeconds(i64);
@@ -58,6 +51,9 @@ impl From<TtlSeconds> for i64 {
 pub const GITHUB_INSTALLATION_TOKEN_MAX_SECONDS: i64 = 3600;
 
 impl TtlSeconds {
+    /// Check the requested lifetime against
+    /// [`GITHUB_INSTALLATION_TOKEN_MAX_SECONDS`]. Zero and negative values are
+    /// errors.
     pub fn new(seconds: i64) -> Result<Self, TtlError> {
         if seconds <= 0 {
             return Err(TtlError::NonPositive(seconds));
@@ -70,11 +66,13 @@ impl TtlSeconds {
         }
         Ok(Self(seconds))
     }
+    /// Return the lifetime in whole seconds.
     pub fn as_i64(self) -> i64 {
         self.0
     }
 }
 
+/// Why a requested credential lifetime is outside the permitted range.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum TtlError {
     #[error("TTL must be positive, got {0}")]
@@ -83,8 +81,7 @@ pub enum TtlError {
     TooLong { got: i64, max: i64 },
 }
 
-/// The effective scope of a grant. One variant per backend, mirroring
-/// `CapabilityRequest`.
+/// The actions a credential permits and the backend where they apply.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "backend", content = "scope")]
 pub enum GrantedScope {
@@ -94,24 +91,20 @@ pub enum GrantedScope {
     GitHub(GitHubGrantedScope),
 }
 
+/// The repository and permissions covered by a GitHub grant.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct GitHubGrantedScope {
     pub repository: RepoRef,
     pub permissions: GitHubPermissions,
 }
 
-/// GitHub App permissions supported by the broker. Unset fields are treated
-/// by the GitHub API as "no access at all", which is the safe default.
-///
-/// `deny_unknown_fields` is load-bearing: the GitHub-minter's post-response
-/// check (`parsed.permissions != scope.permissions`) compares the permissions
-/// echoed back by GitHub against the ones the policy asked for, to catch
-/// silent narrowing *and silent widening*. Without this attribute, a newly-
-/// added GitHub App permission that GitHub returned but we hadn't yet modelled
-/// would be dropped by the default serde deserializer before reaching the
-/// equality check, letting an over-grant slip into the agent's hands while
-/// the audit log described strictly less authority.
+/// GitHub App permissions the broker understands. An omitted field requests no
+/// access for that resource. Unknown permission names cause deserialisation to
+/// fail.
 #[derive(Clone, Debug, Eq, PartialEq, Default, Serialize, Deserialize)]
+// The broker compares GitHub's response with the requested permissions. Silently
+// discarding an unknown permission could make a more powerful token look like an
+// exact match.
 #[serde(deny_unknown_fields)]
 pub struct GitHubPermissions {
     #[serde(skip_serializing_if = "Option::is_none", default)]

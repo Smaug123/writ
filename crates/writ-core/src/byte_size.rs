@@ -1,32 +1,23 @@
-//! One spelling for a quantity of bytes.
+//! Express a limit or measurement in bytes. For example, compare
+//! `ByteSize::of(body.len())` with `ByteSize::mib(64)` to check whether a response
+//! fits a 64 MiB limit.
 //!
-//! The broker is largely a machine for enforcing size limits: bundle caps,
-//! proxy request and response caps, NAR and narinfo caps, push body caps,
-//! cache eviction ceilings. Every one of them is a `ByteSize`, so a signature
-//! says which quantity it bounds, and the narrowing conversion — the only one
-//! that can lose information — exists in exactly one place
-//! ([`ByteSize::to_usize`]), returns an `Option`, and cannot be written any
-//! other way.
-//!
-//! Represented as `u64` because that is what a size limit means independently
-//! of the host's pointer width: a cap on a 64 MiB bundle is 64 MiB whether or
-//! not the machine could address it. Going the other way — measuring something
-//! already in memory — is [`ByteSize::of`], which is infallible because a
-//! `usize` always fits a `u64` on every platform this builds for.
+//! The byte count fits in a `u64` even when it exceeds the host's address space.
+//! Use [`ByteSize::to_usize`] before treating a configured limit as a buffer
+//! length.
 
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-/// A quantity of bytes: a limit, a measurement, or a budget.
-///
-/// Serialises transparently as a JSON number, so configuration files that
-/// predate this type parse unchanged.
+/// A size in bytes. Both JSON and the displayed value use the byte count. For
+/// example, 64 MiB is `67108864`.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ByteSize(u64);
 
 impl ByteSize {
+    /// A size of zero bytes.
     pub const ZERO: Self = Self(0);
 
     /// A count of bytes.
@@ -34,62 +25,54 @@ impl ByteSize {
         Self(bytes)
     }
 
-    /// Kibibytes, mebibytes, gibibytes. Named constructors because the tree
-    /// previously spelled the same quantity `256 << 20` in one place and
-    /// `512 * 1024 * 1024` in another, and neither reads as its magnitude.
-    ///
-    /// Saturating, not wrapping: an absurd `count` yields the largest
-    /// representable limit rather than — in a release build, silently — a tiny
-    /// one. Turning a large safety limit into a small one by arithmetic is
-    /// exactly the failure this type exists to prevent, so it must not be
-    /// reachable through the type's own constructors.
+    /// Convert kibibytes (1,024 bytes each) to bytes. The result saturates at
+    /// `u64::MAX`.
     pub const fn kib(count: u64) -> Self {
         Self(count.saturating_mul(1024))
     }
 
+    /// Convert mebibytes (1,024 KiB each) to bytes. The result saturates at
+    /// `u64::MAX`.
     pub const fn mib(count: u64) -> Self {
         Self(count.saturating_mul(1024 * 1024))
     }
 
+    /// Convert gibibytes (1,024 MiB each) to bytes. The result saturates at
+    /// `u64::MAX`.
     pub const fn gib(count: u64) -> Self {
         Self(count.saturating_mul(1024 * 1024 * 1024))
     }
 
-    /// Measure something already in memory. Infallible: `usize` fits in `u64`
-    /// on every supported platform.
+    /// Convert a length already measured in bytes, for example `slice.len()` for a
+    /// byte slice.
     pub const fn of(len: usize) -> Self {
         Self(len as u64)
     }
 
+    /// Return the number of bytes.
     pub const fn get(self) -> u64 {
         self.0
     }
 
+    /// Check whether the count is zero.
     pub const fn is_zero(self) -> bool {
         self.0 == 0
     }
 
-    /// The one narrowing conversion, for the sites that must compare against a
-    /// `usize` length or pre-size an allocation.
-    ///
-    /// `None` when the limit exceeds what this platform can address — a
-    /// configured cap larger than `usize::MAX` is not a limit this process can
-    /// enforce by buffering, and silently clamping it would enforce something
-    /// the operator did not ask for.
+    /// Return the byte count as a buffer length, or `None` if it exceeds
+    /// `usize::MAX` on this platform.
     pub fn to_usize(self) -> Option<usize> {
         usize::try_from(self.0).ok()
     }
 
-    /// Saturating addition, for headroom arithmetic over a configured cap.
+    /// Add two sizes, limiting the result to `u64::MAX` bytes on overflow.
     pub const fn saturating_add(self, other: Self) -> Self {
         Self(self.0.saturating_add(other.0))
     }
 }
 
 impl fmt::Display for ByteSize {
-    /// The bare count. Deliberately not a human-readable rendering: these
-    /// values appear in error messages an operator matches against a config
-    /// file, and `67108864` is what they wrote there.
+    // Use the same units an operator sees in the configuration file.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.0)
     }

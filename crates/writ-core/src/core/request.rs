@@ -1,11 +1,9 @@
 use super::{GitHubAccess, RepoRef};
 use serde::{Deserialize, Serialize};
 
-/// A single request from an agent for authority to perform one action.
-///
-/// Modelled as a closed discriminated union so the policy engine can pattern
-/// match exhaustively — if a new action class is added, the compiler forces
-/// the policy to consider it rather than silently falling through.
+/// An agent's request for permission to perform one action. For example, an agent
+/// that wants to read a repository can request GitHub contents access for that
+/// repository.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "backend", content = "request")]
 pub enum CapabilityRequest {
@@ -15,8 +13,8 @@ pub enum CapabilityRequest {
     GitHub(GitHubRequest),
 }
 
-/// What the agent wants to do on GitHub, keyed by the GitHub App permission
-/// name the action requires.
+/// The GitHub permission an agent wants for one repository. Select the resource
+/// and, where applicable, the access level.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "resource")]
 pub enum GitHubRequest {
@@ -32,15 +30,15 @@ pub enum GitHubRequest {
         access: GitHubAccess,
         repo: RepoRef,
     },
-    /// Always read-only by construction (GitHub does not offer
-    /// `metadata: write`); enumerated explicitly so callers can request
-    /// read-only access without specifying an `access` field.
+    /// Read repository metadata. GitHub offers only read access for metadata, so
+    /// this request needs only the repository.
     Metadata {
         repo: RepoRef,
     },
 }
 
 impl GitHubRequest {
+    /// The repository named in this request, whichever permission the agent wants.
     pub fn repo(&self) -> &RepoRef {
         match self {
             Self::Contents { repo, .. }

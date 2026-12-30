@@ -1,22 +1,15 @@
-//! `validated_string!`: a `String` newtype that is correct by construction.
+//! Define a string type that checks input wherever it enters Writ.
 //!
-//! Every wire-level string this workspace refuses to pass around bare (a
-//! notes ref, a fingerprint, a correlation id, a branch name, ...) has the
-//! same shape: one constructor that runs the type's validation, `as_str`,
-//! `Display`, `FromStr`, and serde impls that serialise as the bare string
-//! and deserialise *through the constructor* so a malformed wire value is
-//! rejected at parse time with the validation error's own message. The
-//! macro writes that shape once; each type supplies only its validation
-//! (and, rarely, a normalisation applied after validation).
+//! [`validated_string!`](crate::validated_string!) uses the same check in the
+//! constructor, `FromStr` and deserialisation. The type displays and serialises as
+//! the stored string. An optional normalisation step runs after validation.
 //!
-//! [`validated_string_laws!`](crate::validated_string_laws) is the matching test: given a strategy of
-//! candidate strings it checks, for every candidate, that the constructor
-//! agrees with the validation function, that `FromStr` and `Deserialize`
-//! agree with the constructor, that `Display`/`Serialize` render the wrapped
-//! text exactly, that an accepted value re-parses to itself, and that a
-//! rejected wire value's error names the rule it broke.
+//! Use [`validated_string_laws!`](crate::validated_string_laws) to check that these
+//! entry points accept the same strings and that accepted values round-trip.
 
-/// Define a validated `String` newtype.
+/// Define a string type with a named constructor and a validation function. For
+/// example, a notes reference can reject invalid Git ref names before they reach
+/// the broker.
 ///
 /// ```ignore
 /// validated_string! {
@@ -46,8 +39,8 @@ macro_rules! validated_string {
         $vis struct $name(String);
 
         impl $name {
-            /// Validate `raw` and wrap it. The rules are the type's own; see
-            /// its documentation.
+            /// Check `raw` against this type's rules and return the validated value
+            /// or the reason it was rejected.
             $vis fn $ctor(raw: impl Into<String>) -> Result<Self, $err> {
                 let raw: String = raw.into();
                 let validate: fn(&str) -> Result<(), $err> = $validate;
@@ -59,6 +52,7 @@ macro_rules! validated_string {
                 Ok(Self(raw))
             }
 
+            /// Borrow the stored text after any normalisation.
             $vis fn as_str(&self) -> &str {
                 &self.0
             }
@@ -92,10 +86,10 @@ macro_rules! validated_string {
     };
 }
 
-/// The laws every [`validated_string!`] type obeys, as one property test
-/// over `$candidates` (a `proptest` strategy of `String`s that should mix
-/// accepted and rejected shapes). Invoke inside a `#[cfg(test)]` module of
-/// a crate with `proptest` and `serde_json` as dev-dependencies.
+/// Check the constructor, parsing, display and JSON conversions against the
+/// validation function. Supply a `proptest` strategy that produces both valid and
+/// invalid strings. Invoke this in a test module with `proptest` and `serde_json`
+/// as development dependencies.
 ///
 /// ```ignore
 /// validated_string_laws!(NotesRef, try_new, validate_notes_ref, notes_ref_candidates());

@@ -2,22 +2,21 @@ use super::decision::GrantedScope;
 use super::{Jti, RequestId, SessionId, UnixMillis};
 use serde::{Deserialize, Serialize};
 
-/// The persistent record of one credential mint. The *token string itself is
-/// deliberately not stored here*: it lives in memory during the response to
-/// the agent and nowhere else. What persists is the proof that a grant was
-/// made, narrow enough to correlate against later-observed side effects.
+/// A record of a credential the broker issued. Use `jti` to look up the grant and
+/// `request_id` to find the original request. This record contains no token text.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CredentialGrant {
     pub jti: Jti,
     pub request_id: RequestId,
     pub session_id: SessionId,
-    /// GitHub App ID that minted this grant. `None` is reserved for audit
-    /// rows written before the schema started recording the issuer; new
-    /// broker writes must populate it.
+    /// ID of the GitHub App that issued the credential. New records must supply it.
+    /// Earlier audit records may omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github_app_id: Option<u64>,
+    /// Permissions the credential carries.
     pub scope: GrantedScope,
     pub issued_at: UnixMillis,
+    /// Expiry reported by the backend. This can be earlier than the policy limit.
     pub expires_at: UnixMillis,
 }
 

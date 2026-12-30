@@ -1,26 +1,15 @@
-//! Wire-level reference name for a Git notes ref that bailiff hands to
-//! writ on a `RunAgent` request. The ref tells writ where in bailiff's
-//! repo to attach the signed output note. See
-//! `docs/plans/2026-05-14-bailiff-split.md`.
-//!
-//! Validation is intentionally narrow for v1: enough to reject obvious
-//! misuse on the wire (empty refs, NUL bytes, `..` traversal, refs that
-//! don't live under `refs/`), but not the full Git refname grammar. The
-//! authoritative gate is git itself — if a malformed name slips past the
-//! v1 check, the eventual blob/note write fails at the git boundary
-//! and surfaces as a `RunAgent` error. Tighten this when a real abuse
-//! case turns up.
+//! Where Writ should attach an agent run's signed output in its notes repository.
 
 const REFS_PREFIX: &str = "refs/";
 
 crate::validated_string! {
-    /// A validated git ref name suitable for naming a notes ref.
+    /// A Git reference supplied with `RunAgent`, for example
+    /// `refs/notes/writ/agent-outputs`. The spelling is preserved.
     ///
-    /// Constructed only via [`NotesRef::try_new`] (or its `FromStr`/
-    /// `Deserialize` equivalents). The wrapped string is the verbatim ref
-    /// name, e.g. `refs/notes/writ/agent-outputs`. The rules are listed at
-    /// the module level; the goal is "obvious misuse rejected at the
-    /// wire", not full git-refname coverage.
+    /// The name must start with `refs/` and contain no whitespace, NUL bytes, empty
+    /// path components, `.` or `..` components. Git checks its remaining naming
+    /// rules when writing the note, so an accepted name can still fail at that
+    /// step.
     pub struct NotesRef;
     error = NotesRefError;
     constructor = try_new;
@@ -52,6 +41,7 @@ fn validate_notes_ref(s: &str) -> Result<(), NotesRefError> {
     Ok(())
 }
 
+/// Which part of a proposed notes reference failed validation.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum NotesRefError {
     #[error("notes ref must not be empty")]

@@ -1,5 +1,7 @@
-//! Pure data types. No IO, no side effects. Boundary types round-trip through
-//! serde; proof-carrying internal descriptions keep construction explicit.
+//! The data shared by Writ's agents, broker and audit log. A [`SessionRecord`]
+//! identifies the conversation. When the agent sends a [`CapabilityRequest`], the
+//! policy engine produces a [`PolicyDecision`]. A [`CredentialGrant`] records any
+//! credential the broker actually issues.
 
 mod agent_vm;
 mod capability_set;
@@ -47,10 +49,9 @@ use serde::{Deserialize, Serialize};
 
 // --- Nominal IDs ------------------------------------------------------
 
-/// Define a nominal id: a `Copy` newtype over a UUID with `new` (a fresh
-/// v4), `from_uuid`/`as_uuid`, `Display`/`FromStr` in the canonical
-/// hyphenated form, and transparent serde. Each kind of id is its own
-/// type, so a run id cannot be passed where a session id is expected.
+/// Define a distinct ID type backed by a UUID. A session ID and a request ID share
+/// the same format, but a function that expects one cannot receive the other. The
+/// generated type supports parsing, display and serialisation.
 ///
 /// ```ignore
 /// writ_core::uuid_id!(
@@ -69,13 +70,16 @@ macro_rules! uuid_id {
             // A `Default` impl would silently mint a fresh random UUID,
             // which is a surprising meaning of "default value". Keep
             // generation explicit.
+            /// Generate a fresh random ID.
             #[allow(clippy::new_without_default)]
             pub fn new() -> Self {
                 Self($crate::__uuid::Uuid::new_v4())
             }
+            /// Wrap an existing UUID without changing its value.
             pub fn from_uuid(u: $crate::__uuid::Uuid) -> Self {
                 Self(u)
             }
+            /// Return the underlying UUID.
             pub fn as_uuid(self) -> $crate::__uuid::Uuid {
                 self.0
             }
@@ -122,50 +126,47 @@ uuid_id!(
     RequestId
 );
 uuid_id!(
-    /// Identifies one credential grant — the reconciliation key for
-    /// matching audit records against later-observed side effects.
+    /// Identifies a credential grant. Use this to link an observed action to the
+    /// credential the broker issued.
     Jti
 );
 uuid_id!(
-    /// Identifies one operator approve attempt against a staged push.
-    /// Independent from `RequestId` so the audit DAO and handlers can't
-    /// accidentally cross the streams: an attempt id names a row in
-    /// `git_push_approve_attempt`, not a capability request.
+    /// Identifies one attempt to approve a staged push. A retry gets a fresh
+    /// attempt ID while the original push keeps its request ID.
     ApproveAttemptId
 );
 
 // --- Timestamp --------------------------------------------------------
 
-/// A unix-epoch timestamp in milliseconds, always UTC. Millisecond
-/// resolution is fine enough that parallel agent panes or a burst of
-/// GitHub calls within the same wall-clock second still get distinct
-/// received_at/issued_at/closed_at values, which the audit log relies on
-/// to reconstruct event order during replay.
+/// Milliseconds since the Unix epoch in UTC. Two events can share a timestamp, so
+/// use a separate tie-breaker when their order matters.
 #[derive(Copy, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct UnixMillis(i64);
 
 impl UnixMillis {
+    /// Read the current UTC time to millisecond precision.
     pub fn now() -> Self {
         // `unix_timestamp_nanos` is i128; dividing by 1_000_000 lands us in
         // i64 millisecond space for any plausible calendar date.
         let nanos = time::OffsetDateTime::now_utc().unix_timestamp_nanos();
         Self((nanos / 1_000_000) as i64)
     }
+    /// Construct a timestamp from milliseconds since the Unix epoch.
     pub fn from_millis(v: i64) -> Self {
         Self(v)
     }
+    /// Return milliseconds since the Unix epoch.
     pub fn as_millis(self) -> i64 {
         self.0
     }
-    /// Construct from a whole-number unix-seconds value (e.g. GitHub's
-    /// `expires_at`, JWT `iat`/`exp`). The resulting instant sits exactly
-    /// on a second boundary.
+    /// Convert whole seconds since the Unix epoch to milliseconds. Values outside
+    /// the representable range saturate at the nearest limit.
     pub fn from_seconds(s: i64) -> Self {
         Self(s.saturating_mul(1000))
     }
-    /// Truncate to whole unix seconds. Needed where a wire format
-    /// (JWT claims, GitHub REST) only carries second precision.
+    /// Round down to whole Unix seconds. For example, one millisecond before the
+    /// epoch becomes `-1`.
     pub fn as_seconds_floor(self) -> i64 {
         self.0.div_euclid(1000)
     }
@@ -179,8 +180,8 @@ impl std::fmt::Display for UnixMillis {
 
 // --- RepoRef ----------------------------------------------------------
 
-/// A GitHub repository reference in "owner/name" form. Serialised as a
-/// bare string.
+/// A GitHub repository written as `owner/name`. Parsing and serialisation preserve
+/// the spelling of both parts.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct RepoRef {
     pub owner: String,
@@ -188,24 +189,16 @@ pub struct RepoRef {
 }
 
 impl RepoRef {
-    /// Case-insensitive equality, matching GitHub's own resolution
-    /// semantics for owner and repository names. Use this anywhere a
-    /// comparison crosses the GitHub boundary (policy allowlists,
-    /// response verification) so operator-typed casing doesn't cause
-    /// spurious mismatches. `PartialEq` is left exact so callers that
-    /// want byte-identical equality (e.g. asserting the request's
-    /// original casing flows through unchanged) keep that affordance;
-    /// the broker only treats case as irrelevant when *comparing
-    /// against GitHub-sourced names*.
+    /// Compare repositories as GitHub does, ignoring ASCII case in the owner and
+    /// name. For example, `WoofWare/writ` matches `woofware/Writ`. Use `==` to
+    /// check the exact spelling.
     pub fn matches(&self, other: &Self) -> bool {
         self.canonicalise() == other.canonicalise()
     }
 
-    /// Project into the case-folded canonical form GitHub uses to
-    /// resolve owner and repository names. Cross-boundary comparisons
-    /// should canonicalise both sides and compare with `==`; that way
-    /// the comparison is type-checked rather than relying on the
-    /// caller to pick the right method.
+    /// Return a lowercase key for comparisons or lookups. For example, canonicalise
+    /// both the configured allowlist and the repository returned by GitHub before
+    /// looking for a match.
     pub fn canonicalise(&self) -> CanonicalRepoRef {
         CanonicalRepoRef {
             owner: self.owner.to_ascii_lowercase(),
@@ -214,15 +207,9 @@ impl RepoRef {
     }
 }
 
-/// A `RepoRef` projected into GitHub's case-folded form. Equality on
-/// this type *is* GitHub-equivalent identity, so a comparison crossing
-/// the GitHub boundary (mint-response verification, policy allowlist
-/// checks) is correct by construction.
-///
-/// Constructed only via [`RepoRef::canonicalise`]; there is no public
-/// constructor and no `Deserialize` impl because this type never
-/// crosses the wire — it exists purely to type-check intent at the
-/// point of comparison.
+/// A repository key from [`RepoRef::canonicalise`]. Comparing or hashing these keys
+/// ignores differences in ASCII case while leaving the original [`RepoRef`]
+/// unchanged.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct CanonicalRepoRef {
     owner: String,
@@ -241,6 +228,7 @@ impl std::fmt::Display for RepoRef {
     }
 }
 
+/// A repository name needs one slash with a nonempty owner and name on either side.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum RepoRefParseError {
     #[error("expected 'owner/name', got '{0}'")]
