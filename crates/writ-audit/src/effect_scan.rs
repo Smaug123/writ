@@ -1,59 +1,32 @@
-//! Boot-time scan for brokered-effect request rows with no matching outcome.
+//! Find requests the broker may have been handling when it stopped.
 //!
-//! The "complete by construction" invariant is that no brokered effect happens
-//! without a durable `(request, outcome)` audit pair. The two-phase guard
-//! ([`crate::EffectAuditTable`]) enforces the pairing while the process is alive;
-//! this module is the **durable backstop** for the one window the guard cannot
-//! close: a stop *between* the request-row commit and the outcome write — a hard
-//! crash, or a handler that deliberately leaves the row for reconciliation (the
-//! git-push staging-IO failure). A boot-time scan flags any such row so an
-//! operator (or a table's own recovery sweep) can resolve it; the scan itself
-//! only *reports* — it never fabricates an outcome (no table can always express a
-//! truthful "incomplete" outcome, and a fabricated row corrupts the log worse
-//! than a missing one).
-//!
-//! The scan is table-name based (the same `LEFT JOIN` the Stage-0 oracle uses),
-//! so one query covers every pair regardless of column shape. The alerting lives
-//! in the `writ` crate's boot sequence (this crate has no `tracing` dependency by
-//! design); here we only compute the findings.
+//! For example, the broker might commit a credential request and then crash before
+//! recording the result. [`AuditLog::scan_unpaired_effect_rows`] counts requests
+//! like this at startup. A missing outcome calls for investigation because the
+//! broker may have issued the credential before it crashed.
 
 use crate::{AuditError, AuditLog};
 
-/// One brokered-effect `(request, outcome)` table pair the boot scan ranges over.
+/// Where to look for the request and outcome of one kind of broker operation.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct EffectAuditPair {
-    /// Diagnostic label (matches the pair's `EffectAuditTable::LABEL`).
+    /// Name used in the diagnostic for this operation.
     pub label: &'static str,
-    /// `*_request` table name.
+    /// Table that records requests.
     pub request_table: &'static str,
-    /// `*_outcome` table name.
+    /// Table or view that records outcomes.
     pub outcome_table: &'static str,
-    /// The key column both rows share (`request_id` / `push_request_id`).
+    /// Column that links a request to its outcome.
     pub join_column: &'static str,
 }
 
-/// Every effect table pair whose semantics make "a request row with no outcome"
-/// mean a *dangling* effect — the request and outcome are both written within one
-/// short-lived operation, so an unpaired row at boot is a stop mid-effect.
+/// Operations expected to have a recorded outcome by the next broker startup.
 ///
-/// `agent_run` is deliberately **excluded**: it is outcome-only, its request row
-/// is minted at run *launch* and its outcome arrives at run *completion*, so an
-/// unpaired `agent_run` row is a run still in flight (or one whose outcome upload
-/// was rejected and may be retried — see
-/// [`AbandonableEffect`](crate::AbandonableEffect) on that table), not a lost
-/// write; scanning it would false-positive on every live run. Its reconciliation
-/// is a concern of the agent-run lifecycle.
+/// A credential request counts as complete if it has a grant, a denial or a mint
+/// failure. The `mint_outcome` view includes all three.
 ///
-/// The host mint *is* in scope, and only became so once a policy denial gained
-/// an outcome row of its own (`mint_denied`, schema 11). Before that, "a request
-/// row with no outcome" meant either "denied" — the routine case — or "we
-/// stopped mid-mint", and scanning it would have buried the second under the
-/// first. Its outcome side is the `mint_outcome` *view*, not a table; see
-/// [`crate::HostMintAuditTable`].
-///
-/// Keep this list in step with the schema's `*_request` / `*_outcome` pairs; the
-/// `effect_audit_pairs_match_the_schema` test fails if a pair is added to the
-/// schema without being listed here (or vice versa).
+/// Agent runs can still be in progress at startup. A guest might also need to retry
+/// an outcome upload, so the broker checks those runs separately.
 pub const EFFECT_AUDIT_PAIRS: &[EffectAuditPair] = &[
     EffectAuditPair {
         label: "Host mint",
@@ -93,25 +66,21 @@ pub const EFFECT_AUDIT_PAIRS: &[EffectAuditPair] = &[
     },
 ];
 
-/// One scan finding: an effect table with `count` request rows lacking an
-/// outcome. Only non-empty findings are returned.
+/// One kind of operation with at least one missing outcome.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UnpairedEffectRows {
     /// Diagnostic label from the pair's [`EffectAuditPair::label`].
     pub label: &'static str,
-    /// The `*_request` table the unpaired rows are in.
+    /// Table containing the requests whose outcomes are missing.
     pub request_table: &'static str,
     /// How many request rows have no matching outcome row.
     pub count: u64,
 }
 
 impl AuditLog {
-    /// Count request rows in one effect table pair that have no matching outcome
-    /// row on `join_column`. Zero means every request in that table is paired.
-    ///
-    /// `request_table`, `outcome_table`, and `join_column` are trusted
-    /// crate-internal identifiers (the same `&'static str`s the DAOs interpolate
-    /// into SQL), never guest input; the query binds no parameters.
+    /// Count requests with no outcome under the same key. Use the table and column
+    /// names from [`EFFECT_AUDIT_PAIRS`]. The names go directly into SQL and must
+    /// come from a trusted source.
     pub fn count_unpaired_effect_request_rows(
         &self,
         request_table: &str,
@@ -129,10 +98,11 @@ impl AuditLog {
         })
     }
 
-    /// Scan every [`EFFECT_AUDIT_PAIRS`] table for request rows with no matching
-    /// outcome, returning only the non-empty findings. The durable backstop for
-    /// the audit-pair invariant; the caller alerts on and/or reconciles the
-    /// findings (this only reports).
+    /// Check [`EFFECT_AUDIT_PAIRS`] and return a count for each table with missing
+    /// outcomes. This leaves the records untouched.
+    ///
+    /// Run this at startup before accepting requests. During normal operation, a
+    /// request may simply be waiting for the broker to finish.
     pub fn scan_unpaired_effect_rows(&self) -> Result<Vec<UnpairedEffectRows>, AuditError> {
         let mut findings = Vec::new();
         for pair in EFFECT_AUDIT_PAIRS {
@@ -248,20 +218,14 @@ mod tests {
         );
     }
 
-    /// The one pair whose tables predate the `<x>_request` / `<x>_outcome`
-    /// convention: the host mint's request table is the bare `request`, and its
-    /// outcome side is the `mint_outcome` *view* over three differently-shaped
-    /// tables. Named explicitly so the convention check below excludes it
-    /// deliberately rather than passing over it in silence — and so a second
-    /// non-conventional pair has to be added here to be accepted.
+    // Host mints use a view over three outcome tables and a request table named
+    // simply `request`. List exceptions to the naming rule here so the test still
+    // checks them.
     const NON_CONVENTIONAL_PAIRS: &[(&str, &str)] = &[("request", "mint_outcome")];
 
-    /// The hard-coded [`EFFECT_AUDIT_PAIRS`] list must match exactly the schema's
-    /// `<x>_request` / `<x>_outcome` table pairs, so a new effect pair added to
-    /// the schema without being listed here (or a removed/renamed table) fails the
-    /// build rather than silently escaping the boot scan. `agent_run` is excluded
-    /// on purpose — it is named `agent_run` / `agent_run_outcome`, not
-    /// `<x>_request` / `<x>_outcome`, so the naming heuristic already skips it.
+    // Check both directions so the startup scan follows additions, removals and
+    // renames. The request table for a long-lived agent run is called `agent_run`,
+    // so the `*_request` rule skips it.
     #[test]
     fn effect_audit_pairs_match_the_schema() {
         let log = AuditLog::open_in_memory().unwrap();

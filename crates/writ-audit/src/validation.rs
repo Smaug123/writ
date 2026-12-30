@@ -1,6 +1,4 @@
-//! Cross-cutting validation and SQL conversion helpers used by every
-//! domain submodule when parsing rows back from SQLite or projecting
-//! audit records into bind parameters.
+//! Check and convert the field values shared by multiple audit tables.
 
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -8,13 +6,9 @@ use super::AuditError;
 use writ_agent_run::AgentRunStreamSummary;
 use writ_core::core::SessionId;
 
-/// Fail if `session_id` is absent or already closed. Runs inside the caller's
-/// transaction so the check and the request-row insert commit atomically — the
-/// SQL `*_requires_open_session` triggers are belt-and-braces to this.
-///
-/// This is the single home for the open-session guard every two-phase
-/// request-row writer needs: the proxy tables (via `proxy_table`) and the
-/// hand-rolled `agent_run` / `flake_provision` / `grant` / `git_push` DAOs.
+/// Distinguish an unknown session from a closed one. When recording a request, call
+/// this inside the transaction that inserts the row so a concurrent close cannot
+/// intervene.
 pub(super) fn check_session_open(
     conn: &Connection,
     session_id: SessionId,

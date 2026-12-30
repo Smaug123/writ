@@ -1,5 +1,4 @@
-//! Session DAOs and the `SqlAgentKind` newtype that mediates the
-//! `agent_kind` column between SQLite text and the typed `AgentKind`.
+//! Record when sessions open and close, and look up their agent details.
 
 use rusqlite::{OptionalExtension, Row, params};
 
@@ -7,6 +6,8 @@ use super::{AuditError, AuditLog};
 use writ_core::core::{AgentKind, SessionId, SessionRecord, UnixMillis};
 
 impl AuditLog {
+    /// Register a session with a fresh ID. Set `closed_at` to `None` to allow new
+    /// requests. Reusing an ID is an error.
     pub fn open_session(&self, s: &SessionRecord) -> Result<(), AuditError> {
         self.with_conn(|c| {
             c.execute(
@@ -25,6 +26,9 @@ impl AuditLog {
         })
     }
 
+    /// Stop accepting requests for `id` and record `at` as the closing time. If the
+    /// session is missing or already closed, this succeeds without changing the
+    /// log.
     pub fn close_session(&self, id: SessionId, at: UnixMillis) -> Result<(), AuditError> {
         self.with_conn(|c| {
             c.execute(
@@ -35,6 +39,8 @@ impl AuditLog {
         })
     }
 
+    /// Look up a session, including one that has closed. Returns `None` for an
+    /// unknown ID.
     pub fn get_session(&self, id: SessionId) -> Result<Option<SessionRecord>, AuditError> {
         self.with_conn(|c| {
             let row = c

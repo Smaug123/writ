@@ -1,7 +1,4 @@
-//! Example-based tests for the push-request / outcome DAOs: recording
-//! a request against an open/closed session, the staged-outcome
-//! lifecycle, the `get_git_push` views before and after an outcome
-//! lands, and the `correlation_id` CHECK constraint.
+//! Test the records for a VM's push request and the result of staging.
 
 use super::test_support::*;
 use super::*;

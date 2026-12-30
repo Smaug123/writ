@@ -1,6 +1,4 @@
-//! Example-based tests for the reject-blocker queries:
-//! `approve_attempts_for_push` ordering, `reject_blocker_for_push`, and
-//! `list_blocking_approve_attempts`.
+//! Check which approval attempts prevent an operator from rejecting a push.
 
 use super::test_support::*;
 use super::*;

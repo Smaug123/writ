@@ -1,10 +1,5 @@
-//! Tests for the approve-attempt wire-name codec.
-//!
-//! The interesting ones are the *schema-agreement* sweeps. The Rust enums
-//! and the CHECK constraints in migration 0003 are two encodings of one
-//! discriminant set; these tests make SQLite the oracle for the Rust
-//! side, so a name added, renamed, or removed on one side and not the
-//! other fails here rather than at runtime against a real audit log.
+//! Check the Rust rules for approval attempts against the constraints SQLite
+//! actually enforces.
 
 use proptest::prelude::*;
 use rusqlite::{OptionalExtension, params};
@@ -366,7 +361,7 @@ fn rust_and_schema_admit_the_same_outcome_names() {
     );
 }
 
-/// The data-carrying DUs report the discriminant their row stores.
+// The Rust state and outcome must report the names stored in their columns.
 #[test]
 fn state_and_outcome_report_their_names() {
     let mint = sample_promote_mint_audit();
@@ -405,11 +400,7 @@ fn state_and_outcome_report_their_names() {
 // The transition relation, checked against the schema
 // ---------------------------------------------------------------------
 
-/// The mutable columns of an attempt row. Both the seeding INSERT and the
-/// probing UPDATE below go through this, so a "what would a hand-written
-/// DAO emit for this step?" row can be built without consulting
-/// [`apply`] — which is the whole point: the probe must be naive, or it
-/// would be testing the machine against itself.
+/// The columns a test can change when it inserts or updates an approval attempt.
 #[derive(Clone, Debug)]
 struct AttemptColumns {
     state: ApproveAttemptStateName,
@@ -420,9 +411,8 @@ struct AttemptColumns {
     mint: Option<PromoteMintAudit>,
 }
 
-/// The columns a state is stored as. Mirrors the DAO's
-/// `write_attempt_state`; kept separate here so the test does not inherit
-/// a bug from it.
+/// Encode a state for SQLite. Keep this independent of `write_attempt_state` so a
+/// mistake there cannot also change the expected result.
 fn columns_of(state: &GitPushApproveAttemptState) -> AttemptColumns {
     let (new_app_tip, failure_detail) = match state {
         GitPushApproveAttemptState::Started | GitPushApproveAttemptState::Uncertain { .. } => {
@@ -457,17 +447,13 @@ fn columns_of(state: &GitPushApproveAttemptState) -> AttemptColumns {
     }
 }
 
-/// The row a *naive* writer would produce for `transition` applied to
-/// `from` — one that writes the columns the step implies without asking
-/// whether the step is *legal*. That distinction is the point: the probe
-/// knows what a step records, the schema's triggers judge whether it may.
-///
-/// "What a step records" includes the mint a resolve carries, which for a
-/// `Started` attempt comes from the ledger — a writer that skipped it
-/// would be refused by `resolve_carries_ledger_mint` on a step that is
-/// perfectly legal, and the oracle would be measuring the probe's
-/// forgetfulness rather than the transition relation.
+/// Build the row that would result from taking a step, even if the step is
+/// illegal. The test compares SQLite’s decision to accept the row with the
+/// decision from `apply`.
 fn naive_columns(from: &ApproveAttempt, transition: &ApproveAttemptTransition) -> AttemptColumns {
+    // For an attempt still in `Started`, the ledger may be the only record
+    // of the credential. Omitting it would make `resolve_carries_ledger_mint`
+    // reject an otherwise valid update.
     let carried = columns_of(&from.state).mint.or(from.ledger_mint);
     let base = AttemptColumns {
         state: ApproveAttemptStateName::Resolved,
@@ -670,12 +656,9 @@ fn schema_accepts(log: &AuditLog, attempt_id: ApproveAttemptId, cols: &AttemptCo
 
 const COMPLETED_AT: i64 = 1_700_000_400;
 
-/// Two *deterministic* credentials. The jti must be stable across calls:
-/// the grid seeds a row with `mint_a()` and then offers transitions
-/// carrying `mint_a()`, and "the same mint" has to actually be the same
-/// one or the mint-immutability trigger fires and the pair stops testing
-/// what it claims to. (`sample_promote_mint_audit` mints a fresh random
-/// jti per call, which is right for the DAO tests and wrong here.)
+/// Use the same credential when inserting an attempt and when updating it. A fresh
+/// token ID on each call would make SQLite reject the update for changing
+/// credentials.
 fn mint_a() -> PromoteMintAudit {
     PromoteMintAudit {
         jti: writ_core::core::Jti::from_uuid(uuid::Uuid::from_u128(0xA11CE)),
@@ -685,9 +668,8 @@ fn mint_a() -> PromoteMintAudit {
     }
 }
 
-/// A second, definitely-different credential — the "caller holds a mint
-/// the row does not know about" case that the mint-immutability and
-/// ledger-agreement triggers exist to refuse.
+/// Use this second credential to check that SQLite rejects a token ID that
+/// disagrees with the attempt or its ledger entry.
 fn mint_b() -> PromoteMintAudit {
     PromoteMintAudit {
         jti: writ_core::core::Jti::from_uuid(uuid::Uuid::from_u128(0xB0B)),
@@ -839,10 +821,8 @@ fn every_transition() -> Vec<(&'static str, ApproveAttemptTransition)> {
     ]
 }
 
-/// (position, transition) pairs where the Rust machine is deliberately
-/// *stricter* than the schema, with the reason. Enumerated rather than
-/// waved at, so that a new divergence — in either direction — fails the
-/// oracle below instead of being absorbed silently.
+// List the two cases where Rust intentionally rejects a write SQLite accepts. Fail
+// the comparison on any other difference.
 fn deliberate_asymmetries() -> Vec<(&'static str, &'static str)> {
     vec![
         // `capture-pre-patch` means "resolve while recording a mint the
@@ -856,20 +836,9 @@ fn deliberate_asymmetries() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
-/// **The oracle.** For every (position, transition) pair, the Rust
-/// machine and the schema's triggers must agree on whether the move is
-/// legal.
-///
-/// The Rust side is [`apply`]; the SQL side is the naive write that step
-/// would perform, judged by the `forward_only`, `mint_immutable`,
-/// `mint_matches_ledger`, `resolve_carries_ledger_mint`, and
-/// `mint_ledger_requires_started` machinery. Because the probe is built
-/// by `naive_columns` — which never consults `apply` — this is a genuine
-/// comparison of two encodings rather than a tautology.
-///
-/// This is what makes the duplication safe: the triggers stay as the
-/// unkillable backstop, and a change to either half that the other does
-/// not follow fails here.
+// For each state and proposed step, compare the decision from apply with SQLite's
+// response to the corresponding write. Build the SQL columns independently so a
+// mistake in apply cannot influence both answers.
 #[test]
 fn transition_agrees_with_the_schema() {
     let asymmetries = deliberate_asymmetries();
@@ -904,11 +873,8 @@ fn transition_agrees_with_the_schema() {
     );
 }
 
-/// The deliberate asymmetry, stated outright: from `uncertain`, a
-/// capturing resolve is refused by the machine even when the mint matches
-/// and the schema would therefore accept the write. The DAO's contract is
-/// that an `uncertain` attempt resolves through the plain path, which
-/// carries the row's own mint forward.
+// An uncertain attempt already has a token. SQLite accepts the same token again,
+// but Rust requires the caller to finish using the saved token.
 #[test]
 fn capture_from_uncertain_is_stricter_than_the_schema() {
     let attempt = ApproveAttempt::new(GitPushApproveAttemptState::Uncertain { mint: mint_a() });
@@ -1076,11 +1042,8 @@ fn positions_enumerate_the_legal_column_shapes() {
     }
 }
 
-/// **The generated SQL selects exactly what the Rust predicate selects.**
-///
-/// The two queries that need the blocking set derive their clause from
-/// `blocks_resolution`, so: seed one row per position, run the generated
-/// clause against it, and compare with the predicate.
+// Generate the SQL from each Rust condition and check the selected rows against
+// applying the same condition in memory.
 #[test]
 fn sql_predicate_selects_what_rust_selects() {
     for predicate in [
@@ -1173,11 +1136,7 @@ fn state_at(position: AttemptPosition) -> GitPushApproveAttemptState {
     }
 }
 
-/// **`blocks_resolution` agrees with the trigger that enforces it.**
-///
-/// `git_push_resolution_refuses_active_approve` is the schema's version of
-/// this predicate. Seed one attempt per position, try to write a
-/// resolution row, and require the refusal to match the Rust answer.
+// Check each position against SQLite's trigger for recording a decision.
 #[test]
 fn blocks_resolution_agrees_with_the_trigger() {
     for position in AttemptPosition::all() {
@@ -1213,10 +1172,7 @@ fn blocks_resolution_agrees_with_the_trigger() {
     }
 }
 
-/// The relationship between the two predicates, stated rather than left
-/// to be rediscovered: rejecting is blocked by everything that blocks a
-/// resolution, *plus* an attempt that already succeeded — which does not
-/// block the resolution row because the approve path writes one itself.
+// Success allows recording approval but prevents rejection.
 #[test]
 fn reject_blocker_extends_blocks_resolution_by_success() {
     for position in AttemptPosition::all() {
@@ -1229,8 +1185,7 @@ fn reject_blocker_extends_blocks_resolution_by_success() {
     }
 }
 
-/// An empty position set would render `IN ()`, which SQLite rejects; the
-/// builder refuses rather than emitting a query that fails at runtime.
+// The SQL helper requires at least one position.
 #[test]
 #[should_panic(expected = "empty position set")]
 fn empty_position_set_is_refused() {
@@ -1272,8 +1227,7 @@ fn trigger_message_matches_the_live_trigger() {
     );
 }
 
-/// End to end: a push with a live approve attempt refuses a resolution
-/// INSERT with the typed error, not with SQLite prose.
+// Check that a blocked resolution returns the error the reject handler recognises.
 #[test]
 fn a_blocked_resolution_insert_reports_the_typed_refusal() {
     let (log, push_request_id) = staged_log();

@@ -1,24 +1,20 @@
-//! Audit log backed by SQLite.
+//! Record broker activity in SQLite and inspect what happened during a session.
 //!
-//! The log is the system-of-record for broker activity: every session,
-//! every capability request, every credential grant, and every post-policy
-//! mint failure lands here. The raw JSON for requests, decisions, scopes,
-//! and mint failures is stored verbatim, so the log can be replayed to
-//! reconstruct history without depending on the broker binary staying
-//! source-compatible.
+//! Start with [`AuditLog::open`] and register each session with
+//! [`AuditLog::open_session`]. Before doing something on a caller's behalf, such as
+//! minting a credential, call [`AuditLog::begin_effect`] to record the request. Use
+//! the returned guard's [`complete`](RecordedRequest::complete) method to record
+//! the outcome. A request with no outcome tells a reviewer where the record stops.
+//! The broker may already have performed the action.
 //!
-//! The `request` and `grant_log` tables are strictly append-only: once a
-//! row lands it is never mutated or deleted. This is the part that
-//! matters for audit-integrity claims.
+//! [`AuditLog::close_session`] prevents further requests for that session. An
+//! operation that began before the session closed can still report its outcome
+//! afterwards. For example, when checking which credentials the broker issued,
+//! consult the grants even if you know the session's closing time.
 //!
-//! The `session` table carries open/close timestamps and is updated by
-//! `close_session`; `closed_at` moves from NULL to a fixed timestamp
-//! exactly once, and a `request` row can only be written while the
-//! referenced session is open. That constraint is what makes
-//! `closed_at` a meaningful upper bound on the session's activity
-//! window during post-hoc review — the per-grant rows in `grant_log`
-//! are what get reconciled against observed side-effects, and those
-//! never move.
+//! The `request` and `grant_log` tables are append-only. The log keeps the original
+//! JSON for requests, decisions, scopes and mint failures so a reviewer can read
+//! the records even if the broker's types change.
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -30,8 +26,8 @@ use writ_core::core::SessionId;
 mod agent_run;
 mod agent_vm_network_health;
 mod claude_proxy;
-/// Executable oracle for the audit-pair invariant. Test-support only; adds no
-/// code to production builds.
+// Tests that each request has the expected outcome, including after a simulated
+// crash.
 #[cfg(any(test, feature = "test-support"))]
 mod effect_audit_oracle;
 mod effect_scan;
@@ -58,8 +54,7 @@ pub use claude_proxy::{
     ClaudeProxyOutcomeRecord, ClaudeProxyRequestRecord,
 };
 pub use effect_scan::{EFFECT_AUDIT_PAIRS, EffectAuditPair, UnpairedEffectRows};
-/// Test-support only: model a mid-effect abort so a crash-injection harness can
-/// reinterpret an undischarged guard drop as an interruption instead of a bug.
+/// Allow a test to simulate a crash between a request and its outcome.
 #[cfg(any(test, feature = "test-support"))]
 pub use effect_table::expect_guard_interruptions;
 pub use effect_table::{
@@ -91,24 +86,18 @@ pub use openai_proxy::{
 };
 pub use proxy_table::{ProxyAuditDecision, ProxyOutcomeRecord, ProxyRequestRecord};
 
-/// `tracing` target stamped on every event emitted when an audit
-/// append, read, or referenced-artifact write fails. The audit log is
-/// the system-of-record for broker activity, so any failure to persist
-/// or look up audit data is correctness-significant; operators should
-/// alert on this target. Filter with
+/// Alert on this `tracing` target when the broker cannot read or write an audit
+/// record or save a file that the record refers to. To see these errors, set
 /// `RUST_LOG=writ.audit_write_failure=error`.
 ///
-/// Each event carries a `kind` field naming the specific operation
-/// that failed (e.g. `broker_grant`, `claude_proxy_outcome`,
-/// `nix_cache_request`, `agent_run_log_directory`), plus an `error`
-/// field with the underlying message and any per-site identifiers
-/// (`jti`, `request_id`, `session_id`, `run_id`) that are in scope.
-/// Events from the VM-HTTP `broker_effect` driver carry `audit_key`
-/// instead of a per-table id column: the key type differs per effect
-/// (`RequestId`, a push request id, an `AgentRunId`), and the value is
-/// the one the `(request, outcome)` rows are joined on.
+/// Check `kind` for the operation that failed (for example, `claude_proxy_outcome`)
+/// and `error` for the cause. Events include the available identifiers, such as
+/// `jti`, `request_id`, `session_id` or `run_id`. For HTTP requests from a VM, the
+/// effect handler reports `audit_key`, the value that links the request to its
+/// outcome.
 pub const AUDIT_WRITE_FAILURE_TARGET: &str = "writ.audit_write_failure";
 
+/// Why the log could not be opened, read or updated.
 #[derive(Debug, Error)]
 pub enum AuditError {
     #[error("sqlite error: {0}")]
@@ -120,70 +109,51 @@ pub enum AuditError {
     #[error("internal lock poisoned")]
     Poisoned,
 
-    /// Structural or cross-row audit invariant where the message names the
-    /// failed relationship directly.
+    /// The record or its relationship to another record violates an audit rule. The
+    /// message identifies the rule.
     #[error("invariant violated: {0}")]
     Invariant(&'static str),
 
-    /// A write named a session that was never opened.
-    ///
-    /// Separate variants rather than two spellings of [`Invariant`],
-    /// because callers branch on the difference: the VM-HTTP effect driver
-    /// answers an unknown session with `401` and a closed one with `410`,
-    /// and it used to reach that decision by comparing the message against
-    /// a literal defined in this crate. Both carry the session the guard
-    /// was asked about.
-    ///
-    /// [`Invariant`]: AuditError::Invariant
+    /// The session was never opened. The broker responds to a VM request for an
+    /// unknown session with HTTP 401.
     #[error("session {session_id} does not exist")]
     SessionNotFound { session_id: SessionId },
 
-    /// A write named a session that has already been closed.
+    /// The session has closed. The broker responds to a new VM request for that
+    /// session with HTTP 410.
     #[error("session {session_id} is closed")]
     SessionClosed { session_id: SessionId },
 
-    /// The schema refused a `git_push_resolution` INSERT because the push
-    /// has a live approve attempt that is in flight or quarantined (see
-    /// `AttemptPosition::blocks_resolution`). Distinct from a bare
-    /// `Sqlite` error because callers act on it: the reject handler turns
-    /// it back into the operator-facing blocker diagnostic.
+    /// An approval is still running or needs reconciliation, so the broker cannot
+    /// resolve the push. See [`AttemptPosition::blocks_resolution`].
     #[error("git push resolution refused: an approve attempt is in flight or quarantined")]
     ResolutionRefusedByActiveApprove,
 
-    /// The approve-attempt state machine refused a transition. Carries
-    /// the state the attempt was in and the move that was asked for, so
-    /// the operator-facing message can say which, rather than a bare
-    /// "wrong state" string per call site.
+    /// The requested step is invalid for the approval's current state. The error
+    /// identifies both the state and the step.
     #[error("{0}")]
     IllegalApproveTransition(#[from] git_push::IllegalApproveTransition),
 
-    /// Field validation invariant where callers need the column or stream
-    /// label alongside the reusable validation failure.
+    /// A field failed validation. `label` names the column or stream, and `message`
+    /// explains the failure.
     #[error("invariant violated: {label}: {message}")]
     LabeledInvariant {
         label: &'static str,
         message: &'static str,
     },
 
-    /// The on-disk schema was written by a newer broker than this binary
-    /// knows how to read. Refusing to open is the correctness-over-
-    /// availability call: a down-rev binary silently ignoring columns it
-    /// doesn't understand is how audit logs lose data.
+    /// The database uses a newer schema than this broker supports. Upgrade the
+    /// broker before opening the log.
     #[error(
         "audit DB schema version {found} is newer than this binary supports (max {supported}); \
          upgrade the broker"
     )]
     SchemaTooNew { found: i32, supported: i32 },
 
-    /// The on-disk schema_version registry records a migration name at
-    /// `version` that disagrees with the in-code migration at that
-    /// version. This is the signal that the DB was written by a binary
-    /// whose migration list has since been re-arranged (e.g. a slice-G
-    /// schema squash that renumbered post-plan migrations). Refusing
-    /// to open is the only safe answer: pretending the DB is at this
-    /// binary's `version` would skip migrations the new shape needs.
-    /// Pre-v1, the resolution is to drop the DB and let `AuditLog::open`
-    /// re-init from scratch.
+    /// The database and broker give different names to migration `version`. Opening
+    /// the log could skip a required migration. For a disposable pre-v1 database,
+    /// starting with an empty log lets [`AuditLog::open`] build the expected
+    /// schema.
     #[error(
         "audit DB schema history is incompatible with this binary: \
          version {version} on disk is {found_name:?} but this binary expects {expected_name:?}; \
@@ -196,10 +166,12 @@ pub enum AuditError {
     },
 }
 
+/// One connection to the broker's audit log. Share the log in an `Arc` to record
+/// requests and their outcomes with [`Self::begin_effect`].
 pub struct AuditLog {
     conn: Mutex<Connection>,
-    /// Keys with a live *resumed* guard (see [`AuditLog::resume_effect`]). Held
-    /// per log rather than globally: a claim protects rows in this database.
+    // A resumed guard claims its key on this log. A second log may use the same
+    // key.
     effect_claims: effect_table::EffectClaims,
 }
 
@@ -210,9 +182,9 @@ impl std::fmt::Debug for AuditLog {
 }
 
 impl AuditLog {
-    /// Open (or create) an on-disk audit log. The schema is brought up to
-    /// the highest version this binary supports by running any missing
-    /// migrations in order.
+    /// Open or create a database at `path` and apply any outstanding migrations in
+    /// order. A newer schema or an incompatible migration history prevents opening
+    /// the log.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, AuditError> {
         let mut conn = Connection::open(path)?;
         Self::init(&mut conn)?;
@@ -222,22 +194,14 @@ impl AuditLog {
         })
     }
 
-    /// Like [`Self::open`], but refuses to follow a symlink at the database
-    /// *file* (via `SQLITE_OPEN_NOFOLLOW`). This is atomic — the kernel rejects
-    /// the open if the final path component is a symlink — closing the
-    /// check-then-open TOCTOU window when the audit directory could be mounted
-    /// read-write into a broker VM: a compromised guest cannot redirect the
-    /// host's open by swapping the database for a symlink between a preflight
-    /// check and the open.
-    ///
-    /// `SQLITE_OPEN_NOFOLLOW` rejects a symlink *anywhere* in the path, so the
-    /// parent directory is canonicalised first (resolving legitimate path
-    /// symlinks like `/var` -> `/private/var`, or a symlinked home). The guest
-    /// can swap only entries *within* the mounted directory, never the mount
-    /// point itself, so this leaves exactly the final component under the atomic
-    /// no-follow check.
+    /// Open the log as [`Self::open`] does, but refuse a symlink at the database
+    /// file itself. Use this when a guest can replace files in the audit directory.
+    /// The parent directory must be trusted and may contain symlinks.
     pub fn open_no_follow(path: impl AsRef<Path>) -> Result<Self, AuditError> {
         let path = path.as_ref();
+        // SQLite checks every component for symlinks. Resolve only the trusted
+        // parent so paths through macOS's /var work. Leave the file for SQLite to
+        // check during open, since the guest could swap it after a separate check.
         let resolved = match (path.parent(), path.file_name()) {
             (Some(parent), Some(name)) => match parent.canonicalize() {
                 Ok(real_parent) => real_parent.join(name),
@@ -254,7 +218,7 @@ impl AuditLog {
         })
     }
 
-    /// In-memory audit log, for tests.
+    /// Create an empty log for a test. Dropping the log discards all its records.
     pub fn open_in_memory() -> Result<Self, AuditError> {
         let mut conn = Connection::open_in_memory()?;
         Self::init(&mut conn)?;
@@ -265,10 +229,9 @@ impl AuditLog {
     }
 
     fn init(conn: &mut Connection) -> Result<(), AuditError> {
-        // SQLite foreign_keys is per-connection and defaults to OFF, so the
-        // REFERENCES clauses in the schema would otherwise be
-        // parsed-and-ignored and orphan `request`/`grant_log` rows could
-        // slip in. Must be set outside a transaction.
+        // Enable foreign keys on each connection before starting a transaction.
+        // Otherwise SQLite accepts requests and grants whose parent rows are
+        // missing.
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         schema::migrate(conn)
     }
