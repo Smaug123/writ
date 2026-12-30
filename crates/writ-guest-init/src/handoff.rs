@@ -1,27 +1,30 @@
-//! The ordered steps of the one-way handoff, and a model of the privilege
-//! rules they run under.
+//! Plan and simulate the steps PID 1 takes before it waits for the host.
 //!
-//! The steps are data ([`HandoffStep`]); the interpreter that performs them
-//! is a separate Linux-only binary. Their order is the whole point. Dropping
-//! the bounding set needs `CAP_SETPCAP`, and changing UID discards it;
-//! `setgroups` and `setresgid` need `CAP_SETGID`, and changing UID discards
-//! that too. So the privileged steps must all precede the identity change,
-//! and an earlier draft of this design got that wrong in prose. Rather than
-//! trust prose again, [`simulate`] is a small reference model of those rules:
-//! it accepts a plan iff the kernel would let every step succeed *and* the
-//! plan ends, exactly once, in a verification that finds the locked state.
-//! The tests hold the canonical plan and every precedence rule against it,
-//! over plans that reorder, drop, and duplicate the canonical steps.
+//! The order matters. For example, changing the user ID from root to the
+//! workload’s ID discards `CAP_SETGID`. A later attempt to clear supplementary
+//! groups would then fail. Use [`simulate`] to check a plan against these rules
+//! without running the Linux initializer.
+//!
+//! ```
+//! use writ_guest_init::handoff::{InterfaceName, handoff_plan, simulate};
+//!
+//! let interfaces = [InterfaceName::new("lo")?, InterfaceName::new("eth0")?];
+//! let mut plan = handoff_plan(&interfaces);
+//! simulate(&plan, &interfaces)?;
+//!
+//! // A plan must finish by checking that PID 1 has given up its privileges.
+//! plan.pop();
+//! assert!(simulate(&plan, &interfaces).is_err());
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 use std::collections::BTreeSet;
 
 use crate::capability_argv::TemporaryCapability;
 use crate::{LOCKED_GID, LOCKED_UID};
 
-/// A Linux network interface name, as the guest sees it.
-///
-/// Bounded to `IFNAMSIZ - 1` bytes with no separator or whitespace, because
-/// it is spliced into a `/proc/sys/net/ipv6/conf/<name>/...` path.
+/// A guest network interface name suitable for use in
+/// `/proc/sys/net/ipv6/conf/<name>/`.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub struct InterfaceName(String);
 
@@ -39,9 +42,11 @@ pub enum InterfaceNameError {
 }
 
 impl InterfaceName {
-    /// `IFNAMSIZ - 1`.
+    /// Maximum length in bytes, excluding the terminating NUL (`IFNAMSIZ - 1`).
     pub const MAX_LEN: usize = 15;
 
+    /// Check the length and spelling of a name. Reject empty names, `.`, `..`,
+    /// slashes, ASCII whitespace and control bytes.
     pub fn new(name: impl Into<String>) -> Result<Self, InterfaceNameError> {
         let name = name.into();
         if name.is_empty() {
@@ -62,6 +67,7 @@ impl InterfaceName {
         Ok(Self(name))
     }
 
+    /// The name as supplied, without a terminating NUL.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -70,12 +76,11 @@ impl InterfaceName {
 /// Which `/proc/sys/net/ipv6/conf/<scope>/` tree a sysctl is written under.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub enum SysctlScope {
-    /// `all`: applies to every existing interface.
+    /// The kernel’s `all` setting for existing interfaces.
     All,
-    /// `default`: applies to interfaces created later.
+    /// The `default` setting for interfaces created later.
     Default,
-    /// One named interface, because `all` does not reliably reach every
-    /// per-interface value on every kernel.
+    /// A specific interface, such as `eth0`.
     Interface(InterfaceName),
 }
 
@@ -93,16 +98,19 @@ impl SysctlScope {
 /// An IPv6 sysctl the handoff writes.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub enum Ipv6Sysctl {
+    /// Whether to accept router advertisements.
     AcceptRa,
+    /// Whether to configure addresses automatically.
     Autoconf,
+    /// How many router solicitations to send.
     RouterSolicitations,
+    /// Whether to disable IPv6.
     DisableIpv6,
 }
 
 impl Ipv6Sysctl {
-    /// The order they are written in: the acquisition paths are closed
-    /// first, then IPv6 is switched off, which also flushes existing
-    /// addresses.
+    /// Write these settings in order. First stop the guest from acquiring
+    /// addresses, then disable IPv6 to flush existing addresses.
     pub const ALL: [Self; 4] = [
         Self::AcceptRa,
         Self::Autoconf,
@@ -128,22 +136,18 @@ impl Ipv6Sysctl {
         }
     }
 
-    /// Whether a missing sysctl file is a handoff failure. The three
-    /// acquisition sysctls are written "where present" (not every kernel
-    /// exposes every one for every scope); `disable_ipv6` must exist, because
-    /// it is what the verification step relies on.
+    /// A missing `disable_ipv6` file stops the handoff. Some kernels omit other
+    /// settings for particular interfaces, so the initializer writes those only
+    /// where present.
     pub fn must_exist(self) -> bool {
         matches!(self, Self::DisableIpv6)
     }
 }
 
-/// A directory the initializer hands to the locked identity.
-///
-/// Named rather than pathed: the official image fixes the paths, and the
-/// interpreter maps these onto them. Nothing outside this set is chowned.
+/// One of the four directory trees the initializer transfers to the workload.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub enum OwnedDirectory {
-    /// The guest runtime directory (`/run/writ-agent-vm` today).
+    /// The guest’s runtime directory.
     Runtime,
     /// The locked identity's home.
     Home,
@@ -154,15 +158,11 @@ pub enum OwnedDirectory {
 }
 
 impl OwnedDirectory {
+    /// Directories to prepare, in the order the initializer visits them.
     pub const ALL: [Self; 4] = [Self::Runtime, Self::Home, Self::Workspace, Self::NixStore];
 
-    /// Where the official image puts this directory.
-    ///
-    /// Here rather than in the interpreter because the host reads it too: a
-    /// locked workload runs as the fixed identity, so the host has to tell it
-    /// where its home is, and a host naming a different home would hand the
-    /// workload a directory the handoff never chowned. One source, so the two
-    /// cannot disagree.
+    /// The absolute path in the official image. For example, the host uses `Home`
+    /// to set `HOME` to the same directory the initializer gives the workload.
     pub fn official_image_path(self) -> &'static str {
         match self {
             Self::Runtime => "/run/writ-agent-vm",
@@ -173,53 +173,50 @@ impl OwnedDirectory {
     }
 }
 
-/// One step of the handoff. The interpreter performs them in order and stops
-/// at the first failure; the workload is never started after a failure.
+/// An operation PID 1 performs before starting the workload. If any step fails,
+/// PID 1 stops without launching the workload.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub enum HandoffStep {
-    /// Create one of the fixed directories if it is absent (`/run` is a
-    /// fresh tmpfs at launch, so the runtime directory never pre-exists),
-    /// then `chown -R LOCKED_UID:LOCKED_GID` it. One step, because a
-    /// directory created for the locked identity is never meant to be left
-    /// root-owned even for an instant.
+    /// Create the directory if needed and transfer it and its contents to the
+    /// workload. Requires `CAP_CHOWN`.
     PrepareOwnedDirectory(OwnedDirectory),
-    /// Write one IPv6 sysctl under one scope.
+    /// Write one IPv6 setting as root with `CAP_NET_ADMIN`.
     WriteSysctl {
         scope: SysctlScope,
         sysctl: Ipv6Sysctl,
     },
-    /// Assert no non-loopback IPv6 address and no IPv6 route exists.
+    /// Check for surviving IPv6 addresses and live routes, allowing loopback.
     VerifyNoIpv6,
-    /// `prctl(PR_CAPBSET_DROP)` for every capability. Needs `CAP_SETPCAP`.
+    /// Remove every capability from the bounding set. Requires `CAP_SETPCAP`.
     DropBoundingSet,
-    /// Clear the inheritable and ambient sets. Needs no capability.
+    /// Clear the inheritable and ambient capability sets.
     ClearInheritableAndAmbient,
-    /// `prctl(PR_SET_NO_NEW_PRIVS, 1)`. Needs no capability.
+    /// Prevent the workload from gaining privileges through `exec`.
     SetNoNewPrivs,
-    /// `setgroups(0, NULL)`. Needs `CAP_SETGID`.
+    /// Remove all supplementary group memberships. Requires `CAP_SETGID`.
     ClearSupplementaryGroups,
-    /// `setresgid(g, g, g)`. Needs `CAP_SETGID`.
+    /// Set the real, effective and saved group IDs. Changing them requires
+    /// `CAP_SETGID`.
     SetResgid(u32),
-    /// `setresuid(u, u, u)` with `KEEPCAPS` off, so leaving UID 0 clears the
-    /// permitted and effective sets. Needs `CAP_SETUID`, and is the last step
-    /// that needs anything.
+    /// Set the real, effective and saved user IDs. Leaving root requires
+    /// `CAP_SETUID` and gives up the remaining effective capabilities.
     SetResuid(u32),
-    /// Re-read identity, every capability set, `NoNewPrivs`, and the IPv6
-    /// posture, and refuse to continue unless all are as the locked identity
-    /// requires.
+    /// Verify the final IDs, groups, capability sets, `NoNewPrivs` and signal
+    /// mask before announcing readiness. The simulation also checks that the plan
+    /// completed the directory and IPv6 steps.
     VerifyLockedIdentity,
 }
 
-/// The canonical handoff for a guest with the given interfaces present.
-///
-/// The interface list is what the initializer enumerated at start; `all` and
-/// `default` are always written, and each named interface additionally, so a
-/// per-interface value `all` does not reach is still set.
+/// Build the steps for the interfaces present when the guest starts. Pass all
+/// interface names, including loopback. The plan also covers the kernel’s `all`
+/// and `default` settings.
 pub fn handoff_plan(interfaces: &[InterfaceName]) -> Vec<HandoffStep> {
     let mut steps = Vec::new();
     for dir in OwnedDirectory::ALL {
         steps.push(HandoffStep::PrepareOwnedDirectory(dir));
     }
+    // Some kernels leave individual settings unchanged after a write to `all`.
+    // Write each named interface explicitly as well.
     let scopes: Vec<SysctlScope> = [SysctlScope::All, SysctlScope::Default]
         .into_iter()
         .chain(interfaces.iter().cloned().map(SysctlScope::Interface))
@@ -243,23 +240,10 @@ pub fn handoff_plan(interfaces: &[InterfaceName]) -> Vec<HandoffStep> {
     steps
 }
 
-/// A reference model of the process the handoff runs in.
-///
-/// Deliberately small: UID, GID, the five capability sets restricted to the
-/// temporary capabilities (nothing else is ever held), `NoNewPrivs`, and
-/// enough bookkeeping to know whether the IPv6 and ownership steps have been
-/// done. It encodes the Linux rules the handoff depends on:
-///
-/// - creating and `chown`ing a directory for another identity needs
-///   effective `CAP_CHOWN` (creation as UID 0 needs nothing further);
-/// - writing a net sysctl needs UID 0 (the file is root-writable) and
-///   effective `CAP_NET_ADMIN`;
-/// - dropping the bounding set needs effective `CAP_SETPCAP`;
-/// - `setgroups` and `setresgid` need effective `CAP_SETGID`;
-/// - `setresuid` needs effective `CAP_SETUID`, and leaving UID 0 with
-///   `KEEPCAPS` off clears the permitted, effective, and ambient sets;
-/// - lowering the inheritable or ambient set, and setting `NoNewPrivs`, need
-///   nothing.
+/// The state of PID 1 in the simulation. It tracks the user and group IDs,
+/// supplementary groups, the five capability sets, `NoNewPrivs` and which
+/// directory and IPv6 steps have completed. It models only the temporary
+/// capabilities in [`TemporaryCapability::ALL`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProcessModel {
     uid: u32,
@@ -274,25 +258,17 @@ pub struct ProcessModel {
     disable_ipv6_written: BTreeSet<SysctlScope>,
     ipv6_verified: bool,
     owned: BTreeSet<OwnedDirectory>,
-    /// Set by [`HandoffStep::VerifyLockedIdentity`]. The verification is the
-    /// last thing the initializer does before parking, so no step may follow
-    /// it in the model, and a plan that never sets this is not a handoff.
+    /// A successful [`HandoffStep::VerifyLockedIdentity`] must be the final step
+    /// and may run only once.
     handed_off: bool,
 }
 
 impl ProcessModel {
-    /// PID 1 as `container run` with the locked argv profile starts it: UID 0,
-    /// the temporary capabilities in the effective, permitted, and bounding
-    /// sets.
-    ///
-    /// The profile pins nothing about the inheritable and ambient sets (what
-    /// a launcher puts there varies by runtime), so the model takes the worst
-    /// case and starts them full. That is what makes
-    /// [`HandoffStep::ClearInheritableAndAmbient`] load-bearing rather than
-    /// decorative: a plan without it leaves the inheritable set non-empty,
-    /// and the final verification refuses it, as the real one would if the
-    /// launcher had populated the set.
+    /// Start the model as root with all five temporary capabilities in each set.
     pub fn at_launch() -> Self {
+        // Launchers can populate the inheritable and ambient sets. Assume both
+        // start full so a plan that forgets to clear the inheritable set fails
+        // the final check.
         let temporary: BTreeSet<_> = TemporaryCapability::ALL.into_iter().collect();
         Self {
             uid: 0,
@@ -311,7 +287,8 @@ impl ProcessModel {
         }
     }
 
-    /// Whether the model is in the state the locked workload must run in.
+    /// Check that PID 1 has the required identity, privileges, directories and
+    /// IPv6 settings. Return the first unmet requirement.
     pub fn is_locked(&self, interfaces: &[InterfaceName]) -> Result<(), LockedStateViolation> {
         if self.uid != LOCKED_UID {
             return Err(LockedStateViolation::Uid(self.uid));
@@ -351,7 +328,7 @@ impl ProcessModel {
     }
 }
 
-/// Why a model state is not the locked state.
+/// A condition the model still needs to satisfy before the workload can start.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum LockedStateViolation {
     #[error("uid is {0}, not {LOCKED_UID}")]
@@ -383,14 +360,11 @@ pub enum StepRefusal {
     Ipv6NotYetDisabled,
     #[error("the locked identity is not established: {0}")]
     NotLocked(#[from] LockedStateViolation),
-    /// The plan ended without ever reaching
-    /// [`HandoffStep::VerifyLockedIdentity`]. Reported at index
-    /// `steps.len()`, the step that is missing.
+    /// The plan ended without [`HandoffStep::VerifyLockedIdentity`].
     #[error("the plan does not end with the locked-identity verification")]
     NotTerminal,
-    /// A step came after [`HandoffStep::VerifyLockedIdentity`], which is the
-    /// last thing the initializer does before parking. A second verification
-    /// is refused the same way.
+    /// Another step followed [`HandoffStep::VerifyLockedIdentity`], possibly a
+    /// second verification.
     #[error("the locked-identity verification already ran; nothing runs after it")]
     AfterVerification,
 }
@@ -399,20 +373,21 @@ pub enum StepRefusal {
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 #[error("step {index} ({step:?}) refused: {reason}")]
 pub struct SimulationFailure {
+    /// Zero-based index of the failed step, or `steps.len()` if the final
+    /// verification was missing.
     pub index: usize,
+    /// The step that failed, or the verification the plan omitted.
     pub step: HandoffStep,
+    /// Which requirement the step failed to meet.
     pub reason: StepRefusal,
 }
 
-/// Run the steps against the model from launch, stopping at the first the
-/// kernel rules would refuse. Success means every step ran and the model
-/// ended handed off: [`HandoffStep::VerifyLockedIdentity`] ran exactly once,
-/// as the last step, and found the locked state. A plan that runs out
-/// without verifying, verifies and then keeps going, verifies twice, or
-/// omits a step the verification depends on is not a handoff. The
-/// verification sees every mandatory step because the model starts with
-/// every set the handoff must empty non-empty (see
-/// [`ProcessModel::at_launch`]), so omitting any of them leaves a trace.
+/// Check the plan against the model and return its final state or the first
+/// failure. Pass the same interfaces you supplied to [`handoff_plan`].
+///
+/// For success, the plan must end with exactly one
+/// [`HandoffStep::VerifyLockedIdentity`] and the model must pass that check. Use
+/// [`precedence_violations`] if you want to see multiple ordering errors at once.
 pub fn simulate(
     steps: &[HandoffStep],
     interfaces: &[InterfaceName],
@@ -506,7 +481,8 @@ impl ProcessModel {
                 let leaving_root = self.uid == 0 && *uid != 0;
                 self.uid = *uid;
                 if leaving_root {
-                    // KEEPCAPS is off: the transition clears these.
+                    // The initializer leaves KEEPCAPS off, so Linux clears these
+                    // sets when the process stops being root.
                     self.permitted.clear();
                     self.effective.clear();
                     self.ambient.clear();
@@ -521,30 +497,21 @@ impl ProcessModel {
     }
 }
 
-/// The precedence rules the handoff order must satisfy, stated directly.
-///
-/// This is the second description of the same constraint as [`simulate`],
-/// and the tests hold the two equivalent: an order is accepted by the model
-/// iff it has no violation here. Each rule is one sentence a reviewer can
-/// check against the design.
+/// An ordering or completeness rule checked independently of [`simulate`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PrecedenceViolation {
-    /// A step that needs a capability or UID 0 came after the identity
-    /// change, which discards both. Preparing a directory, writing a sysctl,
-    /// dropping the bounding set, and clearing groups always need one;
-    /// `setresgid`/`setresuid` need one only when they actually change the
-    /// id, since the kernel lets any process re-assert the ids it holds.
+    /// A step needed privileges that PID 1 gave up when it left root. Repeating
+    /// the current user or group ID is allowed.
     PrivilegedStepAfterIdentityChange(HandoffStep),
-    /// IPv6 absence was verified before `disable_ipv6` was written for every
-    /// scope.
+    /// The plan checked for IPv6 before writing `disable_ipv6` everywhere.
     VerifyNoIpv6BeforeDisable,
-    /// The final verification is not the last step, is not the only one, a
-    /// step it depends on is missing, or the UID or GID the plan ends with
-    /// is not the locked one.
+    /// The plan needs exactly one final identity check, all its prerequisites and
+    /// the required user and group IDs at the end.
     VerifyLockedIdentityNotLast,
 }
 
-/// Every precedence rule the given order breaks.
+/// List the rules a plan breaks. An empty result means the plan satisfies the
+/// same requirements that [`simulate`] checks step by step.
 pub fn precedence_violations(
     steps: &[HandoffStep],
     interfaces: &[InterfaceName],
@@ -617,8 +584,7 @@ pub fn precedence_violations(
                 && has(&|s| *s == HandoffStep::ClearInheritableAndAmbient)
                 && has(&|s| *s == HandoffStep::SetNoNewPrivs)
                 && has(&|s| *s == HandoffStep::ClearSupplementaryGroups)
-                // The identity the plan *ends* with, not whether some step
-                // once set it: a later `setresgid` can move it again.
+                // A later setresgid can undo an earlier one. Check the final IDs.
                 && gid == LOCKED_GID
                 && uid == LOCKED_UID
         };
@@ -635,8 +601,7 @@ mod tests {
     use proptest::prelude::*;
 
     fn arb_interface_name() -> impl Strategy<Value = InterfaceName> {
-        // Built to be valid rather than filtered: a letter-led token of 1..=15
-        // ASCII letters/digits.
+        // Start with a letter and keep the name within the 15-byte limit.
         "[a-z][a-z0-9]{0,14}".prop_map(|s| InterfaceName::new(s).unwrap())
     }
 
@@ -645,8 +610,7 @@ mod tests {
             .prop_map(|set| set.into_iter().collect())
     }
 
-    /// The canonical plan, spelled out for one interface, so a reader can
-    /// compare it with the design's numbered steps without running anything.
+    /// Show the expected plan for a single interface in full.
     #[test]
     fn the_canonical_plan_matches_the_design() {
         let eth0 = InterfaceName::new("eth0").unwrap();
@@ -682,11 +646,8 @@ mod tests {
         assert_eq!(plan, expected);
     }
 
-    /// The mistake an earlier draft of the design made in prose: lose the
-    /// set-ID capabilities before the calls that need them. Here it is the
-    /// smallest version, `setgroups` after `setresuid`. The model refuses it
-    /// at `setgroups` for want of `CAP_SETGID`, which is the `EPERM` the
-    /// initializer would have hit inside a VM.
+    /// After `setresuid` drops `CAP_SETGID`, `setgroups` would fail with `EPERM`.
+    /// The model should refuse that second call.
     #[test]
     fn dropping_setgid_before_setgroups_cannot_complete() {
         let mut steps = handoff_plan(&[]);
@@ -734,25 +695,19 @@ mod tests {
         }
     }
 
-    /// One edit to a plan. A uniformly random permutation almost always
-    /// violates something, so some kinds are small: a few adjacent swaps, or
-    /// one step relocated, dropped, or duplicated, which keeps the accepting
-    /// side of the agreement property populated (dropping an `accept_ra`
-    /// write, say, or duplicating a no-op, is still a handoff). Drop and
-    /// Duplicate are what the first generator lacked: it only ever permuted
-    /// the canonical plan, so a model that checked the last step alone
-    /// agreed with the rules on everything it was shown.
+    /// One change to the plan. A full shuffle almost always fails, so we also try
+    /// smaller changes that can pass, such as dropping an optional `accept_ra`
+    /// write. Deleting and repeating steps also exercise rules that reordering
+    /// alone cannot test.
     ///
-    /// Indices are reduced modulo the plan's current length when applied, so
-    /// a sequence of edits never goes out of bounds and none is filtered.
+    /// Use indices modulo the current length so each edit stays in bounds even
+    /// after a deletion.
     #[derive(Clone, Debug)]
     enum Mutation {
         Shuffle(Vec<usize>),
         AdjacentSwaps(Vec<usize>),
-        /// Take the step at one position and re-insert it at another,
-        /// leaving everything else in order: a single step far out of place,
-        /// such as an unprivileged step moved after the final verification,
-        /// or the verification moved into the middle.
+        /// Move one step, keeping the rest in order. For example, move the final
+        /// verification into the middle.
         Relocate {
             from: usize,
             to: usize,
@@ -764,10 +719,9 @@ mod tests {
             from: usize,
             to: usize,
         },
-        /// Rewrite the id argument of the `nth` `setresgid`/`setresuid` step
-        /// (modulo how many there are; a no-op if there are none). The only
-        /// edit that reaches ids other than the locked one: back to 0, or to
-        /// some other identity entirely.
+        /// Change the ID passed to a `setresgid` or `setresuid` call. For
+        /// example, change the group back to 0. Skip this edit if no such call
+        /// remains.
         Retarget {
             nth: usize,
             id: u32,
@@ -810,9 +764,9 @@ mod tests {
         let at = |i: usize| i % len;
         match mutation {
             Mutation::Shuffle(perm) => {
-                // A permutation of the generator's length; over a shorter
-                // plan, reduce and keep first occurrences, then append the
-                // positions it missed, so the result is still a permutation.
+                // A previous edit may have changed the plan’s length. Map indices
+                // into range, keep the first occurrence of each and append any
+                // missing indices.
                 let mut seen = BTreeSet::new();
                 let mut order: Vec<usize> = perm
                     .iter()
@@ -877,9 +831,8 @@ mod tests {
             .fold(steps.to_vec(), |plan, m| apply_mutation(&plan, m))
     }
 
-    /// The shapes the first generator never produced, spelled out: a plan
-    /// that runs out before verifying, and one that verifies and keeps
-    /// going. Both are refused by the model and by the rules.
+    /// Both checks should reject a plan that omits verification or continues
+    /// afterwards.
     #[test]
     fn a_plan_that_does_not_end_in_verification_is_refused() {
         let failure = simulate(&[], &[]).expect_err("an empty plan is not a handoff");
@@ -896,9 +849,7 @@ mod tests {
                 .contains(&PrecedenceViolation::VerifyLockedIdentityNotLast)
         );
 
-        // A harmless step after the verification: the verification itself
-        // passes (nothing it checks is missing), and the step after it is
-        // refused for coming after the handoff.
+        // The verification succeeds. Even a harmless step after it must fail.
         let mut early = handoff_plan(&[]);
         let harmless = HandoffStep::WriteSysctl {
             scope: SysctlScope::All,
@@ -916,11 +867,8 @@ mod tests {
         );
     }
 
-    /// The second review's finding: a model that checked only the last step
-    /// accepted a plan without `ClearInheritableAndAmbient` (nothing in the
-    /// model showed its absence) and a plan ending in two verifications,
-    /// while the rules refused both. Now the model refuses both too, and for
-    /// the reason the kernel would.
+    /// Both checks should reject a plan that leaves inheritable capabilities in
+    /// place or verifies the final identity twice.
     #[test]
     fn a_plan_missing_a_mandatory_step_or_verifying_twice_is_refused() {
         let mut without_clear = handoff_plan(&[]);
@@ -951,11 +899,8 @@ mod tests {
         );
     }
 
-    /// The third review's finding: the rules checked that a
-    /// `SetResgid(LOCKED_GID)` step *exists*, so a later `SetResgid(0)`,
-    /// still before the UID change and so still permitted, left the final
-    /// GID unlocked while the rules saw nothing. The rules must judge the
-    /// final identity, not the presence of a step that once set it.
+    /// While still root, PID 1 could set the workload’s group ID and then change
+    /// it back to 0. Both checks must reject the final ID.
     #[test]
     fn an_id_changed_back_after_being_locked_is_refused_by_both_oracles() {
         let plan = handoff_plan(&[]);
@@ -989,9 +934,7 @@ mod tests {
         }
     }
 
-    /// Every mandatory step is mandatory in *both* oracles: dropping any one
-    /// of them from the canonical plan is refused by the model and by the
-    /// rules. Spelled out per step so a regression names the step.
+    /// Remove each mandatory step in turn. Both checks should report a failure.
     #[test]
     fn every_mandatory_step_is_load_bearing_in_both_oracles() {
         let plan = handoff_plan(&[]);
@@ -1036,10 +979,8 @@ mod tests {
             prop_assert!(precedence_violations(&handoff_plan(&interfaces), &interfaces).is_empty());
         }
 
-        /// The model and the precedence rules are two statements of one
-        /// constraint: a plan runs to completion in the model iff it breaks
-        /// no precedence rule. Over reorderings, drops, and duplications of
-        /// the canonical plan, composed up to three deep.
+        /// After up to three edits, the simulation should accept exactly the
+        /// plans that satisfy all the ordering rules.
         #[test]
         fn the_model_and_the_precedence_rules_agree(
             (interfaces, mutations) in arb_interfaces().prop_flat_map(|i| {
@@ -1061,8 +1002,7 @@ mod tests {
             );
         }
 
-        /// A plan the model accepts is locked at the end, whatever was done
-        /// to it: acceptance is never vacuous.
+        /// Every successful simulation must end in the locked state.
         #[test]
         fn an_accepted_plan_ends_locked(
             (interfaces, mutations) in arb_interfaces().prop_flat_map(|i| {
@@ -1082,14 +1022,13 @@ mod tests {
         }
     }
 
-    /// The agreement property must see both outcomes, and see them from
-    /// each kind of edit, or it is only testing one half of the equivalence
-    /// on the shapes that matter. Measured on the generator directly.
+    /// Check that the generator exercises accepted and rejected plans for each
+    /// kind of edit, except full shuffles.
     #[test]
     fn the_mutation_generator_reaches_both_outcomes_for_every_kind() {
         let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig::with_cases(4000));
-        // Per kind: (accepted, refused), for single-edit cases only, so each
-        // count is attributable to its kind.
+        // Count accepted and refused plans separately for each kind of edit. Use
+        // one edit per plan so we know which kind to credit.
         let counts: [(std::cell::Cell<u32>, std::cell::Cell<u32>); 6] =
             std::array::from_fn(|_| (std::cell::Cell::new(0), std::cell::Cell::new(0)));
         let kind = |m: &Mutation| match m {
@@ -1119,14 +1058,11 @@ mod tests {
             )
             .unwrap();
         let counts = counts.map(|(a, r)| (a.get(), r.get()));
-        // ~670 cases per kind. A uniform shuffle of a ~24-step plan is
-        // essentially never accepted, so Shuffle is held only to refusals.
-        // For the rest, the rarer side is measured at roughly 15% (a single
-        // swap, relocation, or duplication is refused only when it touches
-        // one of the few order-sensitive steps; a retarget is accepted only
-        // for the locked id), which is ~100 of ~670 with a standard
-        // deviation of ~9. Forty is more than six standard deviations below
-        // that, so a miss here is a generator change, not a seed.
+        // Expect about 670 examples of each edit. A random shuffle of roughly 24
+        // steps almost always fails. For the other edits even the less common
+        // result occurs about 15% of the time, around 100 examples with a
+        // standard deviation of 9. A count below 40 suggests a change in the
+        // generator.
         assert!(counts[0].1 >= 200, "shuffle refused only {counts:?}");
         for (name, (accepted, refused)) in ["swaps", "relocate", "drop", "duplicate", "retarget"]
             .iter()
