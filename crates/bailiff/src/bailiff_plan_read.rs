@@ -1,13 +1,15 @@
-//! Bailiff-side read helpers for per-plan notes. Sibling to
-//! [`crate::bailiff_plan_write`]: where the write helpers attach the
-//! bailiff-owned notes a plan accumulates, the read helpers project
-//! them back into typed Rust values. Every reader pins the same seed-OID
-//! convention its writer uses, so a round-trip through the per-plan ref
-//! depends on nothing beyond the deterministic seed bytes.
+//! Read the notes for a plan and check agent results against writ’s
+//! signatures.
 //!
-//! `read_plan_body_bytes` lives here rather than in the review module so
-//! the review and implement workflows share one fetch-verify-decode
-//! chain for the planner's output.
+//! Use [`list_plan_ids`] and [`summarize_plan`] to find plans and see how far
+//! they’ve progressed. These functions read local notes without verifying
+//! signatures. For example, `implemented_at` tells you when the first
+//! implementer finished, even if you haven’t fetched that run’s output.
+//!
+//! Use [`read_full_plan`] to check the local records for one plan, or
+//! [`read_dossier`] to fetch writ’s records and compare the agents’ output.
+//! The individual note readers return `Ok(None)` for an absent note and an
+//! error for one they can’t read or decode.
 
 use std::path::Path;
 use std::string::FromUtf8Error;
@@ -34,23 +36,18 @@ use crate::bailiff_plan_view::{
     VerifiedSection,
 };
 
-/// Bailiff's local copy of writ's per-run signed-output notes ref.
-/// `submit_plan` / `submit_review` / `submit_implement` fetch this
-/// ref from writ at attest time, so the reader can always find an
-/// envelope here when bailiff has been kept up to date.
-///
-/// Sibling to [`crate::bailiff_plan_write::WRIT_V1_NOTES_REFSPEC`] —
-/// that pins the refspec the fetcher uses, this pins the single ref
-/// name a reader looks up.
+/// The local copy of the ref that holds writ’s signed agent results.
 const WRIT_AGENT_OUTPUTS_REF: &str = "refs/notes/writ/v1/agent-outputs";
 
-/// A note body bailiff reads back out of a plan's ref: parsed from its
-/// canonical bytes, and carrying the plan id it was written for.
+/// A Git note that names the plan it belongs to.
 pub trait NoteBody: Sized + std::fmt::Debug {
-    /// The noun errors name the note by.
+    /// How to describe this kind of note in an error message.
     const NOUN: &'static str;
+    /// Why the stored bytes couldn’t be decoded.
     type ParseError: std::error::Error + 'static;
+    /// Decode a note from its stored JSON.
     fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, Self::ParseError>;
+    /// The plan ID in the note itself.
     fn plan_id(&self) -> PlanId;
 }
 
@@ -74,17 +71,7 @@ note_body!(PlanNote, PlanNoteParseError, "plan submission");
 note_body!(ReviewNote, ReviewNoteParseError, "review");
 note_body!(ImplementNote, ImplementNoteParseError, "implement");
 
-/// Read the note of type `N` attached at `seed` under `plan_id`'s ref, if
-/// one has been recorded. `Ok(None)` covers both "no ref for that plan"
-/// and "ref present, nothing at this seed": both mean the note has not
-/// been written yet.
-///
-/// Sibling to [`crate::bailiff_plan_write::write_stage_note`] and
-/// [`crate::bailiff_plan_write::write_decision_note`]: the writer hashes
-/// the seed to pick the attach OID and the reader hashes the same bytes to
-/// find it, so the round-trip needs no registry. No other note is
-/// consulted, so every note stays independently readable: "has this plan
-/// been decided?" needs nothing else to be present.
+/// Read a note at the given seed and check it belongs to the requested plan.
 fn read_note_at<N: NoteBody>(
     bailiff_repo: &NotesRepo,
     plan_id: PlanId,
@@ -97,6 +84,8 @@ fn read_note_at<N: NoteBody>(
         return Ok(None);
     };
     let note = N::from_canonical_bytes(&body).map_err(ReadNoteError::Decode)?;
+    // Someone copying notes during a repair could leave a valid note under
+    // the wrong ref. Check the ID inside the note as well.
     if note.plan_id() != plan_id {
         return Err(ReadNoteError::PlanIdMismatch {
             requested: plan_id,
@@ -106,21 +95,17 @@ fn read_note_at<N: NoteBody>(
     Ok(Some(note))
 }
 
-/// Tagged failure modes of reading a note of type `N`. The variants keep
-/// apart "reading the bytes failed" (a filesystem or git problem, such as
-/// a misconfigured repo path), "bytes came back but did not parse"
-/// (on-disk corruption or a schema regression; the writers' canonical
-/// JSON plus `deny_unknown_fields` makes this near-impossible for a body
-/// bailiff wrote itself), and "parsed, but for another plan" (bytes planted
-/// under the wrong seed by hand, which a caller must refuse rather than
-/// act on: a gate must never rule on plan A from plan B's note). Absence
-/// never surfaces here; it is `Ok(None)` at the reader.
+/// Why bailiff couldn’t read a note. A missing note is a successful lookup
+/// with no value.
 #[derive(Debug, Error)]
 pub enum ReadNoteError<N: NoteBody> {
+    /// Git couldn’t read the note.
     #[error("reading the {noun} note from bailiff's repo failed: {0}", noun = N::NOUN)]
     ReadNote(#[source] NotesRepoError),
+    /// The note was present but its contents were invalid.
     #[error("decoding the {noun} note body failed: {0}", noun = N::NOUN)]
     Decode(#[source] N::ParseError),
+    /// The ref identifies one plan and the note identifies another.
     #[error(
         "{noun} note at plan {requested} carries embedded plan_id {found}; refusing to surface a cross-plan {noun}",
         noun = N::NOUN
@@ -128,11 +113,14 @@ pub enum ReadNoteError<N: NoteBody> {
     PlanIdMismatch { requested: PlanId, found: PlanId },
 }
 
+/// An error reading the operator’s decision.
 pub type ReadDecisionError = ReadNoteError<DecisionNote>;
+/// An error reading the reviewer’s note.
 pub type ReadReviewError = ReadNoteError<ReviewNote>;
+/// An error reading the planner’s submission.
 pub type ReadPlanError = ReadNoteError<PlanNote>;
 
-/// The decision note for `plan_id`, if the operator has ruled.
+/// Read the operator’s decision, if recorded.
 pub fn read_decision_note(
     bailiff_repo: &NotesRepo,
     plan_id: PlanId,
@@ -144,7 +132,8 @@ pub fn read_decision_note(
     )
 }
 
-/// The review note for `plan_id`, if writ has produced a reviewer envelope.
+/// Read the local review note, if recorded, without checking writ’s
+/// signature.
 pub fn read_review_note(
     bailiff_repo: &NotesRepo,
     plan_id: PlanId,
@@ -152,8 +141,7 @@ pub fn read_review_note(
     read_note_at(bailiff_repo, plan_id, &plan_review_seed_blob_bytes(plan_id))
 }
 
-/// The submission note for `plan_id`, if writ has produced a planner
-/// envelope.
+/// Read the local submission, if recorded, without checking writ’s signature.
 pub fn read_plan_note(
     bailiff_repo: &NotesRepo,
     plan_id: PlanId,
@@ -165,8 +153,8 @@ pub fn read_plan_note(
     )
 }
 
-/// The implement note for `plan_id`'s `attempt`, if that attempt has been
-/// recorded.
+/// Read a single implementation attempt without verifying the signature. To
+/// check for gaps between attempts, use [`read_implement_attempts`].
 pub fn read_implement_note(
     bailiff_repo: &NotesRepo,
     plan_id: PlanId,
@@ -179,45 +167,24 @@ pub fn read_implement_note(
     )
 }
 
-/// Every implementer attempt on `plan_id`, in order, and the first
-/// free attempt after them.
+/// Read the implementation attempts in order and find the next available
+/// number. A gap is an error. For example, if attempts 0 and 2 exist but 1 is
+/// missing, bailiff refuses to fill in the gap.
 ///
-/// **Scans the whole bounded range** rather than stopping at the first
-/// miss. Stopping early is what a dense sequence would allow, but it
-/// cannot *establish* density: attempts `{0, 3}` look identical to
-/// `{0}` to a scan that halts at the first hole, so every attempt past
-/// the hole would be invisible to `plan show` while the next run
-/// happily refilled the hole — leaving two live notes nobody had
-/// reconciled. That is the "silently truncated" failure this function
-/// exists to avoid, so it does not sample; it looks everywhere it
-/// could be wrong.
-///
-/// A gap can only come from manual repo surgery — bailiff only ever
-/// writes at the first free index — and is refused rather than
-/// absorbed, the same treatment
-/// [`crate::bailiff_plan_state::PlanState::Corrupt`] gets for the same
-/// reason.
-///
-/// # Cost
-///
-/// [`ImplementAttempt::MAX`] probes, each two git invocations
-/// (`hash-object` for the seed, then the note read). That is why this
-/// is **not** on the gate's path: `summarize_plan` reads attempt zero
-/// alone, which is equivalent to "any attempt exists" exactly while
-/// density holds, and density is what this function is here to check.
-/// Its two callers — the implementer workflow, which is about to run
-/// an agent for minutes, and `bailiff plan show` — can both afford it.
+/// When choosing a number for a new run, hold the plan lock until you record
+/// the result. Otherwise another writer might choose the same number.
 pub fn read_implement_attempts(
     bailiff_repo: &NotesRepo,
     plan_id: PlanId,
 ) -> Result<ImplementAttempts, ReadImplementError> {
     let mut notes = Vec::new();
     let mut first_free: Option<ImplementAttempt> = None;
+    // Check all allowed numbers, even past the first empty slot, so we can
+    // detect gaps. The limit on attempts also bounds the number of Git
+    // commands we run.
     for attempt in ImplementAttempt::first_n(ImplementAttempt::MAX) {
         match read_implement_note(bailiff_repo, plan_id, attempt)? {
             Some(note) => {
-                // A note *after* a hole: the sequence is not a prefix,
-                // so no count over it is trustworthy.
                 if let Some(missing) = first_free {
                     return Err(ReadImplementError::NonDenseAttempts { plan_id, missing });
                 }
@@ -236,30 +203,22 @@ pub fn read_implement_attempts(
     })
 }
 
-/// What [`read_implement_attempts`] found: the attempts that exist,
-/// and where the next one would go.
-///
-/// `next_free` is `None` only at [`ImplementAttempt::MAX`], which is
-/// the bound that keeps the probe loop finite; a caller that finds it
-/// `None` must refuse rather than overwrite.
+/// The recorded implementation attempts and where the next one would go.
 #[derive(Debug)]
 pub struct ImplementAttempts {
-    /// Every attempt present, in ascending order.
+    /// Notes in order, starting at attempt zero.
     pub notes: Vec<(ImplementAttempt, ImplementNote)>,
-    /// The first attempt with no note, or `None` if the plan is full.
+    /// The next free number, or `None` when the plan has reached its limit.
     pub next_free: Option<ImplementAttempt>,
 }
 
-/// Tagged failure modes of [`read_implement_attempts`]: one attempt's read
-/// failing, or a hole in the attempt sequence.
+/// Why bailiff couldn’t read a plan’s sequence of implementation attempts.
 #[derive(Debug, Error)]
 pub enum ReadImplementError {
+    /// One of the notes couldn’t be read.
     #[error(transparent)]
     Note(#[from] ReadNoteError<ImplementNote>),
-    /// Attempt `missing` has no note but a later one does, so the
-    /// plan's attempts are not dense from zero and no count over them
-    /// is trustworthy. Manual repo surgery; reported rather than
-    /// absorbed.
+    /// A later attempt exists even though `missing` has no note.
     #[error(
         "plan {plan_id} has no implement attempt {missing} but has a later one; \
          the attempt sequence is not dense and cannot be extended safely"
@@ -270,32 +229,16 @@ pub enum ReadImplementError {
     },
 }
 
-/// Enumerate every plan-id bailiff has any notes for, in the
-/// lexicographic order [`NotesRepo::list_refs_under_prefix`] returns.
-///
-/// "Has any notes for" is a deliberate lower bar than "has a
-/// submission for" — the underlying for-each-ref scan reports a plan
-/// ref the moment any of the four seed-OIDs under it has a note
-/// attached, so a plan with only a decision (or only a review) note
-/// is still listed. The summary helper distinguishes those states via
-/// [`BailiffPlanSummary::submission`] being `None`; that's where the
-/// "workflow integrity" signal surfaces. Filtering here would hide
-/// such states from list output, which is exactly when an operator
-/// needs to see them.
-///
-/// Returned ids are not deduplicated because the underlying refs are
-/// one-per-plan by construction (the ref name embeds the id and
-/// `for-each-ref` returns each ref once).
+/// List plan IDs in Git’s lexicographic ref order. A plan with a missing
+/// submission still appears, so [`summarize_plan`] can report the damaged
+/// history. Returns an error if a ref uses an invalid or noncanonical plan
+/// ID.
 pub fn list_plan_ids(bailiff_repo: &NotesRepo) -> Result<Vec<PlanId>, ListPlanIdsError> {
     let refs = bailiff_repo
         .list_refs_under_prefix(BAILIFF_PLAN_NOTES_REF_PREFIX)
         .map_err(ListPlanIdsError::Read)?;
     let mut ids = Vec::with_capacity(refs.len());
     for r in refs {
-        // `list_refs_under_prefix` guarantees every returned ref starts
-        // with the supplied prefix. A failure here would be a contract
-        // violation in `NotesRepo`, not on-disk corruption — `expect`
-        // rather than fold into the error type.
         let tail = r
             .as_str()
             .strip_prefix(BAILIFF_PLAN_NOTES_REF_PREFIX)
@@ -307,15 +250,9 @@ pub fn list_plan_ids(bailiff_repo: &NotesRepo) -> Result<Vec<PlanId>, ListPlanId
                 tail: tail.to_string(),
                 source,
             })?;
-        // `Uuid::parse_str` accepts non-canonical spellings (32 hex
-        // characters without hyphens, uppercase hex) that
-        // `plan_notes_ref(plan_id)` never emits — it always uses
-        // `PlanId::Display` which is the lowercase-hyphenated canonical
-        // form. If we let a non-canonical tail through, `summarize_plan`
-        // would re-derive the ref name canonically, look there, and
-        // find nothing — silently hiding the corrupted ref that
-        // actually carries the notes. Reject up front so the operator
-        // sees which on-disk ref is the offender.
+        // The UUID parser also accepts uppercase and unhyphenated forms.
+        // Looking those IDs up with plan_notes_ref would query a different
+        // Git ref.
         if tail != id.to_string() {
             return Err(ListPlanIdsError::NonCanonicalRef {
                 raw_ref: r.as_str().to_string(),
@@ -328,35 +265,21 @@ pub fn list_plan_ids(bailiff_repo: &NotesRepo) -> Result<Vec<PlanId>, ListPlanId
     Ok(ids)
 }
 
-/// Tagged failure modes of [`list_plan_ids`]. The three variants
-/// distinguish "reading the ref set from bailiff's repo failed" from
-/// "a ref was returned whose tail isn't a parseable UUID" from "a ref
-/// parses but uses a non-canonical UUID spelling." All three of the
-/// latter two are semantic corruption — bailiff is the sole writer to
-/// the `refs/notes/bailiff/v1/plans/` namespace and always uses
-/// `plan_notes_ref(plan_id)` (i.e. `PlanId::Display`) to derive the
-/// name, so any deviation means a manual `git update-ref` or an
-/// external writer has injected state that bailiff cannot interpret.
+/// Why bailiff couldn’t list the plan IDs.
 #[derive(Debug, Error)]
 pub enum ListPlanIdsError {
-    /// Reading the ref set from bailiff's repo failed.
+    /// Git couldn’t list the plan refs.
     #[error("listing bailiff plan refs failed: {0}")]
     Read(#[source] NotesRepoError),
-    /// A ref under the plan prefix has a non-UUID tail. Surfaces the
-    /// raw ref and the offending tail so the operator can locate the
-    /// bad object.
+    /// The part after the plan ref prefix isn’t a UUID.
     #[error("plan ref {raw_ref:?} has non-UUID tail {tail:?}: {source}")]
     ParseRef {
         raw_ref: String,
         tail: String,
         source: uuid::Error,
     },
-    /// A ref under the plan prefix has a UUID tail that parses but is
-    /// not the canonical lowercase-hyphenated form bailiff would write
-    /// — for example, 32 unhyphenated hex characters or uppercase hex.
-    /// Surfaces the raw ref, the tail as observed on disk, and the
-    /// canonical spelling so the operator can rename or remove the
-    /// offending ref.
+    /// The UUID is valid but the ref uses a different spelling from
+    /// `canonical`.
     #[error(
         "plan ref {raw_ref:?} has non-canonical UUID tail {tail:?}; canonical form is {canonical:?}"
     )]
@@ -367,18 +290,13 @@ pub enum ListPlanIdsError {
     },
 }
 
-/// Read every per-plan note for `plan_id` and project them into a
-/// summary suitable for `bailiff plan list`. One pass over the four
-/// `read_*_note` helpers — four ref/seed lookups, no envelope reads.
-/// The `submitted_at` / `reviewed_at` / `implemented_at` timestamps
-/// are lifted from `SignedRunMetadata.completed_at` on the
-/// corresponding notes, so no fetch into writ's repo is required.
+/// Read the local notes for one plan without checking signatures. For an
+/// unused ID the summary has no ref and no notes. If the ref exists but the
+/// submission is missing, [`BailiffPlanSummary::state`] reports a corrupt
+/// history.
 ///
-/// Returns a summary with all four note projections folded in. A
-/// missing submission folds into `submission: None` rather than an
-/// error: the list view's job is to render what's there, and the
-/// derived [`crate::bailiff_plan_state::PlanState::Corrupt`] flag surfaces the anomaly
-/// instead.
+/// Only the first implementation attempt contributes to this summary. Use
+/// [`read_full_plan`] to inspect every attempt.
 pub fn summarize_plan(
     bailiff_repo: &NotesRepo,
     plan_id: PlanId,
@@ -395,10 +313,8 @@ pub fn summarize_plan(
     });
     let reviewed_at =
         read_review_note(bailiff_repo, plan_id)?.map(|note| note.signed_metadata.completed_at);
-    // Attempt zero only. Attempts are dense, so its presence is
-    // exactly "any attempt exists", which is all the relation needs —
-    // and this read is on the gate's hot path, so a scan here would
-    // make every gate cost O(attempts).
+    // Since attempts start at zero without gaps, this one read tells us
+    // whether the plan has ever been implemented.
     let implemented_at = read_implement_note(bailiff_repo, plan_id, ImplementAttempt::FIRST)?
         .map(|note| note.signed_metadata.completed_at);
     Ok(BailiffPlanSummary {
@@ -411,17 +327,7 @@ pub fn summarize_plan(
     })
 }
 
-/// Does this plan's ref exist on disk?
-///
-/// Asked as a prefix query on the ref's own full name, which
-/// `list_refs_under_prefix` answers with at most one entry, rather
-/// than by enumerating the whole plan namespace.
-///
-/// Separate from the four note reads because a ref with *no*
-/// recognised note is a real on-disk state — an empty notes commit
-/// from manual repair — and it must not be confused with an id nobody
-/// has ever submitted. Only the latter is
-/// [`crate::bailiff_plan_state::PlanState::Absent`].
+/// Whether the exact Git ref for this plan exists, even if it has no notes.
 pub fn plan_ref_exists(
     bailiff_repo: &NotesRepo,
     plan_id: PlanId,
@@ -433,36 +339,29 @@ pub fn plan_ref_exists(
     Ok(refs.iter().any(|r| r.as_str() == name.as_str()))
 }
 
-/// Tagged failure modes of [`summarize_plan`]. Each variant is a
-/// straight pass-through of the underlying `Read*Error`, so an
-/// operator sees the same diagnostic the per-note read would produce.
+/// Which part of the plan couldn’t be read for the summary.
 #[derive(Debug, Error)]
 pub enum SummarizePlanError {
-    /// Listing the plan's own ref failed.
+    /// Git couldn’t check whether the plan ref exists.
     #[error("checking whether the plan ref exists: {0}")]
     RefExists(#[source] NotesRepoError),
+    /// The planner’s submission couldn’t be read.
     #[error("reading plan submission note: {0}")]
     ReadPlan(#[from] ReadPlanError),
+    /// The decision couldn’t be read.
     #[error("reading decision note: {0}")]
     ReadDecision(#[from] ReadDecisionError),
+    /// The review couldn’t be read.
     #[error("reading review note: {0}")]
     ReadReview(#[from] ReadReviewError),
+    /// The first implementation attempt couldn’t be read.
     #[error("reading implement note: {0}")]
     ReadImplement(#[from] ReadNoteError<ImplementNote>),
 }
 
-/// Read the [`SignedRunEnvelope`] writ produced at `oid` from
-/// bailiff's local copy of writ's `refs/notes/writ/v1/agent-outputs`
-/// ref. Returns `Ok(None)` when no note is attached at `oid` — both
-/// the no-such-ref case (writ's notes ref has never been fetched into
-/// bailiff's repo) and the ref-exists-but-no-annotation case fold
-/// into the same `None` because both mean "bailiff's local view does
-/// not have an envelope at this OID."
-///
-/// The note body is the JSON-encoded envelope itself, so this helper
-/// decodes straight into [`SignedRunEnvelope`]. Used by
-/// [`read_full_plan`] to pair each signed bailiff note with its
-/// envelope before verification.
+/// Read writ’s signed result at `oid` from bailiff’s local copy. This decodes
+/// the envelope without verifying its signature. `Ok(None)` means the local
+/// copy has no such record, possibly because bailiff hasn’t fetched it yet.
 pub fn read_writ_envelope_at_oid(
     bailiff_repo: &NotesRepo,
     oid: &GitObjectId,
@@ -479,29 +378,19 @@ pub fn read_writ_envelope_at_oid(
     Ok(Some(envelope))
 }
 
-/// Tagged failure modes of [`read_writ_envelope_at_oid`]. Absence is
-/// not an error — both the ref-not-fetched and ref-present-but-empty
-/// cases fold into `Ok(None)`. Surfaces here are:
-///
-/// - `Read`: git refused to read at all (permissions, broken repo) —
-///   propagates the underlying [`NotesRepoError`].
-/// - `Decode`: the note body existed but did not parse as
-///   [`SignedRunEnvelope`]. Indicates wire-level corruption of a
-///   writ-produced envelope.
+/// Why bailiff couldn’t read a signed result from its local copy.
 #[derive(Debug, Error)]
 pub enum ReadWritEnvelopeError {
+    /// Git couldn’t read the result.
     #[error("reading the writ output envelope note from bailiff's repo failed: {0}")]
     Read(#[source] NotesRepoError),
+    /// The result couldn’t be decoded as a [`SignedRunEnvelope`].
     #[error("decoding the writ output envelope body failed: {0}")]
     Decode(#[source] serde_json::Error),
 }
 
-/// Outcome of pairing a writ output OID with an envelope and running
-/// the verifier. Internal projection consumed by [`wrap_section`];
-/// the public surface is [`VerifiedSection`]. Separating this from
-/// the per-section type means the read-and-verify step doesn't know
-/// or care which kind of bailiff note (plan / review / implement)
-/// will be paired with the outcome.
+/// The outcome of checking writ’s record before comparing it with bailiff’s
+/// copy.
 enum EnvelopeVerification {
     Verified(SignedRunEnvelope),
     Missing,
@@ -509,16 +398,8 @@ enum EnvelopeVerification {
     Failed(VerifyError),
 }
 
-/// Look up the envelope at `oid` in bailiff's local copy of writ's
-/// notes ref, decode it, and verify it against `allowed`. Returns the
-/// outcome as an [`EnvelopeVerification`] so [`read_full_plan`] can
-/// pair each one with its bailiff-side note via [`wrap_section`].
-///
-/// Only the *read* failure on writ's notes ref propagates as an
-/// `Err` — decode failures fold into [`EnvelopeVerification::Malformed`]
-/// and verification failures into [`EnvelopeVerification::Failed`] so
-/// the caller can render the rest of the plan even when one section
-/// is broken.
+/// Verify the local result. Only Git errors stop the whole lookup. The other
+/// failures belong to this section of `plan show`.
 fn read_and_verify_envelope(
     bailiff_repo: &NotesRepo,
     oid: &GitObjectId,
@@ -535,14 +416,9 @@ fn read_and_verify_envelope(
     }
 }
 
-/// Project a `(verification, note)` pair into the user-visible
-/// [`VerifiedSection`]. For the `Verified` envelope outcome,
-/// additionally checks that the note's copied `signed_metadata` and
-/// `signature` match the envelope's — otherwise an operator could be
-/// shown a stale or forged note alongside a legitimate envelope and
-/// see the section render as "verified" when the visible note bytes
-/// were not what writ signed.
-fn wrap_section<T: SignedBailiffNote>(
+/// Compare the note with the verified envelope. A valid signature only covers
+/// writ’s copy of the metadata.
+fn compare_note_with_envelope<T: SignedBailiffNote>(
     verification: EnvelopeVerification,
     note: T,
 ) -> VerifiedSection<T> {
@@ -564,13 +440,9 @@ fn wrap_section<T: SignedBailiffNote>(
     }
 }
 
-/// For an optional bailiff-side signed note, read the corresponding
-/// writ envelope, verify it, and wrap the outcome. Returns `Ok(None)`
-/// when the note itself is absent — the no-yet-attached case for
-/// review/implement sections, and the corrupt case for plan
-/// submissions. Used three times by [`read_full_plan`], once per
-/// concrete `T: SignedBailiffNote`.
-fn read_and_project_section<T: SignedBailiffNote>(
+/// Read and verify the result for one note, leaving the section empty if the
+/// note is absent.
+fn read_and_verify_section<T: SignedBailiffNote>(
     bailiff_repo: &NotesRepo,
     note: Option<T>,
     allowed: &AllowedSigners,
@@ -580,48 +452,38 @@ fn read_and_project_section<T: SignedBailiffNote>(
     };
     let verification = read_and_verify_envelope(bailiff_repo, note.writ_output_oid(), allowed)
         .map_err(ReadFullPlanError::ReadEnvelope)?;
-    Ok(Some(wrap_section(verification, note)))
+    Ok(Some(compare_note_with_envelope(verification, note)))
 }
 
-/// Read every per-plan note for `plan_id`, pair each signed note with
-/// the writ envelope it references, and verify the envelope against
-/// `allowed_signers`. Returns a [`PlanFullView`] with all four
-/// projections folded in.
+/// Read a plan’s history and check each agent’s signed result against
+/// `allowed_signers` and the copy recorded in the note. This works offline
+/// and uses only the records bailiff has already fetched. The operator’s
+/// decision is unsigned.
 ///
-/// Per-section failure modes (envelope missing, envelope malformed,
-/// signature invalid) surface inside the relevant
-/// [`VerifiedSection`] rather than collapsing the whole view into an
-/// `Err`. The two failure modes that *do* surface as `Err` are
-/// (a) bailiff's own note reads (a broken bailiff repo is not
-/// recoverable by reading less) and (b) the git read on writ's notes
-/// ref (same reason). Both are recoverable by fixing the local repo,
-/// not by re-running with a different plan id.
-///
-/// Pure-library: no socket, no fetches. F4 wires this to clap; a
-/// future agent-facing API can reuse it without going through the
-/// CLI.
+/// A missing or invalid envelope affects only its [`VerifiedSection`]. For
+/// example, you can still inspect each implementation attempt if the review’s
+/// signature fails. Errors reading the repository or decoding bailiff’s own
+/// notes stop the lookup.
 pub fn read_full_plan(
     bailiff_repo: &NotesRepo,
     plan_id: PlanId,
     allowed_signers: &AllowedSigners,
 ) -> Result<PlanFullView, ReadFullPlanError> {
-    let plan = read_and_project_section(
+    let plan = read_and_verify_section(
         bailiff_repo,
         read_plan_note(bailiff_repo, plan_id)?,
         allowed_signers,
     )?;
     let decision = read_decision_note(bailiff_repo, plan_id)?;
-    let review = read_and_project_section(
+    let review = read_and_verify_section(
         bailiff_repo,
         read_review_note(bailiff_repo, plan_id)?,
         allowed_signers,
     )?;
-    // `plan show` is the read path where fan-out becomes visible, so
-    // it scans rather than reading attempt zero alone.
     let mut implement = Vec::new();
     for (attempt, note) in read_implement_attempts(bailiff_repo, plan_id)?.notes {
-        let section = read_and_project_section(bailiff_repo, Some(note), allowed_signers)?
-            .expect("read_and_project_section returns Some for a Some note");
+        let section = read_and_verify_section(bailiff_repo, Some(note), allowed_signers)?
+            .expect("read_and_verify_section returns Some for a Some note");
         implement.push((attempt, section));
     }
     Ok(PlanFullView {
@@ -633,68 +495,29 @@ pub fn read_full_plan(
     })
 }
 
-/// Tagged failure modes of [`read_full_plan`]. The four note-read
-/// variants are pass-throughs of the per-section read errors so an
-/// operator sees the same diagnostic the per-note helpers would
-/// produce. `ReadEnvelope` covers a git failure reading writ's notes
-/// ref from bailiff's repo — distinct from per-section
-/// "envelope missing / malformed / signature failed," which surface
-/// inside the [`VerifiedSection`] variants instead.
+/// Why bailiff couldn’t assemble the plan history. Check each
+/// [`VerifiedSection`] separately for signature failures.
 #[derive(Debug, Error)]
 pub enum ReadFullPlanError {
+    /// The submission couldn’t be read.
     #[error("reading plan submission note: {0}")]
     ReadPlan(#[from] ReadPlanError),
+    /// The decision couldn’t be read.
     #[error("reading decision note: {0}")]
     ReadDecision(#[from] ReadDecisionError),
+    /// The review couldn’t be read.
     #[error("reading review note: {0}")]
     ReadReview(#[from] ReadReviewError),
+    /// An implementation note was unreadable or the sequence had a gap.
     #[error("reading implement note: {0}")]
     ReadImplement(#[from] ReadImplementError),
+    /// Git failed while looking up a signed result.
     #[error("reading writ output envelope from bailiff's repo: {0}")]
     ReadEnvelope(#[source] NotesRepoError),
 }
 
-/// Resolve the planner envelope referenced by `plan_note` and
-/// return its stdout bytes (the plan body) as a UTF-8 [`String`].
-///
-/// Steps, each guarded by a distinct [`ReadPlanBodyError`] variant:
-///
-/// 1. Fetch writ's notes refspec into bailiff's repo (`Fetch`).
-/// 2. Read the envelope note from writ's notes ref at
-///    `plan_note.writ_output_oid` (`ReadEnvelope`).
-/// 3. Decode the body as a [`SignedRunEnvelope`] (`DecodeEnvelope`).
-/// 4. Defence-in-depth parity checks: the envelope on disk must
-///    carry the same `metadata` and `signature` the plan note
-///    recorded at submission time (`EnvelopeMetadataMismatch`,
-///    `EnvelopeSignatureMismatch`). A divergence means either
-///    bailiff's plan note or writ's repo was tampered with after
-///    submission.
-/// 5. Re-verify the envelope under `allowed_signers` so a tampered
-///    `output` field (the signed payload) is caught before its
-///    bytes are spliced into the reviewer prompt (`Verify`).
-/// 6. Decode the envelope's `output` field as an [`OutputEnvelope`]
-///    (`DecodeOutput`).
-/// 7. Refuse to use truncated stdout (`OutputTruncated`) — a partial
-///    plan body could mislead the reviewer into approving an
-///    incomplete spec.
-/// 8. UTF-8-decode the stdout bytes (`OutputNotUtf8`); the planner's
-///    stdout *is* the plan body and a non-text body is a protocol
-///    violation per `docs/plans/2026-05-16-slice-d2-review.md`.
-///
-/// Why re-verify? `write_plan_note` already ran
-/// `verify_run_envelope` at submission time, so a fresh signature
-/// check looks redundant. It is not: between submission and review
-/// the envelope on disk could be replaced (manual repo repair, a
-/// faulty mirror, etc.), and the plan body becomes part of the
-/// reviewer prompt — the LLM acts on it. A second verify costs
-/// microseconds and forecloses an entire class of "I tampered with
-/// the planner's stdout between submission and review" attacks.
-///
-/// Empty stdout is rejected as a protocol violation: the design
-/// doc treats the planner's stdout as the plan body, and a
-/// zero-byte plan body means there is nothing for the reviewer to
-/// react to. Bailing here keeps a reviewer session from being
-/// opened against a vacuous prompt.
+/// Fetch and verify a planner’s output for use in a prompt. Returns the
+/// complete, nonempty UTF-8 text that the planner wrote to stdout.
 pub(crate) fn read_plan_body_bytes(
     bailiff_repo: &NotesRepo,
     writ_repo_path: &Path,
@@ -704,10 +527,8 @@ pub(crate) fn read_plan_body_bytes(
 ) -> Result<String, ReadPlanBodyError> {
     let _lock = fetch_writ_mirror(bailiff_repo, writ_repo_path)?;
     let output = verify_note_output(bailiff_repo, writ_notes_ref, plan_note, allowed_signers)?;
-    // Policy, not parsing. The chain above is shared with every reader
-    // of a signed bailiff note; these three rules are specific to
-    // *this* consumer, which splices the bytes into a follow-up
-    // agent's prompt.
+    // A dossier can show a truncated plan with a warning. Putting that same
+    // text in a prompt would ask an agent to work from an incomplete plan.
     if let Some(stdout_truncated_at) = output.stdout_truncated_at {
         return Err(ReadPlanBodyError::OutputTruncated {
             stdout_truncated_at,
@@ -719,24 +540,14 @@ pub(crate) fn read_plan_body_bytes(
     String::from_utf8(output.stdout).map_err(ReadPlanBodyError::OutputNotUtf8)
 }
 
-/// Fetch writ's `v1` notes namespace into bailiff's repo, once.
-///
-/// Split out of [`verify_note_output`] so a caller with *many* notes to
-/// verify pays for one fetch rather than one per note. A dossier over
-/// the 32-attempt bound was otherwise 33 identical fetches, each under
-/// the repo-wide mutation lock and each able to burn the full fetch
-/// timeout against a stalled source.
-///
-/// Returns the held lock. Keeping it for the caller's whole read is
-/// deliberate and is *stronger* than re-locking per note: every note
-/// then verifies against one snapshot, so another process's fetch
-/// cannot roll the mirror out from under a multi-note read.
+/// Refresh bailiff’s copy of writ’s v1 notes. Keep the returned file open
+/// until you’ve read all the results you need from this fetch.
 pub(crate) fn fetch_writ_mirror(
     bailiff_repo: &NotesRepo,
     writ_repo_path: &Path,
 ) -> Result<std::fs::File, ReadVerifiedOutputError> {
-    // Repo-wide: a per-plan lock does not serialise a fetch against
-    // another process's note write. See `lock_repo_mutations`.
+    // Every plan shares this copy of writ’s refs. A lock on one plan alone
+    // would let another plan’s fetch replace them while we read.
     let lock = lock_repo_mutations(bailiff_repo).map_err(ReadVerifiedOutputError::RepoLock)?;
     bailiff_repo
         .fetch_from_remote(writ_repo_path, &[WRIT_V1_NOTES_REFSPEC])
@@ -744,37 +555,9 @@ pub(crate) fn fetch_writ_mirror(
     Ok(lock)
 }
 
-/// Re-verify and decode the writ envelope a signed bailiff note points
-/// at, returning its [`OutputEnvelope`] with **no policy applied**.
-///
-/// Assumes the mirror is already fetched — the caller holds the lock
-/// [`fetch_writ_mirror`] returned.
-///
-/// The chain — read the envelope at the note's `writ_output_oid`, check
-/// the note's copied metadata and signature against the envelope's,
-/// re-run `verify_run_envelope`, decode the output — is identical for
-/// every consumer. What differs is what counts as acceptable
-/// afterwards, and that difference is real:
-/// [`read_plan_body_bytes`] rejects empty or truncated stdout because
-/// the planner's stdout *is* the plan body and a vacuous one would
-/// mislead the agent that reads it, while a dossier over implementer
-/// runs must render an empty or truncated output rather than refuse to
-/// show it. One parser, per-caller policy — and the error type follows
-/// the same split, so a failure reading an *implementer* envelope no
-/// longer reports itself as a planner failure and sends an operator to
-/// the wrong artefact.
-///
-/// Generic over [`SignedBailiffNote`] because the four fields it
-/// touches are exactly that trait, which already has three
-/// implementations for rendering — no new abstraction, just the
-/// existing one used where it fits.
-///
-/// **Re-verifying is not redundant** even though the write helper
-/// verified at attach time. Between then and now the envelope on disk
-/// could have been replaced (manual repair, a faulty mirror), and
-/// these bytes go on to be read by a human or spliced into an agent's
-/// prompt. A second verify costs microseconds and forecloses the whole
-/// "I tampered with the output after it was recorded" class.
+/// Check the note against writ’s signed record and decode the captured
+/// output. Hold the lock from [`fetch_writ_mirror`] for the whole call. The
+/// result can be empty, truncated or binary.
 pub(crate) fn verify_note_output(
     bailiff_repo: &NotesRepo,
     writ_notes_ref: &NotesRef,
@@ -786,6 +569,8 @@ pub(crate) fn verify_note_output(
         .map_err(ReadVerifiedOutputError::ReadEnvelope)?;
     let envelope =
         SignedRunEnvelope::from_bytes(&body).map_err(ReadVerifiedOutputError::DecodeEnvelope)?;
+    // Both copies may have changed since the run. Check that they agree and
+    // that the signature still covers the output before anyone uses it.
     if &envelope.metadata != note.signed_metadata() {
         return Err(ReadVerifiedOutputError::EnvelopeMetadataMismatch);
     }
@@ -796,58 +581,46 @@ pub(crate) fn verify_note_output(
     OutputEnvelope::from_bytes(&envelope.output).map_err(ReadVerifiedOutputError::DecodeOutput)
 }
 
-/// Why the shared fetch → verify → decode chain failed for **some**
-/// signed bailiff note.
-///
-/// Deliberately neutral about which note. The predecessor of this type
-/// said "planner envelope" in every message, which was accurate while
-/// the chain had one caller and became a lie the moment a dossier ran
-/// it over implementer notes: an operator chasing a "planner envelope"
-/// failure reported under attempt 3 would go looking at the wrong
-/// artefact. Planner-specific wording lives in [`ReadPlanBodyError`],
-/// which is the planner's *policy* layer.
+/// Why bailiff couldn’t retrieve and verify an agent’s output.
 #[derive(Debug, Error)]
 pub enum ReadVerifiedOutputError {
+    /// Bailiff couldn’t lock the repository for a fetch.
     #[error("locking bailiff's repo for mutation failed: {0}")]
     RepoLock(#[source] crate::bailiff_repo_guard::PlanGuardError),
+    /// Git couldn’t fetch writ’s records.
     #[error("fetching writ's notes ref failed: {0}")]
     Fetch(#[source] NotesRepoError),
+    /// Git couldn’t read the note containing the signed result.
     #[error("reading the writ envelope note failed: {0}")]
     ReadEnvelope(#[source] NotesRepoError),
+    /// The signed result couldn’t be decoded.
     #[error("decoding the writ envelope failed: {0}")]
     DecodeEnvelope(#[source] serde_json::Error),
+    /// The metadata in bailiff’s note differs from writ’s copy.
     #[error(
         "the stored envelope's signed metadata differs from the metadata writ returned on the \
          wire"
     )]
     EnvelopeMetadataMismatch,
+    /// The signature in bailiff’s note differs from writ’s copy.
     #[error("the stored envelope's signature differs from the signature writ returned on the wire")]
     EnvelopeSignatureMismatch,
+    /// Writ’s record failed verification.
     #[error("re-verifying the envelope failed: {0}")]
     Verify(#[source] VerifyError),
+    /// The signature checked out but the captured output couldn’t be decoded.
     #[error("decoding the output envelope failed: {0}")]
     DecodeOutput(#[source] serde_json::Error),
 }
 
-/// Assemble the per-plan dossier: the approved plan body once, then
-/// every implementer attempt's verified output.
+/// Fetch writ’s records and check the plan and all implementation attempts
+/// against the same copy. Returns the planner’s output once and each
+/// attempt’s output in order. You can request a dossier before the operator
+/// has decided on a plan.
 ///
-/// This is the read half of the end goal — "spin up several variants,
-/// actually build them, … compose a dossier". It is deliberately a
-/// *read* and not an agent run: an agent that compares variants needs
-/// their outputs assembled first, and this is that assembly. Building
-/// the comparing agent now would mean a fifth note kind and a new
-/// stage with no consumer; if one is later wanted, its prompt is this
-/// function's output.
-///
-/// **An attempt whose envelope does not verify contributes no bytes.**
-/// Its failure is recorded instead, so a reader can see that the
-/// attempt exists and that its output could not be trusted — the one
-/// thing a dossier must never do is present unverified agent output
-/// beside verified output with nothing to tell them apart. That is why
-/// [`DossierAttempt::output`] is a `Result` rather than an
-/// `Option<Vec<u8>>`: "no bytes, and here is why" is a different
-/// statement from "no bytes".
+/// If one result fails verification, you get an error in place of its bytes
+/// and can still inspect the others. Check the truncation markers before
+/// treating any output as complete.
 pub fn read_dossier(
     bailiff_repo: &NotesRepo,
     plan_id: PlanId,
@@ -858,12 +631,8 @@ pub fn read_dossier(
     let plan_note = read_plan_note(bailiff_repo, plan_id)?;
     let attempt_notes = read_implement_attempts(bailiff_repo, plan_id)?.notes;
 
-    // One fetch, one lock, for the whole dossier. Per-note fetching
-    // would be 33 identical fetches at the attempt bound — and worse
-    // than slow: every note would verify against a *different*
-    // snapshot, so a concurrent force-fetch could land between two
-    // attempts and make the dossier internally inconsistent. Holding
-    // one lock across the reads is what makes it a snapshot.
+    // A fetch between attempts could change the records we verify. Keep the
+    // lock until we’ve checked the whole dossier.
     let _lock = fetch_writ_mirror(bailiff_repo, writ_repo_path)?;
 
     let plan_body = plan_note.as_ref().map(|note| {
@@ -899,100 +668,72 @@ pub fn read_dossier(
     })
 }
 
-/// Everything `bailiff plan dossier` renders for one plan.
+/// The plan and its implementation attempts, ready for comparison.
 #[derive(Debug)]
 pub struct PlanDossier {
+    /// The plan you asked about.
     pub plan_id: PlanId,
-    /// The approved plan body every attempt shared, or `None` when the
-    /// plan has no submission note (the `Corrupt` anomaly). `Err` when
-    /// the submission exists but its envelope did not verify.
-    ///
-    /// A [`DossierOutput`] and not bare bytes, so the truncation marker
-    /// travels. A truncated plan body rendered as plain `verified`
-    /// would present a captured *prefix* as the whole approved plan —
-    /// and `read_plan_body_bytes` refuses exactly that case as
-    /// misleading, so the dossier must not quietly show what the
-    /// prompt-composition path refuses to use.
+    /// The planner’s output, `None` if no submission was recorded, or
+    /// `Some(Err(_))` if verification or decoding failed.
     pub plan_body: Option<Result<DossierOutput, ReadVerifiedOutputError>>,
-    /// Every implementer attempt, in order.
+    /// One entry per recorded attempt, starting at zero.
     pub attempts: Vec<DossierAttempt>,
 }
 
-/// One implementer attempt's entry in the dossier.
+/// An implementation attempt and the result of checking its output.
 #[derive(Debug)]
 pub struct DossierAttempt {
+    /// The attempt number within this plan.
     pub attempt: ImplementAttempt,
+    /// The label bailiff recorded for the run.
     pub purpose: String,
+    /// Metadata copied from the local note. If [`Self::output`] is an error,
+    /// treat this copy as unverified.
     pub signed_metadata: SignedRunMetadata,
-    /// The verified output, or why it could not be produced. Never an
-    /// `Option`: an attempt with unverifiable output must be visibly
-    /// distinguishable from one that simply printed nothing.
+    /// The verified output or the reason it couldn’t be recovered. An agent
+    /// that printed nothing can still have a successful result.
     pub output: Result<DossierOutput, ReadVerifiedOutputError>,
 }
 
-/// One attempt's agent output, verbatim.
+/// The stdout writ captured from the planner or an implementer.
 #[derive(Debug)]
 pub struct DossierOutput {
-    /// Raw stdout bytes. Not `String`: an implementer may legitimately
-    /// emit non-UTF-8, and a dossier renders what the run produced
-    /// rather than what would have been convenient. The renderer
-    /// length-prefixes them for exactly this reason.
+    /// The captured bytes, which may contain binary data.
     pub stdout: Vec<u8>,
-    /// Byte offset writ truncated stdout at, if it did. Rendered as a
-    /// field rather than raised as an error — a long implementer run
-    /// hitting the cap is ordinary, unlike a truncated *plan body*,
-    /// which `read_plan_body_bytes` refuses.
+    /// The byte offset where writ stopped capturing output, or `None` for a
+    /// complete stream.
     pub stdout_truncated_at: Option<u64>,
 }
 
-/// Tagged failure modes of [`read_dossier`]. Per-attempt verification
-/// failures are *not* here: they live in
-/// [`DossierAttempt::output`], because one bad attempt must not
-/// suppress the rest of the dossier.
+/// A failure affecting the whole dossier. Failures specific to one agent
+/// appear alongside that agent’s result.
 #[derive(Debug, Error)]
 pub enum ReadDossierError {
+    /// The submission note couldn’t be read.
     #[error("reading plan submission note: {0}")]
     ReadPlan(#[from] ReadPlanError),
+    /// The implementation notes couldn’t be read in sequence.
     #[error("reading the plan's implementer attempts: {0}")]
     ReadAttempts(#[from] ReadImplementError),
-    /// Fetching writ's mirror failed, so no note could be verified
-    /// against a current snapshot. Whole-dossier rather than
-    /// per-attempt: without the fetch there is nothing to verify
-    /// *anything* against.
+    /// Bailiff couldn’t refresh its copy of writ’s records.
     #[error("fetching writ's notes ref: {0}")]
     Fetch(#[from] ReadVerifiedOutputError),
 }
 
-/// Tagged failure modes of the planner-envelope read step that
-/// `submit_review` performs before composing the reviewer prompt.
-/// Each variant pins one concrete step of the planner-envelope →
-/// plan-body extraction so the workflow caller can map it to the
-/// right operator message: "writ repo path wrong" vs "envelope on
-/// disk diverges from the recorded plan note" vs "planner output
-/// isn't text" are all distinct problems.
+/// Why the planner’s output couldn’t be used in a reviewer’s or implementer’s
+/// prompt.
 #[derive(Debug, Error)]
 pub enum ReadPlanBodyError {
-    /// The shared fetch → verify → decode chain failed. Transparent so
-    /// an operator sees the specific step; the planner-specific
-    /// variants below are this reader's own *policy*.
+    /// Bailiff couldn’t retrieve and verify the planner’s result.
     #[error(transparent)]
     VerifiedOutput(#[from] ReadVerifiedOutputError),
+    /// Writ captured only a prefix of the plan.
     #[error("planner stdout was truncated at byte offset {stdout_truncated_at}")]
     OutputTruncated { stdout_truncated_at: u64 },
-    /// The planner's stdout was zero bytes. The design contract
-    /// treats the planner's stdout as the plan body, so a zero-byte
-    /// stdout is a protocol violation: there is nothing for the
-    /// reviewer to react to. Pinned distinct from
-    /// [`Self::OutputNotUtf8`] because the operator's response
-    /// differs: "the planner ran but emitted nothing" vs "the
-    /// planner emitted binary garbage".
+    /// The planner wrote nothing to stdout.
     #[error("planner stdout is empty")]
     OutputEmpty,
-    /// The planner's stdout bytes are not valid UTF-8. The planner
-    /// is contracted to emit a human-readable plan body; non-text
-    /// output is a protocol violation. Surfacing the
-    /// [`FromUtf8Error`] preserves the byte offset where the
-    /// invalid sequence began.
+    /// The planner’s output wasn’t UTF-8.
     #[error("planner stdout is not valid UTF-8: {0}")]
     OutputNotUtf8(#[source] FromUtf8Error),
 }

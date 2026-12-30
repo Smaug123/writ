@@ -1,10 +1,17 @@
-//! `bailiff`: the plan-workflow product built on top of `writ`.
+//! Bailiff uses writ to run agents that draft, review and implement plans.
+//! You decide which plans to accept after reading the review.
 //!
-//! Bailiff drives the per-plan submit → review → decide → implement
-//! workflow, recording each step as a signed note in its own bare repo
-//! and verifying agent-run envelopes produced by the writ broker. It
-//! depends on `writ` for the broker client, run verification, git notes,
-//! and shared core types; `writ` has no dependency on bailiff.
+//! Start with [`submit_plan`](bailiff_plan_submit::submit_plan). Use the
+//! returned plan ID to request a
+//! [review](bailiff_plan_review::submit_review), [record a
+//! decision](bailiff_plan_write::write_decision_note) and [run an
+//! implementer](bailiff_plan_implement::submit_implement). You can run
+//! several implementers on the same accepted plan and [compare their
+//! outputs](bailiff_plan_read::read_dossier).
+//!
+//! Bailiff stores the history of all plans in a Git repository, with a
+//! separate [notes ref](bailiff_plan_note::plan_notes_ref) for each plan.
+//! Writ signs the agent results. The operator’s decision is an unsigned note.
 
 pub mod bailiff_decision;
 pub mod bailiff_plan_implement;

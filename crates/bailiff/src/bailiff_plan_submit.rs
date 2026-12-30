@@ -1,40 +1,5 @@
-//! Slice-C3 workflow function that drives `bailiff plan submit`:
-//! open a writ session, run the planner agent, persist a
-//! [`crate::bailiff_plan_note::PlanNote`] in bailiff's repo, close
-//! the session.
-//!
-//! The CLI parsing lives in `src/bin/bailiff.rs`; this module is the
-//! pure async function the binary calls once it has validated its
-//! inputs, so the workflow is unit/integration-testable without
-//! spawning a subprocess.
-//!
-//! # Session model
-//!
-//! Pinned 2026-05-16 (open question 1 in
-//! `docs/plans/2026-05-14-bailiff-split.md`): a writ session is the
-//! authority/audit window for a *single agent run*, not the bailiff
-//! workflow. `submit_plan` opens a session for the planner run, issues
-//! `RunAgent` under it, and closes it on the happy path — the
-//! `planner_session_id` returned in [`SubmitPlanOutcome`] is an audit
-//! reference, not a handle later workflow stages reuse.
-//!
-//! Workflow identity is the bailiff-owned [`PlanId`], threaded across
-//! stages and invisible to writ. Slices D/E (review, implement) each
-//! open their own writ session per run; all stages attach their notes
-//! under the same plan-scoped ref. This supersedes the earlier
-//! "one session per plan workflow" pin: writ's
-//! [`writ::core::SessionRecord`] carries a single `agent_kind` /
-//! `agent_model` chosen at `OpenSession`, so a workflow that uses
-//! different agents per stage cannot share one session by
-//! construction.
-//!
-//! # Error handling
-//!
-//! After the session opens, every failure path attempts to close the
-//! session before returning. A close-during-cleanup failure is
-//! suppressed in favour of the original error — the original is
-//! always the more actionable one. Returning a close-only failure is
-//! still surfaced when the workflow itself succeeded.
+//! Ask writ to run a planner and save its proposal under a new plan ID. Use
+//! that ID to request a [review](crate::bailiff_plan_review::submit_review).
 
 use std::path::Path;
 
@@ -58,92 +23,54 @@ use writ::run_verify::AllowedSigners;
 use writ::vm_git::GitObjectId;
 use writ::writ_client::{RunAgentCompleted, WritClient, WritClientError};
 
-/// Inputs to [`submit_plan`]. An explicit struct keeps the call site
-/// readable when more fields land in slices D/E (review-plan id,
-/// implementer prompt composition, etc.).
+/// The planner’s instructions, permissions and session settings for
+/// [`submit_plan`].
 #[derive(Debug)]
 pub struct SubmitPlanInputs {
-    /// Prompt to forward to the planner agent. The CLI reads bytes
-    /// from `--prompt-file` and passes them through
-    /// [`AgentPrompt::try_new`] so size validation happens at the
-    /// boundary; interior code never sees an oversize prompt.
+    /// The instructions writ will give to the planner, unchanged.
     pub prompt: AgentPrompt,
-    /// Capabilities granted to the planner run. `bailiff plan submit`
-    /// builds a single-element `Vec` containing `WorkspaceRead` on
-    /// the planner's target repo today; the field is a `Vec` because
-    /// the wire shape is and a future stage may grant several.
+    /// Permissions requested for the planner. The CLI requests only
+    /// `WorkspaceRead` for the selected repository.
     pub capabilities: Vec<CapabilitySet>,
-    /// Opaque tag bailiff sends on `RunAgent`. Writ stores it
-    /// verbatim in its audit row and on the plan note in bailiff's
-    /// repo; useful for cross-correlation, never policy-interpreted.
-    ///
-    /// Parsed at bailiff's CLI boundary, so a purpose writ would refuse
-    /// fails before any session is opened or audit row spent.
+    /// A label that identifies the run in both writ’s audit log and bailiff’s
+    /// note.
     pub purpose: RunPurpose,
-    /// Notes ref bailiff asks writ to write the envelope to. Today
-    /// this is always `refs/notes/writ/v1/agent-outputs`; surfacing
-    /// it as a parameter (rather than a constant) keeps the function
-    /// honest about the same ref bailiff later passes to
-    /// [`crate::bailiff_plan_write::write_stage_note`].
+    /// The Git notes ref where writ stores signed results. The CLI uses
+    /// `refs/notes/writ/v1/agent-outputs`.
     pub writ_output_ref: NotesRef,
-    /// Optional human-readable session label. Stored on writ's audit
-    /// session row; informational only.
+    /// An optional label for finding the session in writ’s audit log.
     pub session_label: Option<String>,
-    /// Optional coarse agent identity. Writ uses it for GitHub-App
-    /// selection on credential mints; the planner's `WorkspaceRead`-only
-    /// capability set never mints, so here it is informational.
+    /// The identity to supply when opening the session. Writ may require it
+    /// when a GitHub App registry is configured.
     pub session_agent_kind: Option<AgentKind>,
-    /// Optional model identifier (e.g. `"claude-opus-4-7"`). Stored
-    /// on writ's audit session row alongside `agent_kind`.
+    /// The model name to record on the session.
     pub session_agent_model: Option<String>,
-    /// Bailiff's plan id. The CLI allocates one with [`PlanId::new`]
-    /// when `--plan-id` is absent so the workflow always sees a
-    /// concrete id; surfacing the type here lets the CLI generate it
-    /// at the boundary rather than mid-workflow.
+    /// An unused ID for the proposal. Generate one with [`PlanId::new`].
     pub plan_id: PlanId,
 }
 
-/// Outcome of a successful [`submit_plan`] call. Carries the inputs
-/// a caller needs to refer back to the persisted artefacts without
-/// re-deriving them.
+/// The saved submission and the writ run that produced it.
 #[derive(Clone, Debug)]
 pub struct SubmitPlanOutcome {
-    /// The plan id used (passed through from
-    /// [`SubmitPlanInputs::plan_id`]; surfaced again so the CLI can
-    /// print it without juggling the input back to the call site).
+    /// The ID to use for the rest of the plan’s history.
     pub plan_id: PlanId,
-    /// Bailiff-side OID where the plan note is attached. The
-    /// deterministic seed-blob OID `plan_submission_seed_blob_bytes(plan_id)`
-    /// hashes to; callable readers can recompute it but having it on
-    /// the result avoids the recomputation.
+    /// The object in bailiff’s repository that the submission note is
+    /// attached to.
     pub plan_note_oid: GitObjectId,
-    /// Writ's session id for the *planner run only* — the
-    /// authority/audit window writ minted for this `RunAgent` call,
-    /// closed on the happy path before this outcome is returned.
-    /// Surfaced so callers can correlate the run with writ's audit
-    /// row; it is not a handle later workflow stages reuse (each
-    /// stage opens its own session per the pinned 2026-05-16 model).
+    /// The planner’s session in writ’s audit log. Later stages get their own
+    /// sessions.
     pub planner_session_id: SessionId,
-    /// What writ returned for the planner run — the OID of the
-    /// signed envelope note in writ's repo, plus the signed metadata
-    /// and signature. Lets a caller verify or display the run
-    /// without a second round-trip.
+    /// The object ID of writ’s output, the signed metadata and the signature.
     pub run: RunAgentCompleted,
 }
 
-/// Drive the full plan-submit workflow against a live writ broker.
+/// Run the planner and save a submission after verifying writ’s signed result
+/// against `allowed_signers`. Supply writ’s bare repository as
+/// `writ_repo_path` and a separate repository for bailiff’s plan notes.
 ///
-/// Two phases from [`crate::bailiff_stage`], composed: gate, then run
-/// under a session bailiff owns. The plan lock
-/// [`crate::bailiff_stage::open_plan_stage`] returns is held until this
-/// function returns, so the gate and the eventual note write cannot be
-/// interleaved by another workflow — in this process or another.
-///
-/// `submit` is the stage with no prompt composition phase: it
-/// *produces* the plan body every later stage reads, so the operator's
-/// prompt goes to the planner verbatim. That is why
-/// [`AgentStage::Submit`] has no
-/// [`crate::bailiff_stage::PlanBodyStage`].
+/// If the plan ID is already in use, bailiff stops before opening a session.
+/// If the only failure was closing the session, the submission has already
+/// been saved.
 pub async fn submit_plan(
     client: &WritClient,
     bailiff_repo: std::sync::Arc<NotesRepo>,
@@ -151,8 +78,8 @@ pub async fn submit_plan(
     allowed_signers: AllowedSigners,
     inputs: SubmitPlanInputs,
 ) -> Result<SubmitPlanOutcome, SubmitPlanError> {
-    // Pre-RPC gate: `Submit` is legal only from `Absent`, so a duplicate
-    // plan id costs no agent run.
+    // Keep the plan locked while the agent runs so another submitter can’t
+    // start a planner with the same ID.
     let plan_id = inputs.plan_id;
     let mut guard =
         open_plan_stage(bailiff_repo, plan_id, AgentStage::Submit.precondition()).await?;
@@ -188,11 +115,6 @@ pub async fn submit_plan(
     })
 }
 
-/// Total map from the gate phase's failures onto this workflow's. All
-/// four variants are produced by [`open_plan_stage`] for every caller,
-/// so the match is exhaustive with no unreachable arm — which is the
-/// property that made a phase vocabulary preferable to one union
-/// `StageError`.
 impl From<OpenPlanStageError> for SubmitPlanError {
     fn from(source: OpenPlanStageError) -> Self {
         match source {
@@ -206,8 +128,6 @@ impl From<OpenPlanStageError> for SubmitPlanError {
     }
 }
 
-/// Total map from the owned-session run phase's failures onto this
-/// workflow's. See [`From<OpenPlanStageError>`](SubmitPlanError).
 impl From<OwnedSessionRunError> for SubmitPlanError {
     fn from(source: OwnedSessionRunError) -> Self {
         match source {
@@ -235,124 +155,77 @@ impl From<OwnedSessionRunError> for SubmitPlanError {
     }
 }
 
-/// Tagged failure modes of [`submit_plan`]. Each variant pins one
-/// concrete failure step so the CLI can map it to the right operator
-/// message: "couldn't reach writ" vs "writ refused the run" vs
-/// "envelope didn't verify" are distinct problems.
-///
-/// Every variant after the initial `OpenSession` failure carries
-/// the [`SessionId`] [`submit_plan`] minted. By the time the variant
-/// is returned, [`submit_plan`] has *attempted* to close that
-/// session — the id is for operator-visible diagnostics
-/// (cross-reference against writ's audit log) and for tests pinning
-/// the close-on-error contract. `CloseSession` is the one variant
-/// where the close itself failed; the session may still be open in
-/// that case.
+/// Why the submission failed. If a session was opened, bailiff tries to close
+/// it before returning the error.
 #[derive(Debug, Error)]
 pub enum SubmitPlanError {
-    /// This plan's lock could not be taken — another bailiff process
-    /// is working on it, or the lockfile is unusable. Pre-RPC: no
-    /// session was opened and no note was read.
+    /// Bailiff couldn’t acquire the plan lock. A busy lock causes a wait.
     #[error("locking plan: {0}")]
     PlanLock(#[source] PlanGuardError),
-    /// The `spawn_blocking` task that owns the pre-RPC state read
-    /// panicked or was cancelled. Pre-RPC: no session was opened.
+    /// The task reading the plan panicked or was cancelled.
     #[error("plan-state read task failed: {0}")]
     ReadTaskFailed(#[source] JoinError),
-    /// Reading the four notes to determine the plan's state failed.
-    /// Distinct from [`Self::IllegalTransition`] (the state was read
-    /// fine and forbids the stage). Pre-RPC.
+    /// Bailiff couldn’t read the notes that determine the plan’s state.
     #[error("reading the plan's state failed: {0}")]
     ReadPlanState(#[source] SummarizePlanError),
-    /// The plan id already has notes attached, so `submit` may not
-    /// run against it. Pre-RPC — the point of the gate is that this
-    /// costs no agent run, which the pre-slice-1 code could not say.
+    /// The ID already has a Git ref. Choose a new plan ID.
     #[error("plan {plan_id}: {source}")]
     IllegalTransition {
         plan_id: PlanId,
         #[source]
         source: IllegalTransition,
     },
-    /// The initial `OpenSession` RPC failed. Workflow never started;
-    /// no cleanup needed.
+    /// Writ couldn’t open a session.
     #[error("opening writ session failed: {0}")]
     OpenSession(#[source] WritClientError),
-    /// The `RunAgent` RPC failed. The session was closed before
-    /// returning this error so writ's audit log shows the workflow
-    /// ended cleanly.
+    /// Writ couldn’t complete the request to run the planner.
     #[error("RunAgent RPC failed (session {session_id}): {source}")]
     RunAgent {
         session_id: SessionId,
         #[source]
         source: WritClientError,
     },
-    /// Fetch/verify/write of the bailiff-side plan note failed. Writ
-    /// already ran the agent and signed the envelope, so an operator
-    /// can re-attempt the plan-note write against the same envelope
-    /// without re-running the agent.
+    /// The planner ran, but bailiff couldn’t verify or save the submission.
     #[error("writing the bailiff-side plan note failed (session {session_id}): {source}")]
     WritePlanNote {
         session_id: SessionId,
         #[source]
         source: WriteStageNoteError,
     },
-    /// The `spawn_blocking` task that owns the `write_plan_note`
-    /// call panicked or was cancelled. Surfaces separately from
-    /// `WritePlanNote` because the cause is a tokio-runtime
-    /// condition, not a bailiff/writ contract violation.
+    /// The task writing the note panicked or was cancelled. Inspect the plan
+    /// before trying again.
     #[error("plan-note write task failed (session {session_id}): {source}")]
     WriteTaskFailed {
         session_id: SessionId,
         #[source]
         source: JoinError,
     },
-    /// The plan-note was written but the closing `CloseSession`
-    /// failed. The workflow's persistent state (the plan note in
-    /// bailiff's repo) is already in place; this is a session-row
-    /// cleanup failure that an operator can ignore in most cases,
-    /// but the variant surfaces it so scripts can react if needed.
+    /// Bailiff saved the submission but couldn’t close the planner’s session.
     #[error("closing writ session {session_id} after plan submit failed: {source}")]
     CloseSession {
         session_id: SessionId,
         #[source]
         source: WritClientError,
     },
-    /// The broker stamped a different session id into the signed
-    /// metadata than the one we asked it to bind. Indicates the broker
-    /// is at a wire version that ignores the `session_id` field — the
-    /// envelope is unusable because it can't be correlated to our
-    /// audit row. The session bailiff opened was closed before this
-    /// error returned; no bailiff-side plan note is written.
+    /// The signed result belongs to a different session. Bailiff refused to
+    /// record it.
     #[error(
         "broker returned signed metadata bound to session {returned_session_id}, \
          expected {session_id}"
     )]
     SessionIdMismatch {
-        /// The session id bailiff opened and passed in `RunAgent`.
+        /// The session bailiff opened.
         session_id: SessionId,
-        /// The session id the broker actually stamped into the signed
-        /// metadata.
+        /// The session in writ’s signed result.
         returned_session_id: SessionId,
     },
 }
 
 #[cfg(test)]
 mod end_to_end_tests {
-    //! End-to-end against a real writ broker. Mirrors
-    //! `bailiff_plan_write::end_to_end_tests`: bring up the broker,
-    //! drive `submit_plan`, assert the plan note ended up in
-    //! bailiff's repo and the session row in writ's audit log
-    //! transitions open → closed.
-    //!
-    //! What this exercises beyond the slice-C2 end-to-end:
-    //! - The full session lifecycle (open before submit, close
-    //!   after). A regression that drops `OpenSession` or
-    //!   `CloseSession` fails this test rather than getting caught
-    //!   downstream.
-    //! - The error-path session close: with a deliberately-broken
-    //!   `allowed_signers`, the plan-note write fails *and* the
-    //!   session still closes — confirming the cleanup behaviour the
-    //!   error docstrings promise.
+    //! Run a real writ broker and check the submission note and session
+    //! history. Even when the supplied keys can’t verify writ’s signature,
+    //! bailiff should close the session.
     use std::sync::Arc;
     use std::time::Duration;
     use writ::test_support::{
@@ -376,9 +249,7 @@ mod end_to_end_tests {
     use writ::test_support::ED25519_SIGNING_PEM as SIGNING_PEM;
     use writ::test_support::ED25519_SIGNING_PUB as SIGNING_PUB;
 
-    /// Build a broker, return (state, socket path, broker join
-    /// handle, tempdir, writ repo path). Reused by the happy-path
-    /// and error-path tests.
+    /// Start the broker used by this test.
     async fn spawn_broker(
         tmp: &tempfile::TempDir,
         signing_key: WritSigningKey,
@@ -399,10 +270,8 @@ mod end_to_end_tests {
         (state, socket_path, broker_task)
     }
 
-    /// Happy path: open a session, run a noop agent through `cat`,
-    /// write the plan note into bailiff's repo, close the session.
-    /// All four steps observed externally — the plan note decodes,
-    /// and writ's audit log records the session as closed.
+    // The planner is `cat`, so the instructions we submit become the plan
+    // text.
     #[tokio::test]
     async fn submit_plan_round_trips_through_open_run_write_close() {
         let tmp = tempfile::tempdir().unwrap();
@@ -447,9 +316,7 @@ mod end_to_end_tests {
 
         assert_eq!(outcome.plan_id, plan_id);
 
-        // The signed metadata writ produced stamps the same session id
-        // bailiff opened. This is the P2 invariant: a verifier can
-        // correlate the envelope back to writ's audit session row.
+        // The result should identify the session we opened.
         assert_eq!(
             outcome.run.signed_metadata.session_id, outcome.planner_session_id,
             "signed metadata must bind the session id bailiff opened",
@@ -491,10 +358,7 @@ mod end_to_end_tests {
         broker_task.stop().await;
     }
 
-    /// Re-submitting against a plan id that already has notes is
-    /// refused *before* the planner runs: `Submit` is legal only from
-    /// `Absent`. Witnessed against writ's audit log: the second call
-    /// leaves no new session row.
+    // Reject a duplicate before the planner can run again.
     #[tokio::test]
     async fn submit_plan_refuses_a_duplicate_plan_id_before_running_the_planner() {
         let tmp = tempfile::tempdir().unwrap();
@@ -577,10 +441,8 @@ mod end_to_end_tests {
         broker_task.stop().await;
     }
 
-    /// Error path: an `allowed_signers` set that doesn't contain
-    /// writ's key makes `write_plan_note` fail with `Verify` — and
-    /// the session must still close, so a follow-up `CloseSession`
-    /// from somewhere else doesn't double-close.
+    // Use a different signing key to force a failure after the planner has
+    // run.
     #[tokio::test]
     async fn submit_plan_closes_session_on_write_plan_note_failure() {
         let tmp = tempfile::tempdir().unwrap();
@@ -605,11 +467,8 @@ mod end_to_end_tests {
             purpose: "plan-submit".parse().unwrap(),
             writ_output_ref: NotesRef::try_new("refs/notes/writ/v1/agent-outputs").unwrap(),
             session_label: None,
-            // Broker rejects `OpenSession` without an agent kind when
-            // a GitHub-app registry is configured (the path
-            // `submit_plan` exercises). Pass `Claude` so the failure
-            // we're pinning lands in `write_plan_note`, not in
-            // `open_session`.
+            // A broker with a GitHub App registry needs an agent identity to
+            // open a session.
             session_agent_kind: Some(AgentKind::Claude),
             session_agent_model: None,
             plan_id,
@@ -630,9 +489,7 @@ mod end_to_end_tests {
         .expect("submit_plan must return within 15s")
         .expect_err("untrusted signer must surface as WritePlanNote(Verify(_))");
 
-        // The error carries the session id `submit_plan` minted —
-        // use it to verify the cleanup `CloseSession` ran against
-        // writ's audit log.
+        // Use the session ID from the error to check the audit log.
         let session_id = match &err {
             SubmitPlanError::WritePlanNote {
                 session_id,
@@ -658,17 +515,9 @@ mod end_to_end_tests {
 
 #[cfg(test)]
 mod session_mismatch_tests {
-    //! Stub-broker unit test for [`SubmitPlanError::SessionIdMismatch`].
-    //!
-    //! The real broker honours the caller-supplied session id, so the
-    //! mismatch path can't be exercised against `serve_broker_with_agent_vm`.
-    //! Instead, drive a minimal Unix-socket stub that returns canned
-    //! replies in lockstep: `SessionOpened { X }`, `RunAgentCompleted`
-    //! with signed metadata stamping a *different* session id `Y`,
-    //! then `SessionClosed`. The assertion is that `submit_plan` bails
-    //! at the cross-check with both ids surfaced in the error variant,
-    //! and that the cleanup `CloseSession` still ran (the stub records
-    //! the third request it saw).
+    //! A real broker honours the session ID it receives. Script a broker that
+    //! opens one session and returns the result of another. Bailiff should
+    //! report both IDs and still close the session it opened.
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::time::Duration;
@@ -690,11 +539,7 @@ mod session_mismatch_tests {
 
     use writ::test_support::ED25519_SIGNING_PUB as SIGNING_PUB;
 
-    /// One-shot stub: each accepted connection reads one
-    /// [`ClientMessage`], records it, then writes the next queued
-    /// [`ServerMessage`]. Modelled on the broker stub in
-    /// `writ_client::tests` but lives here so the test can read the
-    /// recorded sequence after `submit_plan` returns.
+    /// Record one request per connection and return the next scripted reply.
     struct StubBroker {
         socket_path: PathBuf,
         requests: Arc<AsyncMutex<Vec<ClientMessage>>>,
@@ -719,9 +564,8 @@ mod session_mismatch_tests {
                     };
                     let (reader, mut writer) = stream.into_split();
                     let mut reader = BufReader::new(reader);
-                    // The daemon's own handshake rule, not a second copy of it:
-                    // a stub that accepted a version writd would refuse would
-                    // be testing a protocol nothing speaks.
+                    // Complete the version handshake before recording the
+                    // request.
                     if !writ::server::answer_host_handshake(&mut reader, &mut writer)
                         .await
                         .unwrap_or(false)
@@ -787,11 +631,7 @@ mod session_mismatch_tests {
         .unwrap()
     }
 
-    /// When the broker stamps a different session id into the signed
-    /// metadata than the one bailiff opened, `submit_plan` bails with
-    /// [`SubmitPlanError::SessionIdMismatch`] carrying both ids, and
-    /// the cleanup `CloseSession` still runs against the original id
-    /// — the third frame the stub saw must be `CloseSession { X }`.
+    // A mismatched result must still trigger cleanup.
     #[tokio::test]
     async fn submit_plan_rejects_mismatched_session_id_and_still_closes_session() {
         let opened_id = SessionId::new();
@@ -811,10 +651,8 @@ mod session_mismatch_tests {
         ])
         .await;
 
-        // bailiff repo / allowed_signers are not touched on the
-        // mismatch path (the bail-out is before `write_plan_note`), so
-        // an inert temp repo and a real-but-unused signer set are
-        // fine.
+        // The session check runs before fetching the note or checking its
+        // signature.
         let tmp = tempfile::tempdir().unwrap();
         let bailiff_repo = NotesRepo::init_or_open(tmp.path().join("bailiff-bare")).unwrap();
         let bailiff = Arc::new(bailiff_repo);
@@ -863,10 +701,7 @@ mod session_mismatch_tests {
             other => panic!("expected SessionIdMismatch, got {other:?}"),
         }
 
-        // The stub records each ClientMessage it served. Sequence
-        // pinned: OpenSession, RunAgent (with the opened id), then
-        // CloseSession on the cleanup path — the workflow does not
-        // skip cleanup when bailing on the mismatch.
+        // The last request should close the original session.
         let seen = broker.observed().await;
         assert_eq!(seen.len(), 3, "expected three RPCs, got {seen:?}");
         assert!(

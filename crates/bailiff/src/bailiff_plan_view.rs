@@ -1,8 +1,6 @@
-//! Plan read-projection types: the typed views produced by
-//! [`crate::bailiff_plan_read`] and consumed by `cli` output formatting
-//! and the `bailiff` binary. Split out from the reader so presentation
-//! code depends only on these data types, not on the read/verify logic
-//! (which pulls in `notes_repo`, `run_verify`, and git IO).
+//! What [`crate::bailiff_plan_read`] returns for `bailiff plan list` and
+//! `bailiff plan show`. A summary tells you how far the plan has progressed.
+//! The full view also tells you which agent results you can verify.
 
 use crate::bailiff_decision::{Decider, Decision};
 use crate::bailiff_plan_note::{
@@ -15,69 +13,51 @@ use writ::run_envelope::SignedRunEnvelope;
 use writ::run_verify::VerifyError;
 use writ::vm_git::GitObjectId;
 
-/// Aggregate per-plan view used by `bailiff plan list`. Each `Option`
-/// field is `None` when the corresponding note has not been attached
-/// to this plan's ref yet. The two-pass design (`list_plan_ids` then
-/// `summarize_plan` per id) is one repo-read for the ref set plus four
-/// reads per plan — symmetric with the existing read helpers and
-/// requires no schema beyond the seed-OID convention they already
-/// share.
+/// One row of `bailiff plan list`. Each missing note leaves its fields empty.
+/// Use [`Self::state`] to distinguish a new plan from a damaged history.
 ///
-/// Workflow state is derived from the field set via [`Self::presence`]
-/// and [`crate::bailiff_plan_state::derive_state`]; the formatter pins the
-/// rendering. Keeping state as a method rather than a stored field
-/// means a future caller (e.g. `bailiff plan show`) can recompute it
-/// without going through the formatter.
-///
-/// Submission absent (`submission.is_none()`) is a possible-but-rare
-/// state: the plan's ref exists (otherwise [`crate::bailiff_plan_read::list_plan_ids`] wouldn't
-/// have reported the id), yet no submission has been recorded.
-/// Reachable only when a non-submission note was attached first (e.g.
-/// a decision written before the plan submission landed) or when a
-/// submission note was manually deleted after the fact. Surfaced as
-/// [`PlanState::Corrupt`] so an operator sees the anomaly rather
-/// than silently rendering an incomplete row.
+/// The summary uses the metadata recorded by bailiff. To check writ’s
+/// signatures, request a [`PlanFullView`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BailiffPlanSummary {
+    /// The plan these notes belong to.
     pub plan_id: PlanId,
-    /// Whether the plan's ref exists on disk. `false` for an id that
-    /// has never been submitted; `true` for every row `bailiff plan
-    /// list` reports, since that command enumerates by ref existence.
+    /// Whether the plan’s Git ref exists. Every plan returned by `list` has
+    /// one.
     pub ref_exists: bool,
+    /// The planner’s purpose and completion time, if recorded.
     pub submission: Option<SubmissionSummary>,
+    /// The operator’s verdict, if recorded.
     pub decision: Option<DecisionSummary>,
+    /// When the reviewer finished.
     pub reviewed_at: Option<UnixMillis>,
+    /// When the first implementer finished. Later attempts leave this time
+    /// unchanged.
     pub implemented_at: Option<UnixMillis>,
 }
 
-/// Submission-side projection: `purpose` (the opaque tag bailiff sent
-/// to writ on `RunAgent`) and `submitted_at` (lifted from
-/// `PlanNote.signed_metadata.completed_at` so the timestamp matches
-/// what writ recorded for the planner run). Kept distinct from the
-/// other timestamp fields because it is the only one with an
-/// associated string, so collapsing it into a bare `Option<UnixMillis>`
-/// would lose information.
+/// What `list` reports about the planner’s run.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SubmissionSummary {
+    /// The label sent to writ for this run.
     pub purpose: String,
+    /// When writ recorded the planner’s completion.
     pub submitted_at: UnixMillis,
 }
 
-/// Decision-side projection: outcome, decider, and timestamp. A
-/// projection of [`DecisionNote`] rather than the note itself so the
-/// summary type stays narrow — `summarize_plan` discards the
-/// `plan_id` field on the note (already on the summary).
+/// The decision recorded by the operator.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DecisionSummary {
+    /// Whether the operator accepted or rejected the plan.
     pub outcome: Decision,
+    /// Who made the decision.
     pub decider: Decider,
+    /// When the decision was recorded.
     pub decided_at: UnixMillis,
 }
 
 impl BailiffPlanSummary {
-    /// Project this summary down to the observation the transition
-    /// relation reasons about. Discards the timestamps and attribution
-    /// the display layer needs and the machine does not.
+    /// Keep just the facts that determine the next allowed action.
     pub fn presence(&self) -> NotePresence {
         NotePresence {
             ref_exists: self.ref_exists,
@@ -88,117 +68,63 @@ impl BailiffPlanSummary {
         }
     }
 
-    /// Derived workflow state. Delegates to [`derive_state`], so a note
-    /// set the workflows would refuse to produce renders as
-    /// [`PlanState::Corrupt`] instead of being labelled with a stage it
-    /// never legally reached.
+    /// How far the plan has progressed. An existing ref without a submission,
+    /// for example, gives [`PlanState::Corrupt`].
     pub fn state(&self) -> PlanState {
         derive_state(&self.presence())
     }
 }
 
-/// Aggregate per-plan view used by `bailiff plan show`.
-/// Returned by [`crate::bailiff_plan_read::read_full_plan`] after composing the four
-/// `read_*_note` helpers and, for every available signed note,
-/// pairing it with the writ envelope referenced by its
-/// `writ_output_oid` and verifying the signature against
-/// [`writ::run_verify::AllowedSigners`].
-///
-/// All four note fields are `Option`: a workflow-conformant plan has
-/// every field set, but each can independently be absent. The plan
-/// note is `Option<VerifiedSection<PlanNote>>` rather than bare
-/// `VerifiedSection<PlanNote>` so the corrupt-state anomaly F2
-/// surfaces in [`PlanState::Corrupt`] (ref exists, submission
-/// note never attached) keeps being representable here. The decision
-/// is `Option<DecisionNote>` because decision notes are bailiff-owned
-/// and unsigned in this slice — no envelope to verify.
+/// The history returned by
+/// [`read_full_plan`](crate::bailiff_plan_read::read_full_plan) for `bailiff
+/// plan show`. Each section can be absent independently, so you can inspect
+/// even a damaged history.
 #[derive(Debug)]
 pub struct PlanFullView {
+    /// The plan you asked about.
     pub plan_id: PlanId,
+    /// The planner’s submission and the result of checking it.
     pub plan: Option<VerifiedSection<PlanNote>>,
+    /// The operator’s decision. Bailiff records it locally without a
+    /// signature.
     pub decision: Option<DecisionNote>,
+    /// The reviewer’s report and the result of checking it.
     pub review: Option<VerifiedSection<ReviewNote>>,
-    /// Every implementer attempt, in order. A list because `implement`
-    /// is repeatable: fan-out is N implementer runs on one accepted
-    /// plan. Empty for a plan that has not been implemented.
+    /// Every recorded implementation attempt, starting at zero, in order.
     pub implement: Vec<(ImplementAttempt, VerifiedSection<ImplementNote>)>,
 }
 
-/// Pairs a bailiff-side signed note with the outcome of verifying its
-/// referenced writ envelope. The five-way split mirrors what
-/// `bailiff plan show` must surface:
+/// The result of checking one note against writ’s signed record of the agent
+/// run (the envelope). Each section has its own result, so a damaged review
+/// still lets you inspect the plan and its implementation attempts.
 ///
-/// - [`VerifiedSection::Verified`]: envelope present, decoded,
-///   end-to-end verified by [`writ::run_verify::verify_run_envelope`], **and** the
-///   note's copied `(signed_metadata, signature)` pair matches the
-///   envelope's. Carries both the note and the envelope so the F4
-///   renderer can project from either without re-reading.
-/// - [`VerifiedSection::NoteEnvelopeMismatch`]: envelope verifies on
-///   its own, but the bailiff note's `signed_metadata` /
-///   `signature` copies don't match the envelope at the OID. A
-///   tampered or stale note paired with a legitimate envelope must
-///   never render as `Verified` — the bailiff note's stated
-///   metadata is what the operator sees, and it has to be exactly
-///   what writ signed.
-/// - [`VerifiedSection::WritEnvelopeMissing`]: bailiff's local copy
-///   of writ's notes ref has no annotation at the note's
-///   `writ_output_oid`. Either bailiff has not fetched writ's notes
-///   since the envelope was minted, or the envelope has been deleted
-///   from writ. Operator-recoverable by re-running the relevant
-///   `submit*` verb.
-/// - [`VerifiedSection::EnvelopeMalformed`]: an envelope body is
-///   present at the OID but does not decode as
-///   [`SignedRunEnvelope`]. Pure on-disk corruption — surfaces with
-///   the underlying [`serde_json::Error`] so the operator can locate
-///   the offending note blob.
-/// - [`VerifiedSection::SignatureFailure`]: envelope decoded but
-///   [`writ::run_verify::verify_run_envelope`] rejected it. The wrapped [`VerifyError`]
-///   names the specific check that failed (output-digest mismatch,
-///   signer not in allowed list, or signature invalid).
-///
-/// The reason to surface failure variants rather than fold them into
-/// a top-level `Result<T, _>` is that `show` wants to print every
-/// available section even when one fails to verify — collapsing a
-/// single failed section into an `Err` would suppress the rest of
-/// the plan history, exactly when an operator most needs to see it.
+/// Only [`Self::Verified`] means you can trust the note’s copy of the signed
+/// metadata and signature.
 #[derive(Debug)]
 pub enum VerifiedSection<T> {
+    /// The envelope verifies and the note matches it.
     Verified {
         note: T,
         envelope: SignedRunEnvelope,
     },
+    /// The envelope verifies, but the note has different metadata or a
+    /// different signature. Compare both copies to see what changed.
     NoteEnvelopeMismatch {
         note: T,
         envelope: SignedRunEnvelope,
     },
-    WritEnvelopeMissing {
-        note: T,
-    },
-    EnvelopeMalformed {
-        note: T,
-        error: serde_json::Error,
-    },
-    SignatureFailure {
-        note: T,
-        error: VerifyError,
-    },
+    /// Bailiff’s local copy of writ’s notes has no envelope for this output.
+    /// The copy may be out of date.
+    WritEnvelopeMissing { note: T },
+    /// The stored envelope couldn’t be decoded.
+    EnvelopeMalformed { note: T, error: serde_json::Error },
+    /// The envelope failed a check, such as matching the output digest,
+    /// identifying an allowed signer or verifying the signature.
+    SignatureFailure { note: T, error: VerifyError },
 }
 
-/// Projection shared by the three signed bailiff note types
-/// ([`PlanNote`], [`ReviewNote`], [`ImplementNote`]). Each carries the
-/// same `(purpose, writ_output_oid, signed_metadata, signature)`
-/// quadruple even though the surrounding fields (`plan_id`) differ;
-/// this trait lets [`crate::bailiff_plan_read::read_full_plan`] dispatch the read-and-verify
-/// path uniformly without unifying the note structs themselves, and
-/// lets the F4 formatter render the three sections from a single
-/// shared body.
-///
-/// **Not** a polymorphism point: the only implementors are the three
-/// note types and the only consumers are [`crate::bailiff_plan_read::read_full_plan`] and the
-/// F4 show-formatter. The trait is here as a static field-projection
-/// abstraction (rule of three), not as an extension surface;
-/// `pub(crate)` scopes it to the same library where both consumers
-/// live so it does not leak to downstream code.
+/// The fields shared by planner, reviewer and implementer notes. They let
+/// `show` check and display each kind of run in the same way.
 pub(crate) trait SignedBailiffNote {
     fn purpose(&self) -> &str;
     fn writ_output_oid(&self) -> &GitObjectId;

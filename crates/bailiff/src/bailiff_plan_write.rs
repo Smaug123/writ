@@ -1,38 +1,12 @@
-//! Bailiff-side write helper that completes the run handshake: fetch
-//! writ's signed envelope, verify it, and persist the stage's note at
-//! the plan's notes ref in bailiff's own bare repo.
+//! Record an operator’s decision or an agent’s verified result in bailiff’s
+//! repository.
 //!
-//! # Flow
-//!
-//! Given a [`RunAgentCompleted`] (what writ returned over the
-//! Unix-socket RPC) and a path to writ's bare repo:
-//!
-//! 1. `git fetch` writ's `refs/notes/writ/v1/*` namespace into
-//!    bailiff's own repo via [`NotesRepo::fetch_from_remote`].
-//! 2. Read the note body at `completed.output_oid` under
-//!    `writ_notes_ref` — the same ref bailiff named in the
-//!    `RunAgent` request — and decode it as a
-//!    [`SignedRunEnvelope`].
-//! 3. **Defence in depth:** check the envelope's metadata and
-//!    signature match `completed`'s. If writ replies one thing on
-//!    the wire and stores another in its notes ref, that's writ
-//!    equivocating (or one of the two sources is corrupt) — both
-//!    are operator-actionable, not silently recoverable.
-//! 4. Run [`verify_run_envelope`] under `allowed_signers`. This
-//!    rebinds the output bytes to the metadata digest and verifies
-//!    the SSHSIG under bailiff's keyring — the same end-to-end
-//!    check the round-trip tests pin.
-//! 5. Build a [`PlanNote`] referencing `completed.output_oid` (the
-//!    writ-side seed OID — *not* the envelope blob; see the
-//!    `writ_output_oid` docstring in [`crate::bailiff_plan_note`])
-//!    and write it to [`plan_notes_ref`]`(plan_id)` in
-//!    bailiff's repo with seed [`crate::bailiff_stage::StageNoteSlot::seed`]`(plan_id)`.
-//!    Returns the bailiff-side target OID.
-//!
-//! Every failure mode is a tagged variant of [`WriteStageNoteError`]
-//! so the CLI verbs can react without parsing prose. One function
-//! serves all three envelope-bearing stages; only the
-//! decision note, which carries no envelope, has its own writer.
+//! These writers refuse to replace a note. The caller checks the order of
+//! stages. Use [`open_plan_stage`](crate::bailiff_stage::open_plan_stage)
+//! before starting work and keep the returned guard through the write. Both
+//! writers run Git synchronously, so call them inside
+//! [`PlanGuard::run_blocking`](crate::bailiff_repo_guard::PlanGuard::run_blocking)
+//! in async code.
 
 use std::path::Path;
 
@@ -51,24 +25,12 @@ use writ::run_verify::{AllowedSigners, VerifyError, verify_run_envelope};
 use writ::vm_git::GitObjectId;
 use writ::writ_client::RunAgentCompleted;
 
-/// Refspec bailiff uses to mirror writ's `v1` notes namespace into
-/// its own repo. The leading `+` is load-bearing: writ may rewrite
-/// history under its own ref, and bailiff is the local read mirror —
-/// accepting forced updates is correct because writ is the source of
-/// truth for its own namespace.
+// Mirror writ’s v1 refs under the same names, leaving bailiff’s own notes
+// alone.
 pub(crate) const WRIT_V1_NOTES_REFSPEC: &str = "+refs/notes/writ/v1/*:refs/notes/writ/v1/*";
 
-/// Fetch writ's `v1` notes namespace into bailiff's repo, read the
-/// signed envelope writ stored at `completed.output_oid` under
-/// `writ_notes_ref`, and verify it end-to-end. Returns the verified
-/// [`SignedRunEnvelope`].
-///
-/// This is the fetch→verify phase shared byte-for-byte by
-/// [`crate::bailiff_plan_write::write_stage_note`], [`crate::bailiff_plan_write::write_stage_note`], and
-/// [`crate::bailiff_plan_write::write_stage_note`]; only the subsequent attach — note type,
-/// seed, and storage policy — differs between the three verbs. See the
-/// module docstring for the step-by-step flow and [`FetchVerifyError`]
-/// for the failure shape.
+/// Fetch writ’s signed result, match it against the reply from the broker and
+/// verify its signature. The caller holds the repository lock.
 fn fetch_and_verify(
     bailiff_repo: &NotesRepo,
     writ_repo_path: &Path,
@@ -85,6 +47,8 @@ fn fetch_and_verify(
     let envelope =
         SignedRunEnvelope::from_bytes(&body).map_err(FetchVerifyError::DecodeEnvelope)?;
 
+    // A valid signature on a different result would still verify. Check that
+    // Git and the broker gave us the same run.
     if envelope.metadata != completed.signed_metadata {
         return Err(FetchVerifyError::EnvelopeMetadataMismatch);
     }
@@ -96,36 +60,22 @@ fn fetch_and_verify(
     Ok(envelope)
 }
 
-/// A bailiff note write, and the housekeeping that followed it.
-///
-/// The compaction travels *beside* the outcome rather than replacing it, and as
-/// a `Result` rather than folded into the verb's error, because the note is
-/// already durable by the time compaction runs: a failure to pack must not turn
-/// a recorded decision into a failed command. This is the shape writ uses in
-/// `sign_and_store_run` for the same reason.
+/// A note that bailiff has saved. If compaction failed, the note is still
+/// recorded. Retrying the write would find the target occupied.
 #[derive(Debug)]
 pub struct NoteWritten {
-    /// The bailiff-side OID the note is attached at.
+    /// The Git object the note is attached to in bailiff’s repository.
     pub target_oid: GitObjectId,
-    /// What [`NotesRepo::compact_if_needed`] did, or why it could not.
+    /// Whether Git packed any objects after the write, or why the check or
+    /// compaction failed.
     pub compaction: Result<CompactionOutcome, NotesRepoError>,
 }
 
-/// Pack bailiff's repo if it has accumulated enough loose objects.
-///
-/// Called after a note write, never before and never after a bare fetch. Writ
-/// suppresses git's background auto-maintenance in every repo it owns
-/// (`architecture.md` §5.1), so nothing else will ever pack this one; but by the
-/// time this runs the note is durable, so the caller reports the outcome and
-/// carries on.
-///
-/// **What this does not yet cover.** `compact_if_needed`'s threshold counts
-/// *loose objects* only, and bailiff's repo grows chiefly by whole packs — one
-/// per `fetch_from_remote`. So this fires on bailiff's own note writes and not
-/// on the fetches, which is the half of git's auto policy (`gc.autoPackLimit`)
-/// that has no live trigger here yet. Wiring this up is what makes adding that
-/// half possible, not a substitute for it.
+/// Check whether the repository needs packing after a note write.
 fn compact_after_note_write(bailiff_repo: &NotesRepo) -> Result<CompactionOutcome, NotesRepoError> {
+    // Git’s automatic maintenance is disabled. This check counts loose
+    // objects, so it won’t trigger solely because fetches have added many
+    // packs.
     let outcome = bailiff_repo.compact_if_needed();
     match &outcome {
         Ok(done) => tracing::debug!(?done, "compacted bailiff's notes repo"),
@@ -134,88 +84,48 @@ fn compact_after_note_write(bailiff_repo: &NotesRepo) -> Result<CompactionOutcom
     outcome
 }
 
-/// Tagged failure modes of `fetch_and_verify` — the fetch→read→
-/// decode→parity-check→verify phase that precedes the attach in
-/// [`crate::bailiff_plan_write::write_stage_note`], [`crate::bailiff_plan_write::write_stage_note`], and
-/// [`crate::bailiff_plan_write::write_stage_note`]. Each verb's error type embeds this via a
-/// transparent `FetchVerify` variant, so the six pre-storage failure
-/// modes are named once rather than copied per verb. Each maps to one
-/// specific step so a caller can surface the right operator action:
-/// "writ repo path wrong" vs "fetched but no such note" vs "envelope
-/// and reply disagree" vs "signature doesn't verify" are all different
-/// problems.
+/// Why the result from writ couldn’t be verified. Bailiff hasn’t written a
+/// note for this run.
 #[derive(Debug, Error)]
 pub enum FetchVerifyError {
-    /// `git fetch` against writ's repo failed. Usually a wrong
-    /// `writ_repo_path` or filesystem permission problem.
+    /// Git couldn’t fetch writ’s notes. Check the path to writ’s repository.
     #[error("fetching writ's notes ref failed: {0}")]
     Fetch(#[source] NotesRepoError),
-    /// The fetch succeeded but no note exists at
-    /// `completed.output_oid` under `writ_notes_ref`. Either the
-    /// fetch refspec didn't cover the ref writ used, or writ's note
-    /// hasn't propagated yet (a race the synchronous-reply RPC
-    /// contract forecloses, but the variant exists so the failure is
-    /// named rather than swallowed).
+    /// Git couldn’t read the signed result at the object ID writ returned.
     #[error("reading the writ envelope note failed: {0}")]
     ReadEnvelope(#[source] NotesRepoError),
-    /// The note body exists but isn't a valid [`SignedRunEnvelope`].
-    /// Indicates wire-level corruption — `deny_unknown_fields` and
-    /// the strict newtype validators on the envelope make this
-    /// near-impossible for any envelope writ itself produced.
+    /// The note couldn’t be decoded as a [`SignedRunEnvelope`].
     #[error("decoding the writ envelope failed: {0}")]
     DecodeEnvelope(#[source] serde_json::Error),
-    /// The envelope's `metadata` in writ's repo differs from the
-    /// `signed_metadata` writ returned in [`RunAgentCompleted`].
-    /// Writ is either equivocating or one of the two sources is
-    /// corrupt; bailiff refuses to attach a note in either case.
+    /// The metadata in Git differs from the broker’s reply.
     #[error(
         "envelope metadata fetched from writ's repo does not match the metadata writ \
          returned in RunAgentCompleted"
     )]
     EnvelopeMetadataMismatch,
-    /// Same defence-in-depth check as [`Self::EnvelopeMetadataMismatch`]
-    /// but for the signature field.
+    /// The signature in Git differs from the broker’s reply.
     #[error(
         "envelope signature fetched from writ's repo does not match the signature writ \
          returned in RunAgentCompleted"
     )]
     EnvelopeSignatureMismatch,
-    /// [`verify_run_envelope`] rejected the envelope. The wrapped
-    /// [`VerifyError`] names whether the failure was an output
-    /// digest mismatch, an unknown signer, or a bad signature.
+    /// The output digest, signer or signature failed verification.
     #[error("verifying the fetched envelope failed: {0}")]
     Verify(#[source] VerifyError),
 }
 
-/// Write `decision_note` as the **decision** note for its plan under
-/// [`plan_notes_ref`]`(plan_id)` in bailiff's repo.
+/// Record an unsigned decision in the plan’s history. A second decision for
+/// the same plan returns [`WriteDecisionNoteError::DecisionAlreadyRecorded`],
+/// even if the verdict is the same.
 ///
-/// Idempotent-by-error: if a decision note already exists for the
-/// plan, returns [`WriteDecisionNoteError::DecisionAlreadyRecorded`]
-/// rather than overwriting. The operator workflow for "I want to
-/// change my mind" is "the plan is dead, submit a new one," so
-/// silently overwriting an existing verdict would destroy audit
-/// state without surfacing the conflict.
-///
-/// Sibling to [`crate::bailiff_plan_write::write_stage_note`] under the same per-plan notes
-/// ref: the decision attaches at the seed OID derived from
-/// [`plan_decision_seed_blob_bytes`] so the submission and decision
-/// notes coexist without colliding. The submission's presence is
-/// **not** a precondition — D1 keeps the decide verb usable against
-/// any plan id whose write helper hasn't reached the submission step
-/// yet, on the grounds that a typed `DecisionAlreadyRecorded` is the
-/// only invariant worth enforcing at this layer.
-///
-/// Returns the bailiff-side target OID — the deterministic seed-blob
-/// OID [`plan_decision_seed_blob_bytes`] hashes to — so a caller can
-/// hand it to [`NotesRepo::read_note`] without recomputing it.
+/// This function doesn’t check whether the plan exists or has been reviewed.
+/// Check the decision is allowed under the plan lock before calling it.
 pub fn write_decision_note(
     bailiff_repo: &NotesRepo,
     decision_note: &DecisionNote,
 ) -> Result<NoteWritten, WriteDecisionNoteError> {
-    // Decision notes do not fetch, but a `git notes add` still races
-    // another *process*'s fetch or note write for a different plan;
-    // per-plan flocks do not cover that. See `lock_repo_mutations`.
+    // Even without a fetch here, writing this note could race with another
+    // plan’s fetch.
     let _repo_lock = lock_repo_mutations(bailiff_repo).map_err(WriteDecisionNoteError::RepoLock)?;
     let plan_id = decision_note.plan_id;
     let plan_ref = plan_notes_ref(plan_id);
@@ -238,55 +148,31 @@ pub fn write_decision_note(
     }
 }
 
-/// Tagged failure modes of [`write_decision_note`]. The
-/// `DecisionAlreadyRecorded` variant is the load-bearing one:
-/// idempotent-by-error storage means a duplicate decide call must be
-/// distinguishable from a generic git failure so the CLI verb can
-/// emit a stable exit code for "this plan already has a verdict."
+/// Why bailiff couldn’t record the decision.
 #[derive(Debug, Error)]
 pub enum WriteDecisionNoteError {
-    /// The repo-wide mutation lock could not be taken. A filesystem
-    /// problem, not contention — the lock waits.
+    /// Bailiff couldn’t lock the repository.
     #[error("locking bailiff's repo for mutation failed: {0}")]
     RepoLock(#[source] crate::bailiff_repo_guard::PlanGuardError),
-    /// A decision note for this plan already exists under
-    /// [`plan_notes_ref`]`(plan_id)` at `target_oid`. D1 does not
-    /// overwrite; the operator's recourse is to submit a fresh plan.
+    /// The operator has already decided on this plan. The original note
+    /// remains in place.
     #[error("decision already recorded for plan {plan_id} at target {target_oid}")]
     DecisionAlreadyRecorded {
         plan_id: PlanId,
         target_oid: GitObjectId,
     },
-    /// Writing the decision note to bailiff's repo failed for any
-    /// reason other than the idempotency conflict. Usually a
-    /// filesystem problem or a cross-process race that slipped past
-    /// the per-repo mutex (see [`NotesRepo::write_note_if_absent`]'s
-    /// docstring for the residual race surface).
+    /// Git failed while writing the decision.
     #[error("writing the decision note to bailiff's repo failed: {0}")]
     WriteDecisionNote(#[source] NotesRepoError),
 }
 
-/// Fetch writ's signed envelope for `stage`'s run, verify it
-/// end-to-end, and attach the stage's note to bailiff's per-plan ref.
+/// Record an agent run in the slot specified by `target`. Bailiff fetches the
+/// signed result from writ, checks that the signature and metadata match
+/// `completed` and verifies the signature before writing.
 ///
-/// One function for all three envelope-bearing stages. The stage
-/// varies exactly three things, and each is a projection of
-/// [`AgentStage`] rather than a parameter a caller could get wrong:
-/// which note body is built, which seed it attaches at
-/// ([`StageNoteSlot::seed`]), and which noun the error names.
-///
-/// Returns the bailiff-side target OID — the deterministic seed-blob
-/// OID the stage's seed hashes to — so a caller can hand it to
-/// [`NotesRepo::read_note`] without recomputing it.
-///
-/// **Idempotent by error.** A second write for the same
-/// `(plan_id, stage)` returns
-/// [`WriteStageNoteError::AlreadyRecorded`] rather than overwriting.
-///
-/// **No precondition on any other note's presence.** The write helper
-/// enforces one invariant — one note per `(plan, stage)`. Ordering is
-/// [`crate::bailiff_plan_state::allows`]'s job, checked under the plan
-/// lock by [`crate::bailiff_stage::open_plan_stage`].
+/// The caller chooses a legal slot while holding the plan lock. A second
+/// write to that slot returns [`WriteStageNoteError::AlreadyRecorded`]. For
+/// example, two implementers on the same plan need distinct attempt numbers.
 pub fn write_stage_note(
     bailiff_repo: &NotesRepo,
     target: &StageNoteTarget,
@@ -302,10 +188,8 @@ pub fn write_stage_note(
     } = target;
     let (slot, plan_id) = (*slot, *plan_id);
     let stage = slot.stage();
-    // Repo-wide, and held across the note write as well as the fetch:
-    // git refuses to make concurrent fetch+notes-add safe, and the
-    // per-plan lock does not span two processes on different plans.
-    // See `lock_repo_mutations`.
+    // Keep the repository locked until the write finishes. A fetch from
+    // another process could otherwise interfere with the Git update.
     let _repo_lock = lock_repo_mutations(bailiff_repo).map_err(WriteStageNoteError::RepoLock)?;
     let envelope = fetch_and_verify(
         bailiff_repo,
@@ -332,42 +216,22 @@ pub fn write_stage_note(
     }
 }
 
-/// Where a stage's note lands, and what its envelope is checked
-/// against.
-///
-/// Bundled rather than passed as loose arguments because the four
-/// travel together from the CLI through the runner to the write, and
-/// because [`write_stage_note`] would otherwise take eight parameters
-/// — four of which a caller could permute without the compiler
-/// noticing, since two are paths and two are ids.
-///
-/// `purpose` and the writ output ref are deliberately **not** here.
-/// They go to writ *and* onto the note, so they live in
-/// [`crate::bailiff_stage::StageRunInputs`] alone and the runner
-/// passes the same values to both; a copy here would be a second
-/// place for them to disagree.
+/// Where to record an agent run and which writ records and keys to use for
+/// verification.
 #[derive(Clone, Debug)]
 pub struct StageNoteTarget {
-    /// Which slot to write. Selects the seed the note attaches at, the
-    /// body type built for it, and the noun its errors name.
+    /// Which submission, review or implementation attempt to record.
     pub slot: StageNoteSlot,
-    /// Plan the note belongs to.
+    /// The plan that owns the note.
     pub plan_id: PlanId,
-    /// Path to writ's bare repo, fetched from to re-read and verify
-    /// the envelope the RPC reply names.
+    /// Writ’s bare Git repository, from which bailiff fetches the signed
+    /// result.
     pub writ_repo_path: std::path::PathBuf,
-    /// Keyring the envelope's signature must verify under.
+    /// Keys trusted to sign writ’s results.
     pub allowed_signers: AllowedSigners,
 }
 
-/// The canonical bytes of `stage`'s note.
-///
-/// The three note types are field-identical and generated from one
-/// macro, but they stay *distinct types* so that
-/// [`crate::bailiff_plan_read::read_plan_body_bytes`] can demand the
-/// submission specifically. This match is the one place that has to
-/// name all three, and it produces bytes rather than a value, so the
-/// distinction costs nothing downstream.
+/// Encode the note for this stage as compact JSON.
 fn stage_note_body(
     stage: AgentStage,
     plan_id: PlanId,
@@ -406,36 +270,24 @@ fn stage_note_body(
     }
 }
 
-/// Tagged failure modes of [`write_stage_note`].
-///
-/// The stage travels *in* the
-/// variants that need it, so an operator-facing message can still name
-/// the right artefact without a per-stage enum to hang it on.
+/// Why bailiff couldn’t record an agent run.
 #[derive(Debug, Error)]
 pub enum WriteStageNoteError {
-    /// The repo-wide mutation lock could not be taken. A filesystem
-    /// problem, not contention — the lock waits.
+    /// Bailiff couldn’t lock the repository.
     #[error("locking bailiff's repo for mutation failed: {0}")]
     RepoLock(#[source] crate::bailiff_repo_guard::PlanGuardError),
-    /// The shared fetch→verify phase failed before any note was
-    /// written. See [`FetchVerifyError`] for the step-by-step matrix.
+    /// Bailiff couldn’t retrieve and verify the result.
     #[error(transparent)]
     FetchVerify(#[from] FetchVerifyError),
-    /// A note for this `(plan, stage)` already exists under
-    /// [`plan_notes_ref`]`(plan_id)` at `target_oid`. Bailiff does not
-    /// overwrite; the operator's recourse is to submit a fresh plan
-    /// (repeat attempts are the documented `v1` → `v2` migration).
+    /// The plan already has a note for this stage or attempt number. Its
+    /// contents are unchanged.
     #[error("{stage} already recorded for plan {plan_id} at target {target_oid}")]
     AlreadyRecorded {
         stage: AgentStage,
         plan_id: PlanId,
         target_oid: GitObjectId,
     },
-    /// Writing the note to bailiff's repo failed for any reason other
-    /// than the idempotency conflict. Usually a filesystem problem or
-    /// a cross-process race that slipped past the per-repo mutex (see
-    /// [`NotesRepo::write_note_if_absent`]'s docstring for the
-    /// residual race surface).
+    /// Git failed while writing the note.
     #[error("writing the {stage} note to bailiff's repo failed: {source}")]
     Write {
         stage: AgentStage,
@@ -453,13 +305,8 @@ mod stage_tests;
 #[cfg(test)]
 mod test_support;
 
-/// Property-based spec for the fetch→verify→attach contract that the
-/// three envelope-bearing write helpers share via `fetch_and_verify`.
-/// The example/edge-case tests in the sibling `*_tests` modules pin
-/// specific scenarios; this module asserts the same contract holds for
-/// *arbitrary* envelope payloads. Each case drives real git repos in
-/// tempdirs, so the proptest case counts are deliberately low — git
-/// fork/exec dominates the wall-clock.
+// Exercise each stage with arbitrary agent output. Each case runs Git in
+// temporary repositories, so we keep the case count small.
 #[cfg(test)]
 mod spec {
     use super::test_support::{
@@ -486,8 +333,7 @@ mod spec {
         prop::collection::vec(cap, 0..3)
     }
 
-    /// The *inputs* to an envelope; signing happens in the test body so
-    /// the signature binds the generated metadata.
+    // Generate the inputs first. Each test signs its own payload.
     #[derive(Debug, Clone)]
     struct Payload {
         stdout: Vec<u8>,
@@ -531,10 +377,8 @@ mod spec {
         )
     }
 
-    /// Write `envelope` into a fresh tempdir writ repo and return the
-    /// repo plus the `RunAgentCompleted` reply bailiff would have seen.
-    /// Mirrors `test_support::writ_repo_with_envelope` for a
-    /// caller-supplied envelope.
+    /// Store the result in a temporary writ repository and return the
+    /// matching broker reply.
     fn writ_repo_for(
         tmp: &TempDir,
         envelope: &SignedRunEnvelope,
@@ -558,9 +402,8 @@ mod spec {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(24))]
 
-        /// For any valid payload and any stage, a trusted-signer
-        /// write succeeds and the bailiff-side note reads back with
-        /// exactly the envelope fields writ signed.
+        // Every stage should preserve the verified result in its own note
+        // format.
         #[test]
         fn every_stage_round_trips_a_trusted_envelope(
             stage_index in 0usize..AgentStage::ALL.len(),
@@ -591,9 +434,7 @@ mod spec {
                 .read_note(&plan_notes_ref(plan_id), &returned_oid)
                 .expect("bailiff-side note must be readable at the returned OID");
 
-            // Decoded through the stage's own type: the three are
-            // distinct on purpose, so decoding an implement note as a
-            // `PlanNote` would succeed and prove nothing.
+            // Use each stage’s reader to check the bytes it expects.
             let (got_plan_id, got_purpose, got_oid, got_meta, got_sig) = match stage {
                 AgentStage::Submit => {
                     let n = PlanNote::from_canonical_bytes(&body).expect("body must decode");
@@ -615,11 +456,8 @@ mod spec {
             prop_assert_eq!(got_sig, envelope.signature.clone());
         }
 
-        /// The shared fetch-verify phase rejects a tampered or
-        /// untrusted envelope with the matching variant: metadata
-        /// divergence, signature divergence, or an unknown signer.
-        /// Driven through the submission stage as representative;
-        /// the phase is shared, so the stage is not the variable here.
+        // Check mismatched metadata, mismatched signatures and an untrusted
+        // signer separately.
         #[test]
         fn fetch_verify_rejects_tampered_or_untrusted_envelopes(payload in arb_payload(), fault in 0u8..3) {
             let tmp = TempDir::new().unwrap();
@@ -664,9 +502,7 @@ mod spec {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(16))]
 
-        /// **Every** stage's write is idempotent by error: the second
-        /// write for a plan id is refused rather than silently
-        /// overwriting the first.
+        // A duplicate write must identify the occupied slot.
         #[test]
         fn every_stage_write_is_idempotent_by_error(
             stage_index in 0usize..AgentStage::ALL.len(),

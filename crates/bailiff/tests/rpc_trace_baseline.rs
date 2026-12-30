@@ -1,27 +1,11 @@
-//! Recorded baselines of the writ RPCs each bailiff workflow emits.
+//! Run each workflow against a broker that records all its requests. Compare
+//! the exact sequence, including prompts, permissions and session IDs, with
+//! the fixtures in `tests/fixtures/rpc-traces/`. The stub uses fixed IDs to
+//! keep these comparisons reproducible.
 //!
-//! Each scenario drives a real workflow against a stub broker that
-//! records every [`ClientMessage`] it receives, and compares the
-//! sequence to a checked-in fixture under `tests/fixtures/rpc-traces/`.
-//! Set `UPDATE_RPC_TRACES=1` to rewrite the fixtures, and review the
-//! diff as part of the change that caused it.
-//!
-//! # What is pinned, and what is deliberately not
-//!
-//! Pinned: the *sequence* of messages, their variants, and every field
-//! bailiff chooses — prompt bytes (so prompt composition is covered),
-//! capability sets, `purpose`, `output_ref`, and which session id (if
-//! any) each `RunAgent` is bound to.
-//!
-//! Not pinned: anything the broker chooses. Session ids come from the
-//! stub's scripted reply and are fixed to a constant here, so the
-//! fixtures stay stable without post-hoc normalisation.
-//!
-//! The pre-RPC scenarios are as load-bearing as the happy paths: a
-//! refused gate must emit *zero* messages, which is the property that
-//! keeps a rejected workflow from burning a writ audit row, and the
-//! one most easily lost when three bespoke functions become one
-//! interpreter.
+//! An invalid action must produce an empty trace, so writ never opens a
+//! session for it. To update the fixtures after an intentional change, set
+//! `UPDATE_RPC_TRACES=1` and review the resulting diff.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
