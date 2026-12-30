@@ -7,8 +7,9 @@ use std::num::NonZeroUsize;
 
 // Start the timeout after VM startup, when we begin waiting for the guest's result.
 const RUN_AGENT_VM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
-// Poll the audit log for the result the guest uploads.
-const RUN_AGENT_VM_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+/// How often to check the audit log for the result that the guest uploads.
+pub(super) const RUN_AGENT_VM_POLL_INTERVAL: std::time::Duration =
+    std::time::Duration::from_millis(500);
 
 /// Maximum number of host and VM runs that can execute together by default.
 pub const DEFAULT_MAX_CONCURRENT_AGENT_RUNS: NonZeroUsize = NonZeroUsize::new(2).unwrap();

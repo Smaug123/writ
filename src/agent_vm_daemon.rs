@@ -68,6 +68,7 @@ use guest_command::{
 };
 
 mod run_outcome;
+pub(crate) use run_outcome::wait_for_agent_run_end;
 pub use run_outcome::{WaitForAgentRunOutcomeError, wait_for_agent_run_outcome};
 
 mod daemon_impl;

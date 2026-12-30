@@ -61,7 +61,9 @@ SESSION=$(writ open-session --label "fixing bug 42" --agent claude --model claud
 The broker records when you close the session and rejects new credential
 requests for it. You can close a session more than once. Closing it
 preserves its audit history and leaves existing tokens valid until
-they expire or are revoked.
+they expire or are revoked. If the session belongs to `writ agent run`,
+closing it also stops the VM. If the run is still waiting to start, this
+has no effect, so use `writ agent-vm stop` to cancel it.
 
 ```bash
 writ close-session "$SESSION"
@@ -206,6 +208,10 @@ writ agent run \
   --prompt "explain the failing test" \
   --warm devshell
 ```
+
+When the agent finishes, writd saves its output and stops the VM. If the agent
+staged a push, use `writ promote list` to find it and `writ promote show <id>`
+to review it.
 
 ### `writ agent verify --envelope <path>`
 

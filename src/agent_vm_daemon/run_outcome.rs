@@ -3,6 +3,7 @@
 //! log, which lets `RunAgent` read it without contacting the guest.
 
 use crate::agent_run::AgentRunId;
+use crate::core::SessionId;
 
 /// Why the daemon stopped waiting for a result.
 #[derive(Debug, thiserror::Error)]
@@ -41,4 +42,23 @@ pub async fn wait_for_agent_run_outcome(
         let remaining = deadline.saturating_duration_since(now);
         tokio::time::sleep(poll_interval.min(remaining)).await;
     }
+}
+
+/// Wait until the guest reports a result for `run_id` or somebody closes its
+/// session. There is no time limit, because a run can legitimately take hours.
+/// If it's stuck, the operator can stop it.
+pub(crate) async fn wait_for_agent_run_end(
+    audit: &crate::audit::AuditLog,
+    session_id: SessionId,
+    run_id: AgentRunId,
+    poll_interval: std::time::Duration,
+) -> Result<(), crate::audit::AuditError> {
+    while audit.get_agent_run_outcome(run_id)?.is_none()
+        && audit
+            .get_session(session_id)?
+            .is_some_and(|session| session.closed_at.is_none())
+    {
+        tokio::time::sleep(poll_interval).await;
+    }
+    Ok(())
 }

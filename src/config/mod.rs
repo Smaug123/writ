@@ -134,14 +134,15 @@ pub struct DaemonConfig {
     /// runs only. Keep existing logs at their original paths.
     #[serde(default)]
     pub agent_run_log_root: Option<PathBuf>,
-    /// Maximum number of agent runs that can execute at once, shared by `RunAgent`
-    /// and `StartAgentRun`. Must be positive. Defaults to
+    /// Maximum number of agent runs that can execute at once, shared by
+    /// `RunAgent` and `StartAgentRun`. Must be positive. Defaults to
     /// [`DEFAULT_MAX_CONCURRENT_AGENT_RUNS`](crate::server::DEFAULT_MAX_CONCURRENT_AGENT_RUNS).
     ///
-    /// For example, if the limit is two and you leave two VM sessions running, the
-    /// next run has to wait. Use `writ agent-vm list` to find the sessions and
-    /// `writ agent-vm stop <session-id>` to free a slot. At startup the daemon
-    /// tears down sessions from the previous process.
+    /// A run counts until its agent finishes and its VM has stopped. Further
+    /// runs wait in a queue. An agent that gets stuck keeps its place until you
+    /// stop it. Use `writ agent-vm list` to find the sessions and `writ
+    /// agent-vm stop <session-id>` to free a slot. At startup the daemon tears
+    /// down sessions from the previous process.
     #[serde(default)]
     pub max_concurrent_agent_runs: Option<std::num::NonZeroUsize>,
     /// How many extra runs the daemon can accept while all execution slots are
