@@ -26,9 +26,10 @@ use crate::core::RepoRef;
 use crate::crash_point::{CrashOutcome, CrashPlan, run_until_crash};
 use crate::fake_github::FakeGitHub;
 use crate::fake_origin::{FakeOrigin, NEW_BRANCH, ORIGIN_NAME, ORIGIN_OWNER};
+use crate::git_push_review::ReviewCode;
 use crate::signing::WritSigningKey;
 use crate::test_support::{broker_state, github_app, required_tool};
-use crate::vm_git::{GitBranchName, GitCloneRepo, VmGitPushMetadata};
+use crate::vm_git::{GitBranchName, GitCloneRepo, GitObjectId, VmGitPushMetadata};
 use crate::vm_git_bundle::{GitCredentialBoundary, GitSecretEnvVar};
 
 use crate::test_support::ED25519_SIGNING_PEM as SIGNING_PEM;
@@ -207,11 +208,42 @@ impl ApproveWorld {
         self.github.ref_history(self.branch()).len() - seeded
     }
 
+    /// Approve the push, having reviewed the one commit that it adds.
     pub(super) fn approve_message(&self) -> ClientMessage {
+        let code = ReviewCode::new(self.request_id, std::slice::from_ref(self.origin.tip()));
+        self.approve_message_with(Review::Reviewed(code))
+    }
+
+    fn approve_message_with(&self, review: Review) -> ClientMessage {
         ClientMessage::ApproveStagedPush {
             request_id: self.request_id,
             operator: OPERATOR.into(),
+            review,
         }
+    }
+
+    /// Ask what the push changes. Return the log, the commits that GitHub
+    /// already has and the review code.
+    async fn show_changes(&self) -> (String, Vec<GitObjectId>, ReviewCode) {
+        let msg = ClientMessage::ShowStagedPushChanges {
+            request_id: self.request_id,
+        };
+        match dispatch_message(msg, &self.state).await {
+            ServerMessage::StagedPushChanges {
+                log,
+                already_published,
+                code,
+                ..
+            } => (String::from_utf8(log).unwrap(), already_published, code),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The requests that could have changed something on GitHub.
+    fn writes(&self) -> Vec<crate::fake_github::RequestRecord> {
+        let mut requests = self.github.requests();
+        requests.retain(|r| r.method != "GET" && !r.path.ends_with("/access_tokens"));
+        requests
     }
 
     /// A fresh broker over the same durable stores — the "rebooted
@@ -1138,40 +1170,22 @@ async fn a_published_commit_is_committed_by_writ_and_credits_the_models_used() {
     );
 }
 
-/// Showing a push lists exactly the commits that approving it would publish.
-/// This is true both for updating a branch and for creating one. It changes
-/// nothing on GitHub, records a session in the audit log and closes it, and
-/// removes its temporary directory.
+/// Showing a push lists the commits that approving it would publish. This is true
+/// both for updating a branch and for creating one. It changes nothing on GitHub,
+/// records a session in the audit log and closes it, and removes its temporary
+/// directory.
 #[tokio::test]
 async fn the_changes_shown_are_what_approving_publishes() {
     for shape in PushShape::ALL {
         let world = ApproveWorld::start(shape).await;
-        let resp = dispatch_message(
-            ClientMessage::ShowStagedPushChanges {
-                request_id: world.request_id,
-            },
-            &world.state,
-        )
-        .await;
-        let ServerMessage::StagedPushChanges { log, .. } = resp else {
-            panic!("{shape:?}: {resp:?}");
-        };
-        let log = String::from_utf8(log).unwrap();
-        assert_eq!(log.matches("\ncommit ").count() + 1, 1, "{log}");
-        assert!(
-            log.starts_with(&format!("commit {}\n", world.origin.tip())),
-            "{log}"
-        );
+        let (log, already_published, code) = world.show_changes().await;
+        assert_eq!(shown_commits(&log), [world.origin.tip().as_str()]);
+        assert_eq!(already_published, []);
         assert!(log.contains("\n    feature\n"), "{log}");
         assert!(log.contains("\n-before\n+after\n"), "{log}");
         assert!(!log.contains("unchanged"), "{log}");
 
-        let writes: Vec<_> = world
-            .github
-            .requests()
-            .into_iter()
-            .filter(|r| r.method != "GET" && !r.path.ends_with("/access_tokens"))
-            .collect();
+        let writes = world.writes();
         assert!(writes.is_empty(), "showing must change nothing: {writes:?}");
         let mints = world.github.requests();
         let mints = mints.iter().filter(|r| r.path.ends_with("/access_tokens"));
@@ -1183,11 +1197,118 @@ async fn the_changes_shown_are_what_approving_publishes() {
             0,
         );
 
-        let resp = dispatch_message(world.approve_message(), &world.state).await;
+        let approve = world.approve_message_with(Review::Reviewed(code));
+        let resp = dispatch_message(approve, &world.state).await;
         assert!(
             matches!(resp, ServerMessage::StagedPushApproved { .. }),
             "showing must not get in the way of approving: {resp:?}",
         );
+    }
+}
+
+/// The IDs of the commits in the output of `git log`.
+fn shown_commits(log: &str) -> Vec<&str> {
+    log.lines()
+        .filter_map(|line| line.strip_prefix("commit "))
+        .collect()
+}
+
+/// An agent can start a new branch from any branch, not just the default one.
+/// The new branch then keeps the other branch's commits on GitHub, even after
+/// somebody deletes the other branch. So we show those commits too, and point
+/// out where they come from.
+///
+/// Approving works whether or not the other branch still exists, because the
+/// operator has seen its commits.
+#[tokio::test]
+async fn commits_from_another_branch_are_shown() {
+    for other_branch_is_deleted in [false, true] {
+        let world = ApproveWorld::start(PushShape::CreateBranch).await;
+        // `main` is just another branch here, and has a commit that `trunk`
+        // doesn't.
+        world.github.set_ref("trunk", world.origin.root().as_str());
+        world.github.set_default_branch("trunk");
+        let (from_main, tip) = (world.origin.prereq(), world.origin.tip());
+
+        let (log, already_published, code) = world.show_changes().await;
+        assert_eq!(shown_commits(&log), [from_main.as_str(), tip.as_str()]);
+        assert_eq!(already_published, std::slice::from_ref(from_main));
+
+        if other_branch_is_deleted {
+            world.github.delete_branch(EXISTING_BRANCH);
+        }
+        let approve = world.approve_message_with(Review::Reviewed(code));
+        let resp = dispatch_message(approve, &world.state).await;
+        assert!(
+            matches!(resp, ServerMessage::StagedPushApproved { .. }),
+            "{resp:?}"
+        );
+        assert_eq!(
+            world.github.commit_bodies().len(),
+            if other_branch_is_deleted { 2 } else { 1 },
+        );
+    }
+}
+
+/// Suppose somebody removes a commit from the default branch after the operator
+/// reviews a push, perhaps because it contains a password. The operator hasn't
+/// seen that commit, so approving the push must not bring it back.
+#[tokio::test]
+async fn a_push_that_would_restore_an_unseen_commit_is_not_published() {
+    let world = ApproveWorld::start(PushShape::CreateBranch).await;
+    let (log, _, code) = world.show_changes().await;
+    assert_eq!(shown_commits(&log), [world.origin.tip().as_str()]);
+
+    world
+        .github
+        .set_ref(EXISTING_BRANCH, world.origin.root().as_str());
+    let approve = world.approve_message_with(Review::Reviewed(code.clone()));
+    let resp = dispatch_message(approve, &world.state).await;
+    let ServerMessage::Error { message } = resp else {
+        panic!("{resp:?}");
+    };
+    assert!(message.contains("writ promote show"), "{message}");
+    assert_eq!(world.writes(), [], "nothing may reach GitHub");
+
+    // Now the operator can see the commit, and can still choose to publish it.
+    let (log, already_published, new_code) = world.show_changes().await;
+    assert_eq!(
+        shown_commits(&log),
+        [world.origin.prereq().as_str(), world.origin.tip().as_str()],
+    );
+    assert_eq!(already_published, []);
+    assert_ne!(new_code, code);
+    let approve = world.approve_message_with(Review::Reviewed(new_code));
+    let resp = dispatch_message(approve, &world.state).await;
+    assert!(
+        matches!(resp, ServerMessage::StagedPushApproved { .. }),
+        "{resp:?}"
+    );
+}
+
+/// The audit log says if the operator approved a push without reviewing it.
+#[tokio::test]
+async fn the_audit_log_records_a_skipped_review() {
+    for shape in PushShape::ALL {
+        for (skip, reason) in [
+            (false, "approved by alice"),
+            (true, "approved by alice without review"),
+        ] {
+            let world = ApproveWorld::start(shape).await;
+            let approve = if skip {
+                world.approve_message_with(Review::Skipped)
+            } else {
+                world.approve_message()
+            };
+            let resp = dispatch_message(approve, &world.state).await;
+            assert!(
+                matches!(resp, ServerMessage::StagedPushApproved { .. }),
+                "{resp:?}"
+            );
+            let audit = &world.state.audit;
+            let push = audit.get_git_push(world.request_id).unwrap().unwrap();
+            assert_eq!(push.resolution.unwrap().reason, reason);
+        }
     }
 }
 

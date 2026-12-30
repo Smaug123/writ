@@ -190,6 +190,15 @@ pub enum CommitError {
         expected: BranchState,
         actual: BranchState,
     },
+    /// The operator reviewed the commits that aren't on the default branch. Since
+    /// we checked the review, that branch has moved, or another branch has become
+    /// the default. This attempt did not create the new branch.
+    #[error(
+        "the default branch was {reviewed_against}, and somebody moved it or chose a \
+         different one while the push was being approved. The commits may not be the ones \
+         that you reviewed; publish refused"
+    )]
+    DefaultBranchChanged { reviewed_against: GitBranchName },
     /// The PATCH was issued and did not confirm. See [`UpdateRefError`].
     #[error(transparent)]
     UpdateRef(#[from] UpdateRefError),

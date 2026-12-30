@@ -2,7 +2,10 @@
 
 use std::io::Write;
 
+use crate::core::RequestId;
+use crate::git_push_review::ReviewCode;
 use crate::protocol::{AgentVmSessionInfo, StagedPushDetail, StagedPushSummary};
+use crate::vm_git::GitObjectId;
 
 /// List proposed pushes. A proposal to create a branch prints
 /// `expected_remote_head=<branch_creation>`.
@@ -42,6 +45,46 @@ pub fn write_staged_push_detail(
         None => writeln!(out, "audit_result=<none>")?,
     }
     Ok(())
+}
+
+/// Print the commits that a staged push adds to its branch, and the command that
+/// approves them.
+pub fn write_staged_push_changes(
+    out: &mut dyn Write,
+    request_id: RequestId,
+    log: &[u8],
+    already_published: &[GitObjectId],
+    code: &ReviewCode,
+) -> std::io::Result<()> {
+    writeln!(out)?;
+    if log.is_empty() {
+        writeln!(out, "This push doesn't add any commits.")?;
+    } else {
+        writeln!(
+            out,
+            "This push adds these commits to the branch. When you approve it, writ \
+             replaces their committer and adds a Co-Authored-By line for each model that \
+             worked on them."
+        )?;
+        writeln!(out)?;
+        write_untrusted_text(out, log)?;
+    }
+    if !already_published.is_empty() {
+        writeln!(out)?;
+        writeln!(
+            out,
+            "WARNING: some of these commits come from another branch on GitHub, and aren't \
+             on the default branch. If you approve this push, they stay on GitHub even if \
+             somebody deletes the other branch. writ leaves them unchanged if they are \
+             still on a branch when you approve. They are:"
+        )?;
+        for commit in already_published {
+            writeln!(out, "  {commit}")?;
+        }
+    }
+    writeln!(out)?;
+    writeln!(out, "To approve exactly these commits, run:")?;
+    writeln!(out, "  writ promote approve {request_id} --reviewed {code}")
 }
 
 /// Print text that a guest wrote, without letting it mislead the reader.
@@ -358,6 +401,31 @@ mod tests {
             }
         }
         text
+    }
+
+    /// The operator gets a warning exactly when some of the commits come from
+    /// another branch. The last line is always the command to run next.
+    #[test]
+    fn a_push_is_shown_with_the_command_that_approves_it() {
+        let push = RequestId::new();
+        let commit = GitObjectId::new("c".repeat(40)).unwrap();
+        let commits = std::slice::from_ref(&commit);
+        for (log, listed, published) in [
+            ("", &[][..], &[][..]),
+            ("commit c\n", commits, &[]),
+            ("commit c\n", commits, commits),
+        ] {
+            let code = ReviewCode::new(push, listed);
+            let mut out = Vec::new();
+            write_staged_push_changes(&mut out, push, log.as_bytes(), published, &code).unwrap();
+            let out = String::from_utf8(out).unwrap();
+            assert!(out.contains(log), "{out}");
+            assert_eq!(out.contains("doesn't add any commits"), log.is_empty());
+            assert_eq!(out.contains("WARNING"), !published.is_empty(), "{out}");
+            assert_eq!(out.contains(commit.as_str()), !published.is_empty());
+            let command = format!("\n  writ promote approve {push} --reviewed {code}\n");
+            assert!(out.ends_with(&command), "{out}");
+        }
     }
 
     proptest! {

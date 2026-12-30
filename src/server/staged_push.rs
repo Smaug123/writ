@@ -248,10 +248,16 @@ pub(super) async fn show_staged_push_changes<S: SecretStore + Send + Sync + 'sta
             tip: receipt.new_head(),
             bytes: &bytes,
         },
+        request_id,
     )
     .await
     {
-        Ok(log) => ServerMessage::StagedPushChanges { request_id, log },
+        Ok(changes) => ServerMessage::StagedPushChanges {
+            request_id,
+            log: changes.log,
+            already_published: changes.already_published,
+            code: changes.code,
+        },
         Err(err) => error(format!("could not show what the push changes: {err}")),
     }
 }
@@ -466,6 +472,7 @@ pub(super) async fn approve_staged_push<S: SecretStore + Send + Sync + 'static>(
     state: &Arc<BrokerState<S>>,
     request_id: RequestId,
     operator: String,
+    review: Review,
 ) -> ServerMessage {
     if let Some(resp) = validate_operator(&operator) {
         return resp;
@@ -502,6 +509,7 @@ pub(super) async fn approve_staged_push<S: SecretStore + Send + Sync + 'static>(
         attempt_id,
         request_id,
         &operator,
+        &review,
         approvable,
         entry,
         &promote_runtime,
@@ -759,6 +767,7 @@ async fn execute_started_attempt<S: SecretStore + Send + Sync + 'static>(
     attempt_id: ApproveAttemptId,
     request_id: RequestId,
     operator: &str,
+    review: &Review,
     approvable: ApprovablePush,
     entry: StagedEntry,
     promote_runtime: &PromoteRuntimeConfig,
@@ -909,6 +918,8 @@ async fn execute_started_attempt<S: SecretStore + Send + Sync + 'static>(
         &lease,
         &bundle_tip,
         &bundle_bytes,
+        request_id,
+        review,
         PublishAs {
             committer: &committer,
             signing_key: &publisher.signing_key,
@@ -991,8 +1002,8 @@ async fn execute_started_attempt<S: SecretStore + Send + Sync + 'static>(
     };
 
     // Phase 3 — the last-second lease recheck and the PATCH. The error
-    // type splits by proof: the `FinalLease*` variants fire before any
-    // PATCH is sent (the branch is provably untouched, so the attempt
+    // type splits by proof: the `FinalLease*` and `DefaultBranchChanged`
+    // variants fire before any PATCH is sent (the branch is provably untouched, so the attempt
     // resolves `Uncertain → Resolved(PrePatchFailure)` and the push
     // stays retryable / rejectable), while `UpdateRef` *is* the proof
     // that a ref update reached GitHub and did not confirm, so it
@@ -1004,7 +1015,11 @@ async fn execute_started_attempt<S: SecretStore + Send + Sync + 'static>(
             crate::crash_point::point("approve::patched").await;
             outcome
         }
-        Err(err @ (CommitError::FinalLeaseLookup(_) | CommitError::FinalLeaseMoved { .. })) => {
+        Err(
+            err @ (CommitError::FinalLeaseLookup(_)
+            | CommitError::FinalLeaseMoved { .. }
+            | CommitError::DefaultBranchChanged { .. }),
+        ) => {
             // `FinalLeaseLookup` can wrap unbounded GitHub/GHES body
             // bytes, same as the prepare-phase errors; cap both copies.
             let detail =
@@ -1046,7 +1061,10 @@ async fn execute_started_attempt<S: SecretStore + Send + Sync + 'static>(
     // INSERT by the same trigger.
     let new_app_tip = outcome.new_app_tip().clone();
     let completed_at = UnixMillis::now();
-    let reason = format!("approved by {operator}");
+    let reason = match review {
+        Review::Reviewed(_) => format!("approved by {operator}"),
+        Review::Skipped => format!("approved by {operator} without review"),
+    };
     let success_result = {
         let audit = Arc::clone(&state.audit);
         let new_app_tip = new_app_tip.clone();

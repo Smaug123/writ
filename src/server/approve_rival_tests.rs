@@ -248,3 +248,63 @@ async fn a_rival_creating_the_branch_first_is_never_overwritten() {
          (publish: {saw_publish}, failure: {saw_failure})",
     );
 }
+
+/// While a push that creates a branch is being approved, somebody removes a commit
+/// from the default branch, or makes a different branch the default. The commit is
+/// no longer on the default branch, and the operator hasn't seen it, so the push
+/// must not be published. If the new branch has already been created by then, it
+/// stays.
+#[tokio::test]
+async fn changing_the_default_branch_stops_a_reviewed_creation_until_it_is_published() {
+    let (_, names) = count_points(PushShape::CreateBranch).await;
+    let published = names
+        .iter()
+        .position(|name| *name == "approve::patched")
+        .expect("the point just after the branch is created");
+    assert!(published > 0);
+    let sweep = names.iter().enumerate();
+    for ((k, &name), rewind) in sweep.flat_map(|point| [(point, true), (point, false)]) {
+        let label = format!("k={k} ({name}), rewind={rewind}");
+        let world = ApproveWorld::start(PushShape::CreateBranch).await;
+        let (github, root) = (&world.github, world.origin.root().as_str());
+        github.set_ref("trunk", root);
+        let plan = if rewind {
+            CrashPlan::act_at(k, github.force_ref_setter("main", root))
+        } else {
+            CrashPlan::act_at(k, github.default_branch_setter("trunk"))
+        };
+        let approve = dispatch_message(world.approve_message(), &world.state);
+        let resp = run_until_crash(&plan, approve)
+            .await
+            .expect_completed("the rival mode never parks the handler");
+        assert!(plan.acted(), "the default branch must change at {label}");
+
+        if k >= published {
+            assert!(
+                matches!(resp, ServerMessage::StagedPushApproved { .. }),
+                "{label}: {resp:?}"
+            );
+            continue;
+        }
+        assert!(
+            matches!(resp, ServerMessage::Error { .. }),
+            "{label}: {resp:?}"
+        );
+        assert_eq!(world.github.ref_of(world.branch()), None, "{label}");
+        let audit = &world.state.audit;
+        let attempts = audit.approve_attempts_for_push(world.request_id).unwrap();
+        assert!(
+            matches!(
+                attempts[..],
+                [crate::audit::GitPushApproveAttemptEntry {
+                    state: GitPushApproveAttemptState::Resolved {
+                        outcome: GitPushApproveAttemptOutcome::PrePatchFailure { .. },
+                        ..
+                    },
+                    ..
+                }]
+            ),
+            "the operator can try again at {label}: {attempts:?}"
+        );
+    }
+}

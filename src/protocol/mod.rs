@@ -14,6 +14,7 @@ use crate::core::{
     AgentKind, CapabilityRequest, CapabilitySet, NotesRef, RequestId, SessionId, SshSignature,
     UnixMillis,
 };
+use crate::git_push_review::{Review, ReviewCode};
 use crate::vm_git::{AgentVmWorkspaceBootstrap, GitObjectId};
 
 pub mod framing;
@@ -134,8 +135,8 @@ pub enum ClientMessage {
     /// Look up a staged push by request ID. A missing entry returns
     /// [`ServerMessage::UnknownStagedPush`].
     ShowStagedPush { request_id: RequestId },
-    /// Ask for the commits and patches that would be published by approving a
-    /// staged push. The reply is [`ServerMessage::StagedPushChanges`], or
+    /// Ask for the commits and patches that a staged push would add to its
+    /// branch. The reply is [`ServerMessage::StagedPushChanges`], or
     /// [`ServerMessage::UnknownStagedPush`] if there is no such push.
     ///
     /// This is separate from [`ClientMessage::ShowStagedPush`] because the
@@ -160,9 +161,13 @@ pub enum ClientMessage {
     ///
     /// If GitHub may have received an update but the result is unknown, investigate
     /// before retrying. See [`Self::ReconcileStagedPush`].
+    ///
+    /// If `review` has a code from [`ServerMessage::StagedPushChanges`], this fails
+    /// unless the push still contains the same commits.
     ApproveStagedPush {
         request_id: RequestId,
         operator: String,
+        review: Review,
     },
     /// Report what an operator found on GitHub after an approval left the branch
     /// state uncertain. This applies when the broker could not confirm an update or
@@ -275,15 +280,21 @@ pub enum ServerMessage {
     /// Details of a staged push, including the size of the bundle and the
     /// associated audit record.
     StagedPush { push: StagedPushDetail },
-    /// The commits that a staged push adds, in the format of `git log --patch`.
-    /// The guest wrote this text and it can contain anything, including
-    /// terminal control codes. Clients must make it safe before displaying it.
-    ///
-    /// It is encoded as base64, because files don't have to be valid UTF-8.
+    /// The commits that a staged push adds to its branch. For a new branch, these
+    /// are the ones that aren't on the default branch.
     StagedPushChanges {
         request_id: RequestId,
+        /// The commits in the format of `git log --patch`. The guest wrote this
+        /// text and it can contain anything, including terminal control codes.
+        /// Clients must make it safe before displaying it.
+        ///
+        /// It is encoded as base64, because files don't have to be valid UTF-8.
         #[serde(with = "base64_bytes")]
         log: Vec<u8>,
+        /// Which of the commits are already on another branch on GitHub.
+        already_published: Vec<GitObjectId>,
+        /// Send this back in [`ClientMessage::ApproveStagedPush`].
+        code: ReviewCode,
     },
     /// The broker found no staging entry with this request ID.
     UnknownStagedPush { request_id: RequestId },
@@ -380,10 +391,17 @@ impl std::fmt::Debug for ServerMessage {
                 .field("pushes", pushes)
                 .finish(),
             // The log can be up to a megabyte, so only print its length.
-            Self::StagedPushChanges { request_id, log } => f
+            Self::StagedPushChanges {
+                request_id,
+                log,
+                already_published,
+                code,
+            } => f
                 .debug_struct("StagedPushChanges")
                 .field("request_id", request_id)
                 .field("log_bytes", &log.len())
+                .field("already_published", already_published)
+                .field("code", code)
                 .finish(),
             Self::StagedPush { push } => f.debug_struct("StagedPush").field("push", push).finish(),
             Self::UnknownStagedPush { request_id } => f

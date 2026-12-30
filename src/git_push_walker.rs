@@ -628,6 +628,28 @@ pub async fn plan_branch_creation_via_rev_list(
     })
 }
 
+/// List the commits that `bundle_tip` can reach and none of `baselines` can,
+/// parents first. The arguments have the same requirements as for
+/// [`plan_branch_creation_via_rev_list`], but `baselines` can be empty.
+pub async fn list_new_commits_via_rev_list(
+    bundle_tip: &GitObjectId,
+    baselines: &[GitObjectId],
+    staging_repo: &Path,
+    git_program: &Path,
+    step_timeout: Duration,
+    stdout_byte_cap: usize,
+) -> Result<Vec<GitObjectId>, FastForwardPlanError> {
+    let walk = RevListWalk {
+        bundle_tip,
+        baselines,
+        staging_repo,
+        git_program,
+        step_timeout,
+        stdout_byte_cap,
+    };
+    Ok(walk.new_commits().await?.0)
+}
+
 /// Ask Git what `bundle_tip` can reach that none of the baselines can. Both
 /// planners use this.
 struct RevListWalk<'a> {

@@ -289,6 +289,8 @@ async fn prepare_and_commit(
         repo,
         branch,
         bundle_tip,
+        RequestId::new(),
+        &Review::Skipped,
         sample_publish_as(),
         &[],
         attempt_id,
@@ -297,6 +299,17 @@ async fn prepare_and_commit(
     Ok(prepared
         .commit(&UncertainAttempt::for_test(attempt_id))
         .await)
+}
+
+/// A repository where the default branch is at `head` and there are no others.
+fn published_at(head: GitObjectId) -> ReplayBase {
+    ReplayBase::PublishedHeads {
+        heads: vec![head.clone()],
+        default: Some(DefaultBranch {
+            name: GitBranchName::new("main").unwrap(),
+            head,
+        }),
+    }
 }
 
 fn ref_response_body(branch: &str, sha: &GitObjectId) -> serde_json::Value {
@@ -669,6 +682,8 @@ async fn prepare_approve_uploads_every_new_object_but_never_patches() {
         &sample_repo().as_repo_ref().clone(),
         &GitBranchName::new("main").unwrap(),
         &child,
+        RequestId::new(),
+        &Review::Skipped,
         sample_publish_as(),
         &[],
         ApproveAttemptId::new(),
@@ -782,6 +797,8 @@ async fn prepare_approve_bounds_a_stalled_cat_file_traversal() {
             &sample_repo().as_repo_ref().clone(),
             &GitBranchName::new("main").unwrap(),
             &child,
+            RequestId::new(),
+            &Review::Skipped,
             sample_publish_as(),
             &[],
             ApproveAttemptId::new(),
@@ -863,6 +880,8 @@ async fn commit_rechecks_lease_and_refuses_when_branch_moved_after_prepare() {
         &sample_repo().as_repo_ref().clone(),
         &branch,
         &child,
+        RequestId::new(),
+        &Review::Skipped,
         sample_publish_as(),
         &[],
         attempt_id,
@@ -931,6 +950,8 @@ async fn commit_under_another_attempts_witness_panics() {
         &sample_repo().as_repo_ref().clone(),
         &GitBranchName::new("main").unwrap(),
         &child,
+        RequestId::new(),
+        &Review::Skipped,
         sample_publish_as(),
         &[],
         ApproveAttemptId::new(),
@@ -1287,10 +1308,7 @@ async fn ensure_private_dir_is_idempotent_and_tightens_mode() {
 #[tokio::test]
 async fn commit_refused_by_a_rival_creation_is_reported_as_an_unconfirmed_ref_write() {
     let (tmp, staging_path, parent, child) = build_real_staging_repo();
-    let staging = StagingRepo::from_path_for_test(
-        staging_path,
-        ReplayBase::PublishedHeads(vec![parent.clone()]),
-    );
+    let staging = StagingRepo::from_path_for_test(staging_path, published_at(parent.clone()));
     let runtime = runtime_pointed_at(tmp.path());
 
     let server = MockServer::start().await;
@@ -1361,8 +1379,7 @@ async fn commit_refused_by_a_rival_creation_is_reported_as_an_unconfirmed_ref_wr
 #[tokio::test]
 async fn creating_a_branch_at_a_published_commit_uploads_nothing_and_creates_the_ref() {
     let (tmp, staging_path, parent, child) = build_real_staging_repo();
-    let staging =
-        StagingRepo::from_path_for_test(staging_path, ReplayBase::PublishedHeads(vec![child]));
+    let staging = StagingRepo::from_path_for_test(staging_path, published_at(child));
     let runtime = runtime_pointed_at(tmp.path());
 
     let server = MockServer::start().await;
@@ -1422,7 +1439,10 @@ async fn a_head_the_clone_origin_lacks_fails_the_fetch() {
     let err = prepare_staging_repo(
         &runtime,
         ApproveAttemptId::new(),
-        ReplayBase::PublishedHeads(vec![origin.prereq().clone(), sample_object_id('c')]),
+        ReplayBase::PublishedHeads {
+            heads: vec![origin.prereq().clone(), sample_object_id('c')],
+            default: None,
+        },
         &sample_repo(),
         &sample_token(),
         &StagedBundle {
@@ -1440,7 +1460,8 @@ async fn a_head_the_clone_origin_lacks_fails_the_fetch() {
 }
 
 /// Branches are listed from the server where the new branch will be created. If
-/// several branches point to the same commit, it is only listed once.
+/// several branches point to the same commit, it is only listed once. The
+/// default branch might not exist.
 #[tokio::test]
 async fn a_new_branch_is_based_on_the_distinct_heads_the_api_lists() {
     let github = crate::fake_github::FakeGitHub::start("owner", "name", 999).await;
@@ -1448,14 +1469,26 @@ async fn a_new_branch_is_based_on_the_distinct_heads_the_api_lists() {
     for (name, head) in [("main", &b), ("release", &a), ("same-as-main", &b)] {
         github.set_ref(name, head.as_str());
     }
-    let base = published_heads(
-        &sample_client(github.uri()),
-        sample_repo().as_repo_ref(),
-        &GitBranchName::new("agent/topic").unwrap(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(base, ReplayBase::PublishedHeads(vec![a, b]));
+    for (default, default_head) in [("main", Some(&b)), ("release", Some(&a)), ("gone", None)] {
+        github.set_default_branch(default);
+        let base = published_heads(
+            &sample_client(github.uri()),
+            sample_repo().as_repo_ref(),
+            &GitBranchName::new("agent/topic").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            base,
+            ReplayBase::PublishedHeads {
+                heads: vec![a.clone(), b.clone()],
+                default: default_head.map(|head| DefaultBranch {
+                    name: GitBranchName::new(default).unwrap(),
+                    head: head.clone(),
+                }),
+            },
+        );
+    }
 }
 
 /// The bundle must contain exactly the commit and branch that the receipt
@@ -1480,10 +1513,7 @@ async fn prepare_refuses_a_bundle_that_does_not_advertise_the_receipts_tip() {
     .unwrap();
 
     let head = origin.prereq().clone();
-    for base in [
-        ReplayBase::ExpectedHead(head.clone()),
-        ReplayBase::PublishedHeads(vec![head]),
-    ] {
+    for base in [ReplayBase::ExpectedHead(head.clone()), published_at(head)] {
         for (branch, tip, advertised) in [
             (NEW_BRANCH, origin.tip(), true),
             // This commit is on GitHub and in the bundle, but isn't the
@@ -1600,11 +1630,10 @@ fn a_merge_that_undoes_changes_is_shown() {
             published.as_str(),
         ],
     );
-    let base = format!("{REPLAY_BASE_REF_PREFIX}{published}");
-    run_git(&git, &repo, &["update-ref", &base, published.as_str()]);
     let tip = rev_parse(&git, &repo, "HEAD");
 
-    let invocation = build_changes_log_invocation(&runtime_pointed_at(&repo), &repo, &tip);
+    let invocation =
+        build_changes_log_invocation(&runtime_pointed_at(&repo), &repo, &tip, &[published]);
     let args: Vec<&str> = invocation
         .args()
         .iter()

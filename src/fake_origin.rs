@@ -36,6 +36,7 @@ pub(crate) struct FakeOrigin {
     _tmp: tempfile::TempDir,
     base_url: String,
     server: tokio::task::JoinHandle<()>,
+    root: GitObjectId,
     prereq: GitObjectId,
     tip: GitObjectId,
     bundle: Vec<u8>,
@@ -59,11 +60,18 @@ impl FakeOrigin {
         let git = required_tool("git");
         let tmp = tempfile::tempdir().expect("fake origin tempdir");
 
-        // Work repo: base commit (the prerequisite — what "GitHub"
-        // already has) plus one feature commit (the staged push).
+        // Work repo: an empty root commit, the base commit (the prerequisite
+        // — what "GitHub" already has) and one feature commit (the staged
+        // push).
         let work = tmp.path().join("work");
         std::fs::create_dir(&work).expect("create work dir");
         run_git(&git, &work, &["init", "--quiet", "--initial-branch=main"]);
+        run_git(
+            &git,
+            &work,
+            &["commit", "--quiet", "--allow-empty", "-m", "root"],
+        );
+        let root = rev_parse(&git, &work, "HEAD");
         std::fs::create_dir(work.join("dir")).expect("create fixture dir");
         for (path, contents) in [
             ("top", "unchanged\n"),
@@ -158,6 +166,7 @@ impl FakeOrigin {
             _tmp: tmp,
             base_url,
             server,
+            root,
             prereq,
             tip,
             bundle,
@@ -171,6 +180,11 @@ impl FakeOrigin {
     /// origin answers `{base}/owner/name.git/...`.
     pub(crate) fn clone_base_url(&self) -> GitCloneBaseUrl {
         GitCloneBaseUrl::parse(&self.base_url).expect("local base url parses")
+    }
+
+    /// The parent of [`Self::prereq`]. It has no parent or files.
+    pub(crate) fn root(&self) -> &GitObjectId {
+        &self.root
     }
 
     /// The prerequisite commit — the staged receipt's

@@ -23,8 +23,8 @@ use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
 use writ::agent_run::{AgentPrompt, CorrelationId};
 use writ::cli::identity::{capture_operator_identity, resolve_reconcile_outcome};
 use writ::cli::output::{
-    write_agent_vm_sessions, write_staged_push_detail, write_staged_push_summaries,
-    write_untrusted_text,
+    write_agent_vm_sessions, write_staged_push_changes, write_staged_push_detail,
+    write_staged_push_summaries, write_untrusted_text,
 };
 use writ::cli::parse::{parse_agent_kind, parse_correlation_id};
 use writ::cli::workspace::{
@@ -34,6 +34,7 @@ use writ::cli::workspace::{
 use writ::core::{
     AgentKind, CapabilityRequest, GitHubAccess, GitHubRequest, RepoRef, RequestId, SessionId,
 };
+use writ::git_push_review::{Review, ReviewCode};
 use writ::protocol::{ClientMessage, RejectionReason, ServerMessage};
 use writ::vm_git::{AgentVmWorkspaceBootstrap, WorkspaceWarmMode};
 
@@ -97,9 +98,11 @@ enum PromoteCmd {
         #[arg(long)]
         session_id: Option<String>,
     },
-    /// Show where a staged push came from, and the commits and patches that you
-    /// would publish by approving it. This asks GitHub which commits it already
-    /// has.
+    /// Show where a staged push came from, and the commits and patches that it
+    /// adds to its branch. For a new branch, this shows every commit that isn't on
+    /// the default branch. It asks GitHub where the branches are.
+    ///
+    /// At the end, this prints the command that approves those commits.
     ///
     /// An agent wrote these commits. Invisible characters, and ones that could
     /// change how your terminal displays the text, are shown as codes such as
@@ -116,7 +119,22 @@ enum PromoteCmd {
     /// the push was staged with `--create-branch`. On success, this prints the
     /// new commit ID on GitHub. The broker records `$USER` as the operator, or
     /// `unknown` if it is unset.
-    Approve { request_id: String },
+    #[command(group(
+        ArgGroup::new("review")
+            .required(true)
+            .args(["reviewed", "without_review"])
+    ))]
+    Approve {
+        request_id: String,
+        /// The code that `writ promote show` printed. Nothing is published if the
+        /// push would now add different commits.
+        #[arg(long, value_name = "CODE")]
+        reviewed: Option<ReviewCode>,
+        /// Approve the push without checking that you have seen its commits. Use
+        /// this if the push is too large for `writ promote show`.
+        #[arg(long)]
+        without_review: bool,
+    },
     /// Record why you rejected the push and remove the staged files. The broker
     /// records `$USER` as the operator, or `unknown` if it is unset.
     Reject {
@@ -534,25 +552,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         PROMOTE_APPROVE_CALL_TIMEOUT,
                     )?;
                     match reply {
-                        ServerMessage::StagedPushChanges { log, .. } => {
+                        ServerMessage::StagedPushChanges {
+                            request_id,
+                            log,
+                            already_published,
+                            code,
+                        } => {
                             let mut out = std::io::stdout().lock();
-                            writeln!(out)?;
-                            if log.is_empty() {
-                                writeln!(
-                                    out,
-                                    "GitHub already has all of these commits, so approving \
-                                     this won't publish any new ones."
-                                )?;
-                                return Ok(());
-                            }
-                            writeln!(
-                                out,
-                                "These are the agent's commits. When you approve them, writ \
-                                 replaces the committer and adds a Co-Authored-By line for \
-                                 each model that worked on them."
+                            write_staged_push_changes(
+                                &mut out,
+                                request_id,
+                                &log,
+                                &already_published,
+                                &code,
                             )?;
-                            writeln!(out)?;
-                            write_untrusted_text(&mut out, &log)?;
                         }
                         ServerMessage::UnknownStagedPush { .. }
                         | ServerMessage::StagedPushAlreadyResolved { .. } => {
@@ -563,7 +576,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
-            PromoteCmd::Approve { request_id } => {
+            PromoteCmd::Approve {
+                request_id,
+                reviewed,
+                // The command line needs exactly one of these flags.
+                without_review: _,
+            } => {
                 let id: RequestId = request_id
                     .parse()
                     .map_err(|e| format!("invalid request ID: {e}"))?;
@@ -571,6 +589,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let msg = ClientMessage::ApproveStagedPush {
                     request_id: id,
                     operator,
+                    review: reviewed.map_or(Review::Skipped, Review::Reviewed),
                 };
                 // Use the promote-specific timeout: the broker's approve
                 // pipeline (mint → walk-and-sign → push → audit) can run
@@ -1574,29 +1593,37 @@ mod tests {
         assert!(debug.contains("<redacted>"), "{debug}");
     }
 
-    /// `writ promote approve <id>` parses into `PromoteCmd::Approve`
-    /// with the request id threaded verbatim. The variant is bare —
-    /// no flags, no reason, no per-resolution metadata — because the
-    /// wire shape (`ClientMessage::ApproveStagedPush`) is bare; a
-    /// surface that asked for more than the broker recorded would
-    /// silently discard operator input.
+    /// The operator must either give the code from `writ promote show` or say
+    /// that they are skipping the review. Giving neither or both is an error.
     #[test]
-    fn promote_approve_cli_parses_request_id() {
-        let args = Args::try_parse_from([
-            "writ",
-            "promote",
-            "approve",
-            "22222222-2222-2222-2222-222222222222",
-        ])
-        .unwrap();
-        match args.cmd {
-            Cmd::Promote {
-                action: PromoteCmd::Approve { request_id },
-            } => {
-                assert_eq!(request_id, "22222222-2222-2222-2222-222222222222");
-            }
-            _ => panic!("unexpected command"),
-        }
+    fn promote_approve_cli_needs_exactly_one_kind_of_review() {
+        let id = "22222222-2222-2222-2222-222222222222";
+        let code = "ab".repeat(32);
+        let parse = |flags: &[&str]| {
+            let args = ["writ", "promote", "approve", id];
+            let args = Args::try_parse_from(args.iter().chain(flags)).ok()?;
+            let Cmd::Promote {
+                action:
+                    PromoteCmd::Approve {
+                        request_id,
+                        reviewed,
+                        without_review,
+                    },
+            } = args.cmd
+            else {
+                panic!("unexpected command");
+            };
+            assert_eq!(request_id, id);
+            Some((reviewed.map(|code| code.to_string()), without_review))
+        };
+        assert_eq!(
+            parse(&["--reviewed", &code]),
+            Some((Some(code.clone()), false))
+        );
+        assert_eq!(parse(&["--without-review"]), Some((None, true)));
+        assert_eq!(parse(&[]), None);
+        assert_eq!(parse(&["--reviewed", &code, "--without-review"]), None);
+        assert_eq!(parse(&["--reviewed", &code[1..]]), None, "a truncated code");
     }
 
     /// `writ promote approve` with no positional argument must fail
@@ -1627,6 +1654,7 @@ mod tests {
             "promote",
             "approve",
             "33333333-3333-3333-3333-333333333333",
+            "--without-review",
             "--reason",
             "lgtm",
         ]) {

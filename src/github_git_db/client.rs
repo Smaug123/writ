@@ -13,12 +13,16 @@ impl GitDataClient {
         repo: &RepoRef,
         path: &str,
     ) -> reqwest::RequestBuilder {
-        let url = format!(
-            "{}/repos/{}/{}/{path}",
+        let mut url = format!(
+            "{}/repos/{}/{}",
             self.api_base.trim_end_matches('/'),
             repo.owner,
             repo.name,
         );
+        if !path.is_empty() {
+            url.push('/');
+            url.push_str(path);
+        }
         self.http
             .request(method, &url)
             .bearer_auth(&self.token)
@@ -155,6 +159,19 @@ impl GitDataClient {
             }
         }
         Ok(parsed.sha)
+    }
+
+    /// Return the name of the repository's default branch. The branch might not
+    /// exist, for example if the repository is empty.
+    pub async fn default_branch(&self, repo: &RepoRef) -> Result<String, GitDataError> {
+        let response = self
+            .request(reqwest::Method::GET, repo, "")
+            .timeout(self.small_call)
+            .send()
+            .await?;
+        let response = into_success(response).await?;
+        let parsed: GetRepoResponse = response.json().await?;
+        Ok(parsed.default_branch)
     }
 
     /// List every branch and the commit it points to. Return an error if there

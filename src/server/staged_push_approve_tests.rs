@@ -39,6 +39,7 @@ async fn approve_staged_push_mint_failure_resolves_attempt_as_pre_patch_failure(
         ClientMessage::ApproveStagedPush {
             request_id,
             operator: "alice".into(),
+            review: Review::Skipped,
         },
         &state,
     )
@@ -135,6 +136,7 @@ async fn approve_staged_push_with_prior_resolution_short_circuits() {
         ClientMessage::ApproveStagedPush {
             request_id,
             operator: "alice".into(),
+            review: Review::Skipped,
         },
         &state,
     )
@@ -188,6 +190,7 @@ async fn assert_carrier_audit_drift_refused(
         ClientMessage::ApproveStagedPush {
             request_id,
             operator: "alice".into(),
+            review: Review::Skipped,
         },
         &state,
     )
@@ -360,6 +363,7 @@ async fn approve_staged_push_run_approve_failure_resolves_as_pre_patch_failure()
         ClientMessage::ApproveStagedPush {
             request_id,
             operator: "alice".into(),
+            review: Review::Skipped,
         },
         &state,
     )
@@ -480,6 +484,7 @@ async fn approve_retry_is_not_blocked_by_crash_leftover_staging_dir() {
         ClientMessage::ApproveStagedPush {
             request_id,
             operator: "alice".into(),
+            review: Review::Skipped,
         },
         &state,
     )
@@ -548,6 +553,7 @@ async fn approve_staged_push_with_empty_operator_returns_error() {
         ClientMessage::ApproveStagedPush {
             request_id: RequestId::new(),
             operator: String::new(),
+            review: Review::Skipped,
         },
         &state,
     )
@@ -576,6 +582,7 @@ async fn approve_staged_push_with_oversize_operator_returns_error() {
         ClientMessage::ApproveStagedPush {
             request_id: RequestId::new(),
             operator: oversize,
+            review: Review::Skipped,
         },
         &state,
     )
@@ -604,6 +611,7 @@ async fn approve_staged_push_without_staging_store_returns_not_configured() {
         ClientMessage::ApproveStagedPush {
             request_id: RequestId::new(),
             operator: "alice".into(),
+            review: Review::Skipped,
         },
         &state,
     )
@@ -641,6 +649,7 @@ async fn approve_staged_push_without_promote_runtime_returns_not_configured() {
         ClientMessage::ApproveStagedPush {
             request_id,
             operator: "alice".into(),
+            review: Review::Skipped,
         },
         &state,
     )
@@ -696,6 +705,7 @@ async fn approve_staged_push_without_a_publisher_returns_not_configured() {
         ClientMessage::ApproveStagedPush {
             request_id: RequestId::new(),
             operator: "alice".into(),
+            review: Review::Skipped,
         },
         &state,
     )
@@ -724,6 +734,7 @@ async fn approve_staged_push_with_unknown_request_returns_unknown_staged_push() 
         ClientMessage::ApproveStagedPush {
             request_id: unknown,
             operator: "alice".into(),
+            review: Review::Skipped,
         },
         &state,
     )

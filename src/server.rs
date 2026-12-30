@@ -30,6 +30,7 @@ use crate::core::{
 use crate::core::{NotesRef, Sha256Hex};
 use crate::git_push_approve::{RunApproveError, StagedBundle, describe_push, prepare_approve};
 use crate::git_push_promote::{CommitError, PromoteRuntimeConfig};
+use crate::git_push_review::Review;
 use crate::git_push_staging::{GitPushStagingStore, StagedEntry, StagingError};
 use crate::git_push_trailers::{TrailerSource, co_authors};
 use crate::github::GitHubMinter;
@@ -476,7 +477,8 @@ pub async fn dispatch_message_with_agent_vm<S: SecretStore + Send + Sync + 'stat
         ClientMessage::ApproveStagedPush {
             request_id,
             operator,
-        } => staged_push::approve_staged_push(state, request_id, operator).await,
+            review,
+        } => staged_push::approve_staged_push(state, request_id, operator, review).await,
         ClientMessage::ReconcileStagedPush {
             request_id,
             operator,
