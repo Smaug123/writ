@@ -850,6 +850,8 @@
             pkgs.git
             pkgs.claude-code
             pkgs.codex
+            # Used by scripts/codex-review.sh.
+            pkgs.jq
           ];
         };
       }
