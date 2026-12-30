@@ -8,23 +8,18 @@ serde = { version = "1", features = ["derive"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 thiserror = "2"
 writ-core = { path = "../writ-core" }
-# Only the shared runtime bits need these; see the feature table below.
+# The host and guest both hash prompts or captured output.
 ring = { version = "0.17", optional = true }
-# Signalling an agent's whole process group at its deadline; see
-# `kill_at_deadline`.
+# The runner polls pipes and signals the agent’s process group on Unix.
 [target.'cfg(unix)'.dependencies]
 libc = { version = "0.2", optional = true }
 
 [features]
-# Feature names mirror the root `writ` crate so the moved module's `#[cfg(...)]`
-# attributes are unchanged. `vm-client` compiles the host/guest-shared runtime
-# bits — sha256 hashing (ring) and the agent process runner
-# (`writ_core::process_spawn`). `host` additionally compiles host-only helpers
-# (`AgentPrompt::summary`), so it implies `vm-client`.
+# Both host and guest builds need the process runner and SHA-256 support. The host
+# also uses AgentPrompt::summary for the audit log.
 host = ["vm-client"]
 vm-client = ["dep:ring", "dep:libc"]
-# Exposes the test-only `AgentPrompt::new` convenience constructor to downstream
-# test code (the root crate enables this as a dev-dependency feature).
+# Downstream tests can use AgentPrompt::new with known-good prompts.
 test-support = []
 
 [dev-dependencies]
