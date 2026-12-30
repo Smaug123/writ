@@ -562,6 +562,10 @@
           nix2containerPkgs.nix2container.buildImage {
             name = imageName;
             tag = "latest";
+            # Tell Nix which packages the image contains. Otherwise it treats them as
+            # missing. When a dev shell needs one of them, Nix deletes it and downloads
+            # it again, which breaks any program in the VM that is using it.
+            initializeNixDatabase = true;
             copyToRoot = [ guestRuntimeDirs guestRoot guestInitInstall ];
             arch = guestArchitecture guestSystem;
             perms = guestImagePerms;
