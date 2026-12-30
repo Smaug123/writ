@@ -215,7 +215,7 @@ start.
     "subnet_index_max": 252,
     "container": "container",
     "sudo": "sudo",
-    "pf_helper": "/abs/path/to/writ-agent-vm-pf-helper",
+    "pf_helper": "/usr/local/libexec/writ-agent-vm-pf-helper",
     "state_dir": "/abs/path/to/writ/agent-vm-state",
     "ipv6_mode": "ipv4_only_no_guest_ipv6",
     "image": "writ-agent-vm-guest:latest",
@@ -279,10 +279,23 @@ running under some other profile.
 
 Before that block does anything useful you need four things on disk:
 
-1. **`pf_helper`** — `writ-agent-vm-pf-helper` from `agent-infra`. The
-   daemon shells out to it via `sudo` to bring up PF anchors, so make
-   sure you have a sudoers entry (or are happy to type your password
-   each session). The helper loads each session's rules under a
+1. **`pf_helper`** — `writ-agent-vm-pf-helper`, which sets up the firewall
+   rules for each VM. The daemon runs it as root through `sudo`. To install
+   it, along with a sudo rule so that it doesn't need a password:
+   ```bash
+   cargo build --release
+   scripts/install-pf-helper.sh   # needs sudo
+   ```
+   The script puts the helper in `/usr/local/libexec`, where only root can
+   change it. Don't write a `NOPASSWD` rule for a copy in your home
+   directory or in `target/`. Any program running as you could overwrite
+   that copy and become root. Run the script again whenever you upgrade
+   writ.
+
+   If you already have a sudo rule for the helper, remove it. The script
+   only replaces the one in `/etc/sudoers.d/writ-pf-helper`.
+
+   The helper loads each session's rules under a
    bootstrap anchor that must already be in the main ruleset, and its
    *position* matters: PF consults the main ruleset top to bottom, a
    `quick` rule ends evaluation, and a filter anchor's rules run in place,
@@ -310,8 +323,9 @@ Before that block does anything useful you need four things on disk:
    including the session anchor. Such rules are common in local
    port-forwarding recipes; drop the `pass` and add an ordinary filter
    `pass` rule instead, then reload. You can ask for these three facts
-   without starting anything: `sudo writ-agent-vm-pf-helper preflight`
-   prints them as one JSON line and runs only `pfctl` status queries.
+   without starting anything:
+   `sudo /usr/local/libexec/writ-agent-vm-pf-helper preflight` prints them
+   as one JSON line and runs only `pfctl` status queries.
    Every install also reads the session anchor back after loading it
    and refuses the session unless the readback is exactly the intended
    ruleset (and, for the post-start IPv6 deny, unless the agent's bridge
