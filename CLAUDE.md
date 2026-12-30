@@ -34,6 +34,7 @@ nix build .#packages.x86_64-linux.default   # the separate Nix-build CI job
                                             # harnesses share; needs no Nix, so
                                             # it is the first CI step and the
                                             # cheapest gate to run locally
+./scripts/codex-review.test.sh              # tests for the Codex review script
 ```
 
 The `cargo doc` gate is load-bearing and easy to forget: `build`, `test`, and
@@ -50,8 +51,36 @@ whether a timeout fires. The default (one thread per core) is the right setting;
 if the machine is otherwise busy, run with *fewer*. See
 `docs/known-test-flakes.md`.
 
-After raising a PR, run `codex review --base main` to get a Codex review. It
-prints a great deal to stdout before the freeform review text at the end.
+### Codex reviews
+
+Every change to `main` needs a Codex review, and CI fails a pull request that doesn't
+have one. Once you've committed and the gates above pass, run this before pushing:
+
+```sh
+./scripts/codex-review.sh run     # takes several minutes
+```
+
+It reviews the commits on your branch that aren't on `main`, prints the findings, and
+pushes the result to `refs/reviews/<branch>/<n>` on GitHub. Don't run `codex review`
+directly, because CI won't know about it.
+
+- Don't touch the checkout while the review is running. Codex reads the working tree,
+  so the script discards the result if anything has changed.
+- If you change the branch, review it again. You don't usually need to after a rebase
+  without conflicts. Run `./scripts/codex-review.sh check` to find out whether the
+  current commit has been reviewed.
+- CI only checks that a review happened. It passes even if the review found problems.
+  Fix the findings you agree with and review again. If you disagree with one, explain
+  why in the pull request.
+- If each review keeps finding real bugs, or bugs in the previous fix, stop and think.
+  The approach may be wrong, or a property test might find all of them at once.
+- Codex's content filter sometimes cuts a review off. The script then exits with
+  status 3. Try once more, and if it happens again, tell the user. If they agree to go
+  ahead without a review, run `./scripts/codex-review.sh waive --reason "..."`. Never do
+  that just because the review is slow or because you don't like its findings.
+
+If your pull request is stacked on another one, wait for the parent to merge before
+reviewing it. The script always compares with `main`.
 
 ## Feature flags (a common footgun)
 
