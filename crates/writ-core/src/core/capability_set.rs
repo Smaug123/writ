@@ -1,33 +1,20 @@
-//! Wire-level vocabulary for what writ permits an agent to do during
-//! a `run-agent` invocation. Bailiff picks the set when launching an
-//! agent; writ enforces each variant through the existing `policy::*`
-//! oracle. See `docs/plans/2026-05-14-bailiff-split.md`.
-//!
-//! Closed enum: a new variant requires both daemons to know it. v1
-//! variants intentionally start narrow — there is no plumbing yet to
-//! exercise them — so the wire surface is small enough to reshape
-//! before any consumer locks in.
+//! Bailiff chooses the permissions for an agent run when it asks Writ to launch the
+//! agent.
 
 use super::RepoRef;
 use serde::{Deserialize, Serialize};
 
-/// Authority granted to a single agent run.
-///
-/// Internally tagged on `kind` rather than externally tagged so the
-/// JSON shape stays flat — every variant is a single object with
-/// `kind` plus its own fields. `deny_unknown_fields` catches typos
-/// on the wire instead of silently dropping them and proceeding with
-/// a defaulted value.
+/// What one agent run may do in its workspace. The JSON object contains a `kind`
+/// and a `repo`, for example `{"kind":"workspace_read","repo":"WoofWare/writ"}`.
+/// Unknown kinds and extra fields are rejected.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CapabilitySet {
-    /// Read-only access to a workspace repo. Used for plan-stage and
-    /// review-stage agents under today's workflow vocabulary.
+    /// Read a workspace repository, for example to review a change.
     WorkspaceRead { repo: RepoRef },
-    /// Read + branch-write access to a workspace repo. Writes still
-    /// flow through writ's git-push staging on commit; the branch
-    /// name and base SHA are part of the *request* the agent makes,
-    /// not part of the capability set. Used for execute-stage agents.
+    /// Read the repository and propose branch updates. The agent supplies the
+    /// branch and base commit in each push request. Updates still go through Writ's
+    /// staging and review process.
     WorkspaceWrite { repo: RepoRef },
 }
 

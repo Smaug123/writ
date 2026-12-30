@@ -1,20 +1,12 @@
-//! `writ-core`: the foundation of writ, with no dependency on the rest of the
-//! workspace.
+//! The types and utilities shared by Writ's broker, agent clients and tools.
 //!
-//! Pure data types (`core`), shared low-level helpers (`bearer`, `git_env`,
-//! `process_spawn`), and operator telemetry (`telemetry`). These modules
-//! have no dependencies on the rest of writ, so they live in their own
-//! crate: editing the application layers no longer recompiles them, and
-//! they build in parallel with the bulk of the dependency tree.
+//! Start with [`core`] for sessions, capability requests and the grants they
+//! produce. [`byte_size`] and [`path_shape`] help check configuration before use.
+//! To run Git in a repository that Writ manages, configure the command with
+//! [`git_env::apply_clean_git_config`] before passing it to [`process_spawn`].
 //!
-//! Being the crate everything else depends on also makes this the right home
-//! for anything that must have exactly one definition across the workspace —
-//! `git_env`'s hardened Git recipe and `process_spawn`'s transient-refusal
-//! classification are both here because a copy in a crate the others cannot
-//! reach is a copy that will drift.
-//!
-//! The parent `writ` crate re-exports these modules, so `crate::core`,
-//! `crate::telemetry`, etc. continue to resolve unchanged.
+//! [`telemetry`] writes operational diagnostics. The broker keeps the record of
+//! grants and proxy decisions separately in its audit log.
 
 pub mod bearer;
 pub mod byte_size;

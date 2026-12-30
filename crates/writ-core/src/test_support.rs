@@ -1,26 +1,18 @@
-//! Test scaffolding every crate's tests may need and none should re-type:
-//! finding a tool on `PATH`, quoting for a shell script, and writing the
-//! executable stand-ins tests put on `PATH` in place of `git`, `container`
-//! and friends. Compiled only under `cfg(test)` or the `test-support`
-//! feature, which downstream crates enable as a dev-dependency; nothing here
-//! reaches a production build. The root crate's `test_support` re-exports it.
+//! Find tools and create executable scripts for tests. Downstream crates can enable
+//! the `test-support` feature on their development dependency.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-/// The first executable regular file named `name` on the test runner's `PATH`,
-/// or `None` so a test can skip when the tool is absent (CI has every tool the
-/// suite uses; a developer machine may not).
-///
-/// The returned path is the caller-visible spelling, never canonicalised: the
-/// basename must survive into `argv[0]` after `execve`, because on Nix
-/// coreutils is a multi-call binary dispatched by `basename(argv[0])` and bash
-/// changes behaviour when invoked through its `sh` symlink. Relative `PATH`
-/// entries are resolved against the current directory so the result is usable
-/// from any working directory the test later switches to.
+/// Find the first executable regular file named `name` on `PATH`. Returns `None`
+/// when the tool is unavailable. The path is absolute, so a test can change working
+/// directories before running it.
 pub fn find_in_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path).find_map(|dir| {
+        // Preserve the name used to invoke the tool. For example, Bash behaves
+        // differently through its sh symlink, and Nix coreutils chooses a command
+        // by argv[0].
         let candidate = if dir.is_absolute() {
             dir.join(name)
         } else {
@@ -31,7 +23,8 @@ pub fn find_in_path(name: &str) -> Option<PathBuf> {
     })
 }
 
-/// [`find_in_path`] for a tool the test cannot do without.
+/// Find `name` on `PATH`. Panics if the tool is missing. Use [`find_in_path`] when
+/// a test can skip the tool.
 pub fn required_tool(name: &str) -> PathBuf {
     find_in_path(name).unwrap_or_else(|| {
         panic!(
@@ -41,9 +34,8 @@ pub fn required_tool(name: &str) -> PathBuf {
     })
 }
 
-/// The first of `names` that [`find_in_path`] resolves. For tools with more
-/// than one spelling, such as a shell that is `bash` on a Nix stdenv and `sh`
-/// elsewhere.
+/// Try the given tool names in order, for example `bash` followed by `sh`. Panics
+/// if none can be found on `PATH`.
 pub fn required_tool_any(names: &[&str]) -> PathBuf {
     names
         .iter()
@@ -56,20 +48,20 @@ pub fn required_tool_any(names: &[&str]) -> PathBuf {
         })
 }
 
-/// `value` as a single-quoted POSIX shell word: safe to splice into a script
-/// body whatever it contains.
+/// Quote `value` as one POSIX shell word, including any embedded single quotes.
 pub fn shell_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-/// [`shell_single_quote`] over a path's display form.
+/// Quote the path's display text as one shell word. Non-UTF-8 bytes may be
+/// replaced.
 pub fn shell_quote_path(path: &Path) -> String {
     shell_single_quote(&path.display().to_string())
 }
 
-/// Write `body` to `dir/name` and make it executable (mode `0o755`). The
-/// usual way a test stands in a shell script for `git`, `container`, `pfctl`
-/// or another tool the code under test would otherwise spawn.
+/// Write an executable script to `dir/name` and return its path. A test can put
+/// this directory first on `PATH` to supply its own version of a tool such as
+/// `git`. Panics if the script cannot be written or made executable.
 pub fn write_executable_script(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
     std::fs::write(&path, body).expect("write test script");

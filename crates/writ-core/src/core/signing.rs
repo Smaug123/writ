@@ -1,28 +1,15 @@
-//! Wire-level newtypes for writ-side signing artefacts: an SSH detached
-//! signature and the public-key fingerprint that identifies which writ
-//! signing key produced it.
-//!
-//! Bailiff resolves the fingerprint to a public key via a config-driven
-//! SSH allowed-signers file (the same trust-anchor shape Git uses for
-//! commit-signature verification) and then validates the signature
-//! against the canonical bytes of `SignedRunMetadata`.
-//!
-//! Validation here is intentionally narrow — enough to reject obvious
-//! misuse at the wire (empty payloads, NUL bytes, missing format
-//! markers), not cryptographic correctness. The authoritative gate is
-//! `ssh-keygen -Y verify` against the allowed-signers file.
+//! The SSH signature on an agent run and the fingerprint identifying the signing
+//! key. Parsing checks the text format only. Bailiff verifies the signature on the
+//! canonical run metadata using its configured allowed signers.
 
 const FINGERPRINT_PREFIX: &str = "SHA256:";
 const SIGNATURE_BEGIN_MARKER: &str = "-----BEGIN SSH SIGNATURE-----";
 const SIGNATURE_END_MARKER: &str = "-----END SSH SIGNATURE-----";
 
 crate::validated_string! {
-    /// An SSH public-key fingerprint in the format `ssh-keygen -lf` and
-    /// the OpenSSH allowed-signers file use, e.g.
-    /// `SHA256:abc123def...`. The base64-ish suffix is treated as opaque
-    /// at v1; only the `SHA256:` prefix and "non-empty, no whitespace, no
-    /// NUL" rules are enforced. Bailiff's keyring resolution is what
-    /// turns the fingerprint into a public key for verification.
+    /// An SSH public key fingerprint as printed by `ssh-keygen -lf`. The text must
+    /// start with `SHA256:`, contain a nonempty suffix and have no whitespace or
+    /// NUL bytes. Parsing leaves the suffix as supplied.
     #[derive(Ord, PartialOrd)]
     pub struct SshKeyFingerprint;
     error = SshKeyFingerprintError;
@@ -49,6 +36,7 @@ fn validate_fingerprint(s: &str) -> Result<(), SshKeyFingerprintError> {
     Ok(())
 }
 
+/// Why the fingerprint text was rejected.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum SshKeyFingerprintError {
     #[error("ssh key fingerprint must not be empty")]
@@ -64,10 +52,9 @@ pub enum SshKeyFingerprintError {
 }
 
 crate::validated_string! {
-    /// A PEM-armoured SSH detached signature, as emitted by `ssh-keygen -Y
-    /// sign`. v1 validation checks the framing markers and that the body
-    /// is non-empty; full cryptographic verification is deferred to
-    /// `ssh-keygen -Y verify` at the bailiff boundary.
+    /// A detached signature as emitted by `ssh-keygen -Y sign`. Parsing requires
+    /// the SSH signature markers and a nonblank body, and rejects NUL bytes. The
+    /// caller still needs to verify the signature against the signed data.
     pub struct SshSignature;
     error = SshSignatureError;
     constructor = try_new;
@@ -88,16 +75,15 @@ fn validate_signature(s: &str) -> Result<(), SshSignatureError> {
     let body = after_begin
         .strip_suffix(SIGNATURE_END_MARKER)
         .ok_or(SshSignatureError::MissingEndMarker)?;
-    // The two markers alone — with no signature bytes between them
-    // — would pass a naive `starts_with` + `ends_with` pair, then
-    // hand bailiff a payload `ssh-keygen -Y verify` is guaranteed
-    // to reject. Catch it here so the verifier never sees it.
+    // The markers alone would pass both boundary checks. Require content between
+    // them.
     if body.trim().is_empty() {
         return Err(SshSignatureError::EmptyBody);
     }
     Ok(())
 }
 
+/// Which part of the signature text is missing or invalid.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum SshSignatureError {
     #[error("ssh signature must not be empty")]

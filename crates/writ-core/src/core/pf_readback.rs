@@ -1,20 +1,10 @@
-//! A session anchor as `pfctl -a <anchor> -sr` prints it back.
+//! Check which session rules PF actually loaded. Compare [`parse_pf_readback`] on
+//! the output of `pfctl -sr` with [`PfRuleset::readback_rules`] for the intended
+//! rules.
 //!
-//! [`render_pf`](super::render_pf) produces the text the helper *loads*; PF
-//! normalises it on the way in, so what `pfctl -sr` prints afterwards is a
-//! different text: the `$broker_ports` macro is expanded into one `pass` rule
-//! per port with `port = N`, and pfctl appends the `flags S/SA` default that
-//! `keep state` on TCP implies. The privileged helper proves the loaded anchor
-//! is exactly the intended one by parsing that readback into
-//! [`PfReadbackRule`]s and comparing them for equality with
-//! [`PfRuleset::readback_rules`], so both directions of the readback grammar
-//! live here, next to the ruleset type, where they cannot drift apart.
-//!
-//! The grammar is exact: a line parses only if it is byte-for-byte what
-//! [`render_pf_readback`] would print for the parsed rule. Anything else,
-//! including an extra space or a rule shape this module does not render, is a
-//! parse error, and the helper treats an unparseable readback as a failed
-//! install rather than guessing what PF loaded.
+//! PF expands the port list into one rule per port and adds the default TCP flags.
+//! The printed rules can therefore differ from the text supplied to `pfctl`. An
+//! unexpected rule or spelling causes the check to fail.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -25,16 +15,16 @@ use super::agent_vm::{
 /// One rule of a session anchor, as `pfctl -sr` prints it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PfReadbackRule {
-    /// `pass in quick [on <interface>] <af> proto tcp from <source> to <destination> port = <port> flags S/SA keep state`
+    /// Allow TCP to one broker port, optionally on a particular interface.
     Allow {
         interface: Option<PfInterface>,
         source: PfCidr,
         destination: PfHost,
         port: BrokerPort,
     },
-    /// `block return in quick <af> from <source> to any label "<label>"`
+    /// Block traffic from a subnet and count matches under the given label.
     Deny { source: PfCidr, label: String },
-    /// `block return in quick on <interface> <af> all label "<label>"`
+    /// Block traffic of one address family on the specified interface.
     InterfaceDeny {
         interface: PfInterface,
         family: IpFamily,
@@ -52,8 +42,9 @@ pub enum PfReadbackParseError {
 }
 
 impl PfRuleset {
-    /// The rules `pfctl -sr` prints once this ruleset is loaded, in load
-    /// order, with each allow expanded into one rule per broker port.
+    /// The rules to expect from `pfctl -sr` after loading this ruleset. Each allow
+    /// rule expands to one entry per broker port. Order matters when comparing
+    /// against [`parse_pf_readback`].
     pub fn readback_rules(&self) -> Vec<PfReadbackRule> {
         let mut rules = Vec::new();
         for rule in self.rules() {
@@ -251,15 +242,15 @@ fn parse_label(text: &str) -> Option<String> {
     is_valid_label(label).then(|| label.to_string())
 }
 
-/// The labels this grammar can round-trip: printable ASCII, no `"`.
+/// Check that the label contains only printable ASCII and no double quotes.
 pub fn is_valid_label(label: &str) -> bool {
     label
         .bytes()
         .all(|b| (0x20..0x7f).contains(&b) && b != b'"')
 }
 
-/// Render rules exactly as `pfctl -sr` prints them: one per line, each
-/// newline-terminated, nothing else.
+/// Format rules as `pfctl -sr` prints them, with a newline after each one. For the
+/// text to load into PF, use [`super::render_pf`].
 pub fn render_pf_readback(rules: &[PfReadbackRule]) -> String {
     let mut out = String::new();
     for rule in rules {
@@ -269,11 +260,9 @@ pub fn render_pf_readback(rules: &[PfReadbackRule]) -> String {
     out
 }
 
-/// Parse a `pfctl -a <anchor> -sr` dump. Accepts exactly the strings
-/// [`render_pf_readback`] produces: every line must be one rule as pfctl
-/// prints it, and the text ends with the last rule's newline (an empty dump is
-/// the empty rule list). A rule this module does not render, or any other
-/// spelling of one it does, is an error naming the line.
+/// Read a session anchor from `pfctl -a <anchor> -sr`. Each line must match the
+/// spelling and spacing PF uses and end with a newline. An empty string yields an
+/// empty rule list. On error, the diagnostic identifies the offending line.
 pub fn parse_pf_readback(text: &str) -> Result<Vec<PfReadbackRule>, PfReadbackParseError> {
     let mut rules = Vec::new();
     let mut rest = text;

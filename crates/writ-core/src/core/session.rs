@@ -3,40 +3,38 @@ use std::str::FromStr;
 use super::{SessionId, UnixMillis};
 use serde::{Deserialize, Serialize};
 
-/// Coarse identity selected for the agent runtime behind a session.
-///
-/// This is deliberately separate from `agent_model`: the model string is
-/// free-form audit metadata, while `AgentKind` is the closed value the broker
-/// treats as the session identity for authority-bearing configuration such as
-/// GitHub App selection. The broker does not authenticate that the caller is
-/// actually Claude or Codex; the socket/VM boundary is responsible for that.
-///
-/// If you add a variant, add a matching audit migration: schema v4 has a
-/// SQLite CHECK constraint enumerating the accepted wire strings.
+/// Which runtime the client selected for this session. The broker uses this choice
+/// when selecting a GitHub App. The socket or VM boundary must establish the
+/// caller's identity separately.
 #[derive(Copy, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentKind {
+    // Adding a runtime also requires an audit migration because SQLite lists the
+    // accepted names in a CHECK constraint.
     Claude,
     Codex,
 }
 
-/// A persistent record of one agent session. The session ID is broker-issued;
-/// `agent_kind` is the session-level classification used for authority
-/// selection and is normally supplied by the client at session open. The
-/// free-form client fields (`label`, `agent_model`) are informational only and
-/// carry no semantic weight in policy decisions.
+/// The broker's record of an agent conversation. The label and model describe the
+/// session for reviewers and have no effect on policy.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SessionRecord {
+    /// ID assigned by the broker when the session opened.
     pub session_id: SessionId,
     pub label: Option<String>,
+    /// Runtime selected at session open, if supplied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_kind: Option<AgentKind>,
+    /// Free-form model name reported by the client.
     pub agent_model: Option<String>,
     pub opened_at: UnixMillis,
+    /// When the broker stopped accepting new requests, or `None` for an open
+    /// session.
     pub closed_at: Option<UnixMillis>,
 }
 
 impl AgentKind {
+    /// Lowercase name used in messages and audit records.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Claude => "claude",
@@ -51,6 +49,7 @@ impl std::fmt::Display for AgentKind {
     }
 }
 
+/// The supplied name did not match a supported runtime.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 #[error("unknown agent kind {0:?}; expected claude or codex")]
 pub struct AgentKindParseError(String);

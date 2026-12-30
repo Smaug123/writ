@@ -1,20 +1,11 @@
-//! A packet-decision model over a session anchor, as an oracle for the two
-//! shapes [`session_firewall_pf_ruleset`] and [`session_attached_pf_ruleset`]
-//! build.
+//! Test how a session's firewall rules would handle a packet. The first matching
+//! `quick` rule decides. If none matches, later rules outside the session anchor
+//! decide.
 //!
-//! PF evaluates `quick` rules first-match-wins, and a packet no rule of the
-//! anchor matches is left to whatever follows the anchor in the main ruleset.
-//! [`decide`] is that evaluation over the inert [`PfRule`] list, so the
-//! properties below can state what each anchor does to *every* packet rather
-//! than what its text looks like: the attached anchor passes exactly the
-//! intended broker tuple on a resolved interface and blocks everything else
-//! there, whatever the source, and decides nothing on any other interface; the
-//! bootstrap anchor passes the tuple and blocks the rest of the session
-//! subnet's traffic wherever it arrives, and leaves an out-of-subnet source
-//! undecided, which is why it is replaced. This is a model of PF's matching,
-//! not PF; `tests/pf_readback_real_pfctl.rs` is where the real pfctl checks
-//! the rule text, and the lifecycle proof is where the loaded anchor is
-//! exercised.
+//! Before the VM starts, matching depends on the source subnet. Once an IPv4-only
+//! VM has interfaces, its rules must decide every packet arriving on those
+//! interfaces and leave all other interfaces alone. Tests against `pfctl`
+//! separately check the rendering of the rules.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -110,8 +101,8 @@ fn rule_matches(rule: &PfRule, broker_ports: &BrokerPorts, packet: &Packet) -> b
     }
 }
 
-/// First-match-wins over `quick` rules; `None` when the anchor does not
-/// decide the packet.
+/// Return the decision of the first matching rule, or `None` when the anchor leaves
+/// the packet for later rules.
 fn decide(ruleset: &PfRuleset, packet: &Packet) -> Option<Verdict> {
     ruleset
         .rules()
@@ -123,8 +114,7 @@ fn decide(ruleset: &PfRuleset, packet: &Packet) -> Option<Verdict> {
         })
 }
 
-/// The one tuple a session may use: TCP from inside the subnet to the broker
-/// host on a broker port.
+/// Check for TCP from the VM's subnet to a broker port on the broker host.
 fn intended(source: PfCidr, broker: PfHost, broker_ports: &BrokerPorts, packet: &Packet) -> bool {
     let to_broker_port = match packet.transport {
         Transport::Tcp { destination_port } => broker_ports

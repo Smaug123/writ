@@ -1,12 +1,7 @@
-//! Pure data model for the future Apple-container agent VM isolation layer.
-//!
-//! This module deliberately does not call `container`, `pfctl`, or any
-//! privileged helper. It describes the session network and the PF rules we
-//! intend to install; an imperative edge can interpret those descriptions
-//! later.
-//!
-//! The privileged edge in `agent_vm_firewall` validates broker-owned session
-//! networks before interpreting these descriptions as `pfctl` operations.
+//! Plan an agent VM's network and firewall rules before installing them on the
+//! host. Use [`AgentNetworkPool`] to check that the session subnets belong to the
+//! broker. The ruleset builders describe what to load. The privileged helper runs
+//! `pfctl`.
 
 use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -16,109 +11,97 @@ use super::SessionId;
 const AGENT_IPV4_PREFIX: u8 = 24;
 const AGENT_IPV6_PREFIX: u8 = 64;
 
+/// An IPv4 subnet, such as `10.1.2.0/24`. The address must identify the network
+/// itself.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct Ipv4Cidr {
     network: Ipv4Addr,
     prefix: u8,
 }
 
+/// An IPv6 subnet, such as `fd00:1::/64`. The address must identify the network
+/// itself.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct Ipv6Cidr {
     network: Ipv6Addr,
     prefix: u8,
 }
 
-/// A broker listener port that is stable and unprivileged.
-///
-/// The privileged helper should later narrow this through a configured local
-/// range before installing PF rules; this type only excludes port 0 and
-/// privileged ports.
+/// A broker listener port from 1024 to 65535. Use
+/// [`BrokerPortRange::require_contains`] to check the host's configured limits as
+/// well.
 #[derive(Copy, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct BrokerPort(u16);
 
+/// One or more broker ports, sorted and deduplicated.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BrokerPorts(Vec<BrokerPort>);
 
-/// Configured local port range that the privileged helper may expose as broker
-/// listeners to agent VMs.
+/// The inclusive range of listener ports that this host allows an agent VM to
+/// reach.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct BrokerPortRange {
     min: BrokerPort,
     max: BrokerPort,
 }
 
-/// A session network that was allocated from an [`AgentNetworkPool`].
-///
-/// Fields are private and the constructor is private so the type carries the
-/// proof that the network came from the broker-managed pool.
+/// A session's IPv4 and IPv6 subnets, both checked against an [`AgentNetworkPool`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct AgentNetwork {
     ipv4: Ipv4Cidr,
     ipv6: Ipv6Cidr,
 }
 
-/// The source subnets that a PF session anchor should filter.
-///
-/// This is separate from [`AgentNetwork`] because some lifecycle modes prove
-/// that the guest has no routable IPv6 instead of installing a misleading IPv6
-/// rule for a broker-planned prefix Apple did not attach to the network.
+/// Source subnets to use in the session firewall. Include IPv6 only when the VM
+/// actually uses the planned IPv6 subnet. An IPv4-only session blocks IPv6 on the
+/// VM's interfaces once they exist.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct AgentFirewallNetwork {
     ipv4: Ipv4Cidr,
     ipv6: Option<Ipv6Cidr>,
 }
 
+/// The broker's address space for VM sessions. Each session uses an IPv4 `/24` and
+/// an IPv6 `/64`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct AgentNetworkPool {
     ipv4_base: Ipv4Cidr,
     ipv6_base: Ipv6Cidr,
 }
 
+/// Address family as named by the host's packet filter (PF).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum IpFamily {
     Inet,
     Inet6,
 }
 
+/// A source subnet in an IPv4 or IPv6 firewall rule.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum PfCidr {
     Inet(Ipv4Cidr),
     Inet6(Ipv6Cidr),
 }
 
-/// A single-host PF address used as the destination of an allow rule.
-///
-/// Distinct from [`PfCidr`] so the type carries the proof that the rule pins
-/// to one host (the broker) rather than a subnet — defence in depth that does
-/// not depend on the surrounding network being `--internal`.
+/// The single broker address that an allow rule lets the VM contact.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum PfHost {
     Inet(Ipv4Addr),
     Inet6(Ipv6Addr),
 }
 
+/// Name of the PF anchor that groups one session's firewall rules.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PfAnchorName(String);
 
-/// A host network interface name, validated to be safe to interpolate into a
-/// rendered `pf.conf`.
-///
-/// Interface names flow in from untrusted-adjacent tool output (`ifconfig`) and
-/// are rendered verbatim into a `block ... on <iface> ...` rule, so the newtype
-/// exists to make injection unrepresentable: construction rejects anything that
-/// is not a short ASCII-alphanumeric token (letter-led), which is exactly the
-/// shape of a real BSD interface name (`bridge100`, `vmenet0`, `en0`) and
-/// contains no `pf.conf` metacharacter (whitespace, `{`, `"`, `#`, newline).
+/// A host interface name, such as `bridge100` or `vmenet0`, that can appear in a PF
+/// rule.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct PfInterface(String);
 
-/// The allow: `pass in quick [on <iface>] <af> proto tcp from <source> to
-/// <destination> port $broker_ports keep state`.
-///
-/// `interface` is `None` for the bootstrap anchor, loaded before the VM (and
-/// so its host interfaces) exists, and `Some` for the attached anchor that
-/// replaces it, where every rule is scoped to the interface the guest's
-/// frames arrive on (see [`session_attached_pf_ruleset`]).
+/// Allow TCP from the session subnet to the broker on the ports in
+/// [`PfRuleset::broker_ports`]. Before the VM starts, the rule can match on any
+/// interface. Once attached, it matches only the named interface.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PfAllowRule {
     interface: Option<PfInterface>,
@@ -126,26 +109,16 @@ pub struct PfAllowRule {
     destination: PfHost,
 }
 
-/// A source-scoped deny: `block return in quick <af> from <source> to any`.
-///
-/// Only the bootstrap anchor carries one: it matches on the session subnet as
-/// source wherever the frame arrives, which is all a rule can do before the
-/// VM's interfaces exist, and is also why the bootstrap anchor is replaced as
-/// soon as they do.
+/// Block traffic from the session subnet on any interface. The broker can use this
+/// rule before the VM's host interfaces exist.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PfDenyRule {
     source: PfCidr,
     label: String,
 }
 
-/// An interface-scoped deny: `block return in quick on <iface> <af> all`.
-///
-/// Unlike [`PfDenyRule`], which scopes by source CIDR, this scopes by the host
-/// interface and matches *all* traffic of its family, regardless of source
-/// address. It is the only rule that survives a root guest choosing its own
-/// source (see the `Ipv4OnlyNoGuestIpv6` lifecycle mode): a source-CIDR rule
-/// keyed on the RA-acquired ULA, or on the session's IPv4 subnet, is
-/// bypassable by a guest that can forge a source; an interface rule is not.
+/// Block all remaining traffic of one address family on the named interface,
+/// regardless of the source address. See [`session_attached_pf_ruleset`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PfInterfaceDenyRule {
     interface: PfInterface,
@@ -153,8 +126,8 @@ pub struct PfInterfaceDenyRule {
     label: String,
 }
 
-/// One rule of a session anchor. A [`PfRuleset`] is an ordered list of these;
-/// every rule is `quick`, so the first match decides and order is meaning.
+/// One rule in a session's PF anchor. The first matching rule decides what happens
+/// to the packet.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PfRule {
     Allow(PfAllowRule),
@@ -162,15 +135,12 @@ pub enum PfRule {
     InterfaceDeny(PfInterfaceDenyRule),
 }
 
-/// Inert PF ruleset description for one agent session.
+/// The ordered firewall rules for one session. Use [`session_firewall_pf_ruleset`]
+/// before the VM starts. For IPv4-only sessions, switch to
+/// [`session_attached_pf_ruleset`] when the interfaces are known.
 ///
-/// `anchor` names the PF anchor the helper should load this ruleset into. It
-/// is not rendered inside the rules body; the helper supplies it to `pfctl`.
-///
-/// Only the constructors in this module build one, so the two shapes they
-/// build are the only two that exist: the bootstrap anchor (subnet-scoped,
-/// [`session_firewall_pf_ruleset`]) and the attached anchor (every rule
-/// interface-scoped, [`session_attached_pf_ruleset`]).
+/// [`render_pf`] produces the rules to load. Supply [`Self::anchor`] to `pfctl`
+/// separately.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PfRuleset {
     anchor: PfAnchorName,
@@ -178,6 +148,7 @@ pub struct PfRuleset {
     rules: Vec<PfRule>,
 }
 
+/// Why the requested VM network or firewall settings cannot be used.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum AgentVmConfigError {
     #[error("invalid CIDR prefix {prefix}; maximum is {max}")]
@@ -236,6 +207,8 @@ pub enum AgentVmConfigError {
 }
 
 impl Ipv4Cidr {
+    /// Build a subnet with a prefix of 0 to 32 bits. Reject addresses with host
+    /// bits set, for example `10.1.2.3/24`.
     pub fn new(network: Ipv4Addr, prefix: u8) -> Result<Self, AgentVmConfigError> {
         if prefix > 32 {
             return Err(AgentVmConfigError::PrefixOutOfRange { prefix, max: 32 });
@@ -250,18 +223,19 @@ impl Ipv4Cidr {
         Ok(Self { network, prefix })
     }
 
+    /// The network address with all host bits clear.
     pub fn network(self) -> Ipv4Addr {
         self.network
     }
 
+    /// Number of bits in the network prefix.
     pub fn prefix(self) -> u8 {
         self.prefix
     }
 
-    /// The subnet's first host address, `network + 1`: the address Apple's
-    /// `container` gives the gateway of every network it creates, and so the
-    /// one the broker is reached at from inside an agent subnet. Only
-    /// meaningful when the prefix leaves host bits.
+    /// Return the address immediately after the network address. Apple containers
+    /// use this as the gateway. Requires a prefix of at most 30 bits, checked in
+    /// debug builds.
     pub fn first_host(self) -> Ipv4Addr {
         debug_assert!(
             self.prefix <= 30,
@@ -271,11 +245,14 @@ impl Ipv4Cidr {
         Ipv4Addr::from(u32::from(self.network) + 1)
     }
 
+    /// Check whether every address in `other` belongs to this subnet. Equal subnets
+    /// count.
     pub fn contains_subnet(self, other: Self) -> bool {
         self.prefix <= other.prefix
             && (u32::from(other.network) & ipv4_mask(self.prefix)) == u32::from(self.network)
     }
 
+    /// Check whether this address falls within the subnet, including its endpoints.
     pub fn contains_addr(self, addr: Ipv4Addr) -> bool {
         (u32::from(addr) & ipv4_mask(self.prefix)) == u32::from(self.network)
     }
@@ -288,6 +265,8 @@ impl std::fmt::Display for Ipv4Cidr {
 }
 
 impl Ipv6Cidr {
+    /// Build a subnet with a prefix of 0 to 128 bits. Reject addresses with host
+    /// bits set, for example `fd00::1/64`.
     pub fn new(network: Ipv6Addr, prefix: u8) -> Result<Self, AgentVmConfigError> {
         if prefix > 128 {
             return Err(AgentVmConfigError::PrefixOutOfRange { prefix, max: 128 });
@@ -302,16 +281,18 @@ impl Ipv6Cidr {
         Ok(Self { network, prefix })
     }
 
+    /// The network address with all host bits clear.
     pub fn network(self) -> Ipv6Addr {
         self.network
     }
 
+    /// Number of bits in the network prefix.
     pub fn prefix(self) -> u8 {
         self.prefix
     }
 
-    /// The subnet's first host address, `network + 1`; see
-    /// [`Ipv4Cidr::first_host`].
+    /// Return the address immediately after the network address. Requires a prefix
+    /// of at most 126 bits, checked in debug builds.
     pub fn first_host(self) -> Ipv6Addr {
         debug_assert!(
             self.prefix <= 126,
@@ -321,11 +302,14 @@ impl Ipv6Cidr {
         Ipv6Addr::from(u128::from(self.network) + 1)
     }
 
+    /// Check whether every address in `other` belongs to this subnet. Equal subnets
+    /// count.
     pub fn contains_subnet(self, other: Self) -> bool {
         self.prefix <= other.prefix
             && (u128::from(other.network) & ipv6_mask(self.prefix)) == u128::from(self.network)
     }
 
+    /// Check whether this address falls within the subnet, including its endpoints.
     pub fn contains_addr(self, addr: Ipv6Addr) -> bool {
         (u128::from(addr) & ipv6_mask(self.prefix)) == u128::from(self.network)
     }
@@ -382,6 +366,7 @@ impl std::str::FromStr for Ipv6Cidr {
 }
 
 impl BrokerPort {
+    /// Reject port zero and privileged ports below 1024.
     pub fn new(port: u16) -> Result<Self, AgentVmConfigError> {
         if port == 0 {
             return Err(AgentVmConfigError::BrokerPortZero);
@@ -392,12 +377,15 @@ impl BrokerPort {
         Ok(Self(port))
     }
 
+    /// Return the port number.
     pub fn get(self) -> u16 {
         self.0
     }
 }
 
 impl BrokerPorts {
+    /// Collect the supplied ports in ascending order, removing duplicates. An empty
+    /// list is an error.
     pub fn new(ports: impl IntoIterator<Item = BrokerPort>) -> Result<Self, AgentVmConfigError> {
         let unique: BTreeSet<_> = ports.into_iter().collect();
         if unique.is_empty() {
@@ -406,6 +394,7 @@ impl BrokerPorts {
         Ok(Self(unique.into_iter().collect()))
     }
 
+    /// Borrow the distinct ports in ascending order.
     pub fn as_slice(&self) -> &[BrokerPort] {
         &self.0
     }
@@ -420,6 +409,8 @@ impl BrokerPorts {
 }
 
 impl BrokerPortRange {
+    /// Accept a range of unprivileged ports, including both endpoints. The minimum
+    /// must not exceed the maximum.
     pub fn new(min: u16, max: u16) -> Result<Self, AgentVmConfigError> {
         if min > max {
             return Err(AgentVmConfigError::EmptyBrokerPortRange { min, max });
@@ -438,10 +429,13 @@ impl BrokerPortRange {
         self.max
     }
 
+    /// Check whether `port` is between the two limits, inclusive.
     pub fn contains(self, port: BrokerPort) -> bool {
         self.min <= port && port <= self.max
     }
 
+    /// Check every listener port. The error names the lowest port outside the
+    /// configured range.
     pub fn require_contains(self, ports: &BrokerPorts) -> Result<(), AgentVmConfigError> {
         for port in ports.as_slice() {
             if !self.contains(*port) {
@@ -475,6 +469,7 @@ impl AgentNetwork {
         self.ipv6
     }
 
+    /// The first host address in the session's IPv4 subnet.
     pub fn ipv4_gateway(self) -> Ipv4Addr {
         self.ipv4.first_host()
     }
@@ -499,14 +494,17 @@ impl AgentFirewallNetwork {
         self.ipv4
     }
 
+    /// The guest's IPv6 subnet, if the firewall uses one.
     pub fn ipv6(self) -> Option<Ipv6Cidr> {
         self.ipv6
     }
 
+    /// The gateway address used when the broker runs on the host.
     pub fn ipv4_gateway(self) -> Ipv4Addr {
         self.ipv4.first_host()
     }
 
+    /// The first host address of the IPv6 subnet, if present.
     pub fn ipv6_gateway(self) -> Option<Ipv6Addr> {
         self.ipv6.map(Ipv6Cidr::first_host)
     }
@@ -522,6 +520,8 @@ impl From<AgentNetwork> for AgentFirewallNetwork {
 }
 
 impl AgentNetworkPool {
+    /// Create a pool from a private IPv4 network (RFC 1918) and a unique local IPv6
+    /// network (`fc00::/7`). Each must have room for at least one session.
     pub fn new(ipv4_base: Ipv4Cidr, ipv6_base: Ipv6Cidr) -> Result<Self, AgentVmConfigError> {
         if ipv4_base.prefix > AGENT_IPV4_PREFIX {
             return Err(AgentVmConfigError::AgentIpv4PoolPrefix(ipv4_base.prefix));
@@ -549,12 +549,17 @@ impl AgentNetworkPool {
         self.ipv6_base
     }
 
+    /// Select the IPv4 and IPv6 subnets at the same zero-based index. The index
+    /// must fit both pools. Repeating the index returns the same pair, so the
+    /// caller must keep track of which indices are in use.
     pub fn allocate(self, index: u16) -> Result<AgentNetwork, AgentVmConfigError> {
         let ipv4 = allocate_ipv4_agent_subnet(self.ipv4_base, index)?;
         let ipv6 = allocate_ipv6_agent_subnet(self.ipv6_base, index)?;
         AgentNetwork::new(ipv4, ipv6)
     }
 
+    /// Check that the given `/24` and `/64` belong to the configured pools. This
+    /// checks membership only. The caller tracks which subnets are available.
     pub fn claim(self, ipv4: Ipv4Cidr, ipv6: Ipv6Cidr) -> Result<AgentNetwork, AgentVmConfigError> {
         if !self.ipv4_base.contains_subnet(ipv4) {
             return Err(AgentVmConfigError::AgentIpv4SubnetOutsidePool {
@@ -571,6 +576,8 @@ impl AgentNetworkPool {
         AgentNetwork::new(ipv4, ipv6)
     }
 
+    /// Check the subnets the firewall will use. The IPv4 `/24` and any supplied
+    /// IPv6 `/64` must belong to the configured pools.
     pub fn claim_firewall(
         self,
         ipv4: Ipv4Cidr,
@@ -640,15 +647,14 @@ impl std::fmt::Display for PfHost {
 }
 
 impl PfInterface {
-    /// The longest name BSD `ifconfig` will report (`IFNAMSIZ - 1`). A token
-    /// longer than this is not a real interface, so reject it rather than render
-    /// it.
+    // BSD reserves the last byte of IFNAMSIZ for the terminating NUL.
     const MAX_LEN: usize = 15;
 
-    /// Parse a host interface name, rejecting anything that is not a short
-    /// ASCII-alphanumeric token led by a letter — the shape of a real BSD
-    /// interface name and, by construction, free of any `pf.conf` metacharacter.
+    /// Accept up to 15 ASCII letters and digits, starting with a letter. This
+    /// checks the name's syntax only.
     pub fn new(name: impl Into<String>) -> Result<Self, AgentVmConfigError> {
+        // Names from ifconfig go straight into pf.conf. The accepted alphabet
+        // excludes whitespace, comments and PF syntax.
         let name = name.into();
         let mut chars = name.chars();
         let valid = name.len() <= Self::MAX_LEN
@@ -695,6 +701,7 @@ impl PfInterfaceDenyRule {
 }
 
 impl PfAnchorName {
+    /// Return the anchor named `writ/session/<session-id>` for this session.
     pub fn for_session(session_id: SessionId) -> Self {
         let session_id = session_id.to_string();
         // `SessionId` is a UUID; its Display form is ASCII hex plus hyphens,
@@ -726,7 +733,7 @@ impl PfAllowRule {
         }
     }
 
-    /// The interface the rule is scoped to; `None` matches a frame on any.
+    /// Interface the packet must arrive on. `None` allows any interface.
     pub fn interface(&self) -> Option<&PfInterface> {
         self.interface.as_ref()
     }
@@ -774,10 +781,12 @@ impl PfRuleset {
         }
     }
 
+    /// Name to pass to `pfctl` when loading these rules.
     pub fn anchor(&self) -> &PfAnchorName {
         &self.anchor
     }
 
+    /// The TCP ports shared by all the rules that allow traffic to the broker.
     pub fn broker_ports(&self) -> &BrokerPorts {
         &self.broker_ports
     }
@@ -788,11 +797,13 @@ impl PfRuleset {
     }
 }
 
-/// Label on the interface-scoped IPv4 deny of the attached anchor.
+/// Counter label for IPv4 traffic blocked on a VM interface.
 pub const IPV4_IFACE_DENY_LABEL: &str = "writ deny agent v4 iface";
-/// Label on the interface-scoped IPv6 deny of the attached anchor.
+/// Counter label for IPv6 traffic blocked on a VM interface.
 pub const IPV6_IFACE_DENY_LABEL: &str = "writ deny agent v6 iface";
 
+/// Build the initial dual-stack rules for a broker on the host. The VM reaches the
+/// broker at each subnet's gateway.
 pub fn session_pf_ruleset(
     session_id: SessionId,
     network: AgentNetwork,
@@ -801,13 +812,7 @@ pub fn session_pf_ruleset(
     session_firewall_pf_ruleset(session_id, network.into(), broker_ports, None)
 }
 
-/// The IPv4 allow's endpoints: the session subnet as source, and as
-/// destination the broker's IPv4 endpoint. `None` defaults to the subnet
-/// gateway — the host-broker case, where the broker is the macOS host on the
-/// gateway address. For `broker_placement = vm` the broker is a VM on the
-/// agent subnet, so the caller passes its discovered IP; the `pass quick`
-/// allow then takes precedence over the deny, so the agent reaches its broker
-/// VM while every other host (including the gateway) stays blocked.
+/// Return the VM's IPv4 source subnet and the broker address it can reach.
 fn ipv4_allow_endpoints(
     network: AgentFirewallNetwork,
     broker_ipv4_host: Option<Ipv4Addr>,
@@ -816,18 +821,18 @@ fn ipv4_allow_endpoints(
     (PfCidr::Inet(network.ipv4()), PfHost::Inet(allow_host))
 }
 
-/// The bootstrap anchor: what `InstallFirewall` loads before the VM exists.
-/// Allow the agent subnet to reach the broker on `broker_ports`, then deny the
-/// agent subnet everything else; for a dual-stack scope, the same pair for
-/// IPv6 with the subnet's `::1` as the broker.
+/// Build the initial firewall rules before the VM's interfaces exist. The rules
+/// allow TCP from each session subnet to the broker ports and block other traffic
+/// from that subnet.
 ///
-/// Both rules match on the session subnet as *source*, because before the VM
-/// starts there is no interface to match on. That is a bootstrap property, not
-/// the boundary: a guest that can forge a source is not covered by either
-/// rule, and a frame with that source arriving on an unrelated interface
-/// would be. The `Ipv4OnlyNoGuestIpv6` mode therefore replaces this anchor
-/// with [`session_attached_pf_ruleset`] once the VM's interfaces exist; the
-/// dual-stack mode, which has no post-attach step, keeps it.
+/// For a broker in another VM, supply its IPv4 address. For a host broker, pass
+/// `None` to use the IPv4 gateway. If the network includes IPv6, those rules use
+/// its IPv6 gateway.
+///
+/// These rules match by source address on any interface. They leave traffic from
+/// other addresses undecided. Dual-stack sessions keep these rules. For an
+/// IPv4-only session, replace them with [`session_attached_pf_ruleset`] once the
+/// host interfaces exist.
 pub fn session_firewall_pf_ruleset(
     session_id: SessionId,
     network: AgentFirewallNetwork,
@@ -861,21 +866,15 @@ pub fn session_firewall_pf_ruleset(
     )
 }
 
-/// The attached anchor: what replaces the bootstrap anchor once the VM's host
-/// interfaces (its `bridgeN` and `vmenetN` members) exist. Per interface, in
-/// order: the IPv4 allow for the broker tuple, an IPv4 deny of everything
-/// else, and an IPv6 deny of everything. Every rule carries `on <iface>`:
-/// the anchor decides every frame that arrives on one of `interfaces`,
-/// however the guest addressed it, and no frame that arrives anywhere else.
+/// Build rules for an IPv4-only VM once the host has identified its interfaces.
+/// Supply at least one interface, for example the VM's bridge and its `vmenet`
+/// members. An IPv6 subnet is an error because these rules block all IPv6 traffic
+/// on the listed interfaces.
 ///
-/// The IPv6 deny is the `Ipv4OnlyNoGuestIpv6` backstop: the guest's IPv6
-/// comes from a host vmnet RA on a ULA prefix Apple chooses, so a source-CIDR
-/// rule cannot pin it and a root guest could reassign its source anyway. The
-/// IPv4 deny closes the same gap for a forged IPv4 source. An IPv6 scope is
-/// refused because that deny would contradict its allow, and an empty
-/// interface set is refused because the anchor would then decide nothing.
-/// The interfaces are discovered after the VM starts and passed by the shell;
-/// the core only records the (already validated) names.
+/// On each interface, allow TCP from the session subnet to the broker ports, then
+/// block all remaining IPv4 and IPv6 traffic. These rules leave traffic on other
+/// interfaces undecided. As in [`session_firewall_pf_ruleset`], `None` selects the
+/// IPv4 gateway for a broker running on the host.
 pub fn session_attached_pf_ruleset(
     session_id: SessionId,
     network: AgentFirewallNetwork,
@@ -889,6 +888,8 @@ pub fn session_attached_pf_ruleset(
     if interfaces.is_empty() {
         return Err(AgentVmConfigError::NoSessionInterfaces);
     }
+    // Match the final blocks by interface. The guest can change its source address,
+    // and the IPv6 prefix Apple assigns can differ from the one the broker planned.
     let (source, destination) = ipv4_allow_endpoints(network, broker_ipv4_host);
     let rules = interfaces
         .iter()
@@ -926,8 +927,8 @@ fn render_pf_scope(interface: Option<&PfInterface>) -> String {
         .unwrap_or_default()
 }
 
-/// The `pf.conf` text the helper loads: the port macro, then one line per
-/// rule in load order.
+/// Render the `pf.conf` text to load. It contains the broker port list followed by
+/// the rules in order. Pass the anchor name separately.
 pub fn render_pf(ruleset: &PfRuleset) -> String {
     let mut out = String::new();
     out.push_str(&format!(
