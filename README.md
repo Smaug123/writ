@@ -1,44 +1,35 @@
 # writ
 
-`writ` is a local capability broker for coding agents. Instead of giving an
-agent a long-lived GitHub Personal Access Token, you run a small daemon
-(`writd`) on your laptop. The agent asks the daemon for one credential per
-action — "I want to push to `smaug123/writ`" — and the daemon mints a
-short-lived, narrowly-scoped GitHub App installation token, hands it to the
-agent, and writes a row to an append-only audit log.
+Use `writ` to control which GitHub repositories a coding agent can read
+or write. For example, you can let an agent read issues in several
+repositories but push commits only to `smaug123/writ`.
 
-The model is one credential per action, scoped to one repo and one
-permission, expiring within an hour, and recorded in SQLite for later
-inspection.
+Run the broker (`writd`) on your machine. When an agent asks for a
+credential, the broker checks your policy and asks GitHub for a
+short-lived installation token for one repository. The broker records
+the request and its outcome in SQLite. You can see what access you
+granted, even after the token expires.
 
-If Claude and Codex should push under different GitHub App identities,
-configure `github_apps.claude` and `github_apps.codex`, then open sessions
-with `--agent claude` or `--agent codex`.
+If you run an agent in a managed VM, it can submit a proposed push to
+the broker. Staging a push leaves the branch on GitHub unchanged. You
+can inspect the proposal before approving it on the host.
 
 ## Where to start
 
-1. **[Getting started](./docs/user_facing/getting-started.md)** — create a GitHub App,
-   install the daemon, make your first request.
-2. **[Configuration](./docs/user_facing/configuration.md)** — `config.json` reference,
-   default paths, secret-store options.
-3. **[CLI reference](./docs/user_facing/cli-reference.md)** — every flag for `writ` and
-   `writd`, with examples you can paste into an agent prompt.
-4. **[Policy](./docs/user_facing/policy.md)** — when requests are granted, when they are
-   denied, and how to expand the writable-repo allowlist.
-5. **[Audit log](./docs/user_facing/audit-log.md)** — the SQLite schema, useful queries,
-   and how to reconstruct what an agent did.
+1. [Set up a GitHub App and make your first request](docs/user_facing/getting-started.md).
+2. [Configure the daemon](docs/user_facing/configuration.md), including
+   separate GitHub Apps for Claude and Codex.
+3. [Look up a command or inspect a running VM](docs/user_facing/cli-reference.md).
+4. [Choose which repositories agents can write to](docs/user_facing/policy.md).
+5. [Find a session or grant in the audit log](docs/user_facing/audit-log.md).
 
-## What writ is not (today)
+## Who can use the broker?
 
-- Not a remote service. It listens on a Unix socket; you must already
-  trust anyone who can open that socket.
-- Not multi-tenant. One daemon per user; one GitHub App installation per
-  configured agent kind.
-- Not a webhook receiver. The audit log records what the broker minted;
-  it does not (yet) reconcile against what GitHub actually saw.
-- Not an interactive approval prompt. Every request is auto-granted or
-  auto-denied by static policy.
-- Not a backend abstraction layer. GitHub is the only supported
-  credential source in v1.
+Run one daemon per user. Anyone who can connect to its Unix socket can
+request credentials under your policy. Selecting `--agent claude` or
+`--agent codex` chooses a configured GitHub App. It doesn't prove which
+program made the request.
 
-If you need any of those, `writ` is the wrong tool today.
+The broker decides ordinary token requests automatically. A grant tells
+you which permissions an agent received. To find out how the agent used
+a token, you'll also need records from GitHub.

@@ -1,4 +1,5 @@
-//! Tests for the GitHub Git Database client, domain types, and wire DTOs. Split out of `github_git_db.rs` (an inline `#[cfg(test)]` module); tests unchanged.
+//! Check how the broker formats GitHub Git database requests, validates replies
+//! and handles transport failures.
 
 use serde_json::json;
 use wiremock::matchers::{body_json, header, method, path};
@@ -44,7 +45,7 @@ async fn git_data_request_against_a_withholding_server_times_out() {
 
     let started = std::time::Instant::now();
     let err = client
-        .get_branch_head(&sample_repo(), &GitBranchName::new("main").unwrap())
+        .branch_state(&sample_repo(), &GitBranchName::new("main").unwrap())
         .await
         .expect_err("a withheld response must not resolve");
 
@@ -61,17 +62,10 @@ async fn git_data_request_against_a_withholding_server_times_out() {
     );
 }
 
-/// The counterpart guarantee to the withholding test: a blob
-/// upload that makes steady progress but takes longer than the
-/// small-call budget must NOT be killed. reqwest's builder-level
-/// `read_timeout` is a flat deadline armed at dispatch and running
-/// until the response *headers* arrive — the whole upload phase
-/// counts against it, and GitHub sends nothing until it has
-/// consumed the body — so bounding uploads with it rejects
-/// legitimate slow pushes (a 256 MiB object is ~342 MiB of base64;
-/// >30 s at uplinks below ~90 Mbit/s). Uploads run under the
-/// `total` ceiling only; the mock's response delay stands in for
-/// the time GitHub spends consuming a large body.
+/// An upload can take longer than a branch lookup. For example, GitHub may wait
+/// until it has received a large blob before sending response headers. Delay
+/// those headers beyond the timeout for branch requests and check that the upload
+/// can still finish within its own deadline.
 #[tokio::test]
 async fn create_blob_survives_a_response_slower_than_the_small_call_budget() {
     let server = MockServer::start().await;
@@ -1111,10 +1105,10 @@ fn debug_redacts_token() {
     );
 }
 
-// ----- get_branch_head tests ------------------------------------
+// ----- branch_state tests ------------------------------------
 
 #[tokio::test]
-async fn get_branch_head_sends_authed_get_and_returns_commit_sha() {
+async fn branch_state_sends_authed_get_and_returns_commit_sha() {
     let server = MockServer::start().await;
     let returned = sample_object_id('a');
     Mock::given(method("GET"))
@@ -1142,11 +1136,11 @@ async fn get_branch_head_sends_authed_get_and_returns_commit_sha() {
 
     let client = client_against(&server, "ghs_fake_token");
     let branch = GitBranchName::new("main").unwrap();
-    let sha = client
-        .get_branch_head(&sample_repo(), &branch)
+    let state = client
+        .branch_state(&sample_repo(), &branch)
         .await
         .expect("branch head lookup ok");
-    assert_eq!(sha, returned);
+    assert_eq!(state, BranchState::At(returned));
 }
 
 #[test]
@@ -1176,7 +1170,7 @@ fn percent_encode_ref_segment_preserves_unreserved_and_slash_and_encodes_others(
 /// percent-encoding, `release#1` would 404 against GitHub
 /// because the `#` turns into a URL fragment.
 #[tokio::test]
-async fn get_branch_head_percent_encodes_url_reserved_bytes_in_branch_name() {
+async fn branch_state_percent_encodes_url_reserved_bytes_in_branch_name() {
     let server = MockServer::start().await;
     let returned = sample_object_id('d');
     Mock::given(method("GET"))
@@ -1191,15 +1185,15 @@ async fn get_branch_head_percent_encodes_url_reserved_bytes_in_branch_name() {
 
     let client = client_against(&server, "ghs_fake_token");
     let branch = GitBranchName::new("release#1").unwrap();
-    let sha = client
-        .get_branch_head(&sample_repo(), &branch)
+    let state = client
+        .branch_state(&sample_repo(), &branch)
         .await
         .expect("URL-reserved bytes must be percent-encoded");
-    assert_eq!(sha, returned);
+    assert_eq!(state, BranchState::At(returned));
 }
 
 #[tokio::test]
-async fn get_branch_head_passes_slashes_in_branch_name_through_url_path() {
+async fn branch_state_passes_slashes_in_branch_name_through_url_path() {
     // `feature/foo` is a valid git branch name. The Git Database
     // API treats the ref path as hierarchical, so slashes belong
     // in the path literally — not percent-encoded.
@@ -1220,15 +1214,15 @@ async fn get_branch_head_passes_slashes_in_branch_name_through_url_path() {
 
     let client = client_against(&server, "ghs_fake_token");
     let branch = GitBranchName::new("feature/foo").unwrap();
-    let sha = client
-        .get_branch_head(&sample_repo(), &branch)
+    let state = client
+        .branch_state(&sample_repo(), &branch)
         .await
         .expect("nested branch head lookup ok");
-    assert_eq!(sha, returned);
+    assert_eq!(state, BranchState::At(returned));
 }
 
 #[tokio::test]
-async fn get_branch_head_surfaces_api_error_body_on_404() {
+async fn branch_state_reads_404_as_absent() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/repos/owner/name/git/ref/heads/main"))
@@ -1240,21 +1234,111 @@ async fn get_branch_head_surfaces_api_error_body_on_404() {
 
     let client = client_against(&server, "ghs_fake_token");
     let branch = GitBranchName::new("main").unwrap();
-    let err = client
-        .get_branch_head(&sample_repo(), &branch)
+    let state = client
+        .branch_state(&sample_repo(), &branch)
         .await
-        .expect_err("404 must surface as ApiError");
-    match err {
-        GitDataError::ApiError { status, body } => {
-            assert_eq!(status.as_u16(), 404);
-            assert!(body.contains("Branch not found"), "echo body: {body:?}");
-        }
-        other => panic!("expected ApiError, got {other:?}"),
+        .expect("a missing branch is an answer, not a failure");
+    assert_eq!(state, BranchState::Absent);
+}
+
+/// Only a 404 means that the branch doesn't exist. If we treated other errors
+/// that way, we could try to create a branch during an outage without knowing
+/// whether it exists.
+#[tokio::test]
+async fn branch_state_surfaces_every_other_status_as_an_api_error() {
+    for code in [401, 403, 409, 429, 500, 503] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/owner/name/git/ref/heads/main"))
+            .respond_with(ResponseTemplate::new(code).set_body_json(json!({"message": "no"})))
+            .mount(&server)
+            .await;
+        let err = client_against(&server, "ghs_fake_token")
+            .branch_state(&sample_repo(), &GitBranchName::new("main").unwrap())
+            .await
+            .expect_err("a non-404 failure must not read as a branch state");
+        assert!(
+            matches!(&err, GitDataError::ApiError { status, .. } if status.as_u16() == code),
+            "expected ApiError {code}, got {err:?}",
+        );
     }
 }
 
+/// Only a 201 means that the branch was created. After a redirect, the HTTP
+/// client sends a `GET`, and a 200 response to that doesn't mean anything was
+/// created.
 #[tokio::test]
-async fn get_branch_head_rejects_response_pointing_at_non_commit() {
+async fn create_ref_accepts_nothing_but_201() {
+    let head = sample_object_id('c');
+    let branch = GitBranchName::new("agent/topic").unwrap();
+    for (code, location) in [
+        (200, None),
+        (202, None),
+        (204, None),
+        (302, Some("/elsewhere")),
+        (303, Some("/elsewhere")),
+    ] {
+        let server = MockServer::start().await;
+        let mut response = ResponseTemplate::new(code);
+        if let Some(location) = location {
+            response = response.insert_header("Location", location);
+        }
+        Mock::given(method("POST"))
+            .and(path("/repos/owner/name/git/refs"))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/elsewhere"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("hello"))
+            .mount(&server)
+            .await;
+        let err = client_against(&server, "ghs_fake_token")
+            .create_ref(&sample_repo(), &branch, &head)
+            .await
+            .expect_err("anything but 201 leaves the create unconfirmed");
+        assert!(
+            matches!(&err, GitDataError::ApiError { .. }),
+            "expected ApiError for {code}, got {err:?}",
+        );
+    }
+}
+
+/// The request body contains the full ref name exactly as written. If we
+/// percent-encoded it as we do in URLs, GitHub would create a branch called
+/// `release%231`.
+#[tokio::test]
+async fn create_ref_posts_the_fully_qualified_unencoded_ref() {
+    let server = MockServer::start().await;
+    let head = sample_object_id('c');
+    Mock::given(method("POST"))
+        .and(path("/repos/owner/name/git/refs"))
+        .and(header("authorization", "Bearer ghs_fake_token"))
+        .and(body_json(json!({
+            "ref": "refs/heads/agent/release#1",
+            "sha": head.as_str(),
+        })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "ref": "refs/heads/agent/release#1",
+            "object": { "sha": head.as_str(), "type": "commit" },
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    client_against(&server, "ghs_fake_token")
+        .create_ref(
+            &sample_repo(),
+            &GitBranchName::new("agent/release#1").unwrap(),
+            &head,
+        )
+        .await
+        .expect("201 is success");
+}
+
+#[tokio::test]
+async fn branch_state_rejects_response_pointing_at_non_commit() {
     // Defensive: branches always point at commits, so a `tag`
     // (or anything else) means we'd hand back a SHA the walker
     // would plug into a parent slot where only commit SHAs are
@@ -1274,7 +1358,7 @@ async fn get_branch_head_rejects_response_pointing_at_non_commit() {
     let client = client_against(&server, "ghs_fake_token");
     let branch = GitBranchName::new("main").unwrap();
     let err = client
-        .get_branch_head(&sample_repo(), &branch)
+        .branch_state(&sample_repo(), &branch)
         .await
         .expect_err("non-commit ref target must be rejected");
     match err {
@@ -1290,7 +1374,7 @@ async fn get_branch_head_rejects_response_pointing_at_non_commit() {
 }
 
 #[tokio::test]
-async fn get_branch_head_returns_http_error_when_response_sha_is_invalid() {
+async fn branch_state_returns_http_error_when_response_sha_is_invalid() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/repos/owner/name/git/ref/heads/main"))
@@ -1306,7 +1390,7 @@ async fn get_branch_head_returns_http_error_when_response_sha_is_invalid() {
     let client = client_against(&server, "ghs_fake_token");
     let branch = GitBranchName::new("main").unwrap();
     let err = client
-        .get_branch_head(&sample_repo(), &branch)
+        .branch_state(&sample_repo(), &branch)
         .await
         .expect_err("malformed sha must not be returned silently");
     assert!(
@@ -1483,22 +1567,10 @@ async fn update_ref_passes_slashes_in_branch_name_through_url_path() {
         .expect("nested branch ref must pass slashes through");
 }
 
-/// Building a `GitDataClient` must not build a `reqwest::Client`.
-///
-/// The transport is the expensive half: `reqwest`'s `rustls-tls-native-roots`
-/// backend reads and parses the platform root store on every
-/// `ClientBuilder::build()` — measured at ~7 s for the first build in a process
-/// on macOS and ~80 ms steady-state, versus effectively zero for a clone (the
-/// client is `Arc`-backed). The credentials are the cheap half, and they are
-/// what varies: an approve mints a fresh installation token, so it needs a
-/// fresh *client* but the same *transport*. Splitting [`GitDataHttp`] out is
-/// what lets the broker build the transport once and pay only the credential
-/// cost per approve.
-///
-/// Asserted by counting builds rather than by timing them: a timing
-/// assertion would be a benchmark wearing a test's clothes — slow (it has to
-/// build a transport to calibrate against) and load-dependent. The count is
-/// exact, and it states the property directly.
+/// Each approval uses a fresh installation token. Creating a client for that
+/// token must reuse the HTTP transport because building another one reloads the
+/// system's TLS roots. Count builds directly so the test is independent of
+/// machine speed.
 #[test]
 fn a_client_borrows_its_transport_instead_of_building_one() {
     let before = transports_built_on_this_thread();

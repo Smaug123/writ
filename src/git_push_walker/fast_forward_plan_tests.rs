@@ -1,13 +1,12 @@
-//! Example-based tests for `plan_fast_forward_via_rev_list`: its
-//! argv/parse primitives, the real-git end-to-end topology cases, and
-//! the subprocess-timeout guard.
+//! Check which commits a fast-forward would add. Exercise the planner with real
+//! Git histories as well as individual `rev-list` arguments and replies.
 
 use super::test_fixture::InMemoryGitObjectSource;
 use super::test_support::*;
 use super::*;
 use serde_json::json;
 use std::path::PathBuf;
-use wiremock::matchers::{body_json, method, path};
+use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// Assert a planner result is `Replay` and return the inner
@@ -75,7 +74,12 @@ fn build_rev_list_boundary_invocation_pins_argv_shape() {
     let git = PathBuf::from("/usr/bin/git");
     let bundle_tip = sample_object_id('a');
     let baseline = sample_object_id('b');
-    let invocation = build_rev_list_boundary_invocation(&staging, &git, &bundle_tip, &baseline);
+    let invocation = build_rev_list_boundary_invocation(
+        &staging,
+        &git,
+        &bundle_tip,
+        std::slice::from_ref(&baseline),
+    );
     assert_eq!(invocation.program(), git.as_path());
     assert_eq!(
         invocation.display_args_lossy(),
@@ -535,16 +539,13 @@ async fn fast_forward_plan_seeds_replay_commits_end_to_end() {
     assert_eq!(plan_seed.commit(&expected), Some(&expected));
 
     let server = MockServer::start().await;
-    let empty_tree_app = sample_object_id('d');
     let c1_app = sample_object_id('e');
     let c2_app = sample_object_id('f');
+    // Neither commit changes any files, so GitHub already has everything else.
     Mock::given(method("POST"))
         .and(path("/repos/owner/name/git/trees"))
-        .and(body_json(json!({ "tree": [] })))
-        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
-            "sha": empty_tree_app.as_str(),
-        })))
-        .expect(1)
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
         .mount(&server)
         .await;
     Mock::given(method("POST"))
@@ -610,18 +611,12 @@ async fn fast_forward_plan_seeds_replay_commits_end_to_end() {
 
 // ----- subprocess-timeout probe -----
 
-/// When the rev-list subprocess does not exit before the
-/// configured timeout, the planner surfaces it as
-/// `Git("...timed out...")` rather than blocking the orchestrator
-/// thread. The probe is a shell script standing in for `git` that
-/// answers the `rev-parse --is-shallow-repository` preflight
-/// cleanly (so the planner reaches `rev-list`) and then stalls.
+/// Let the shallow-repository check succeed, then stall `rev-list`. The planner
+/// must return a timeout error.
 ///
-/// `clean_git` strips `PATH` from the child, so the script cannot
-/// resolve `sleep` at exec time. We resolve it from the test
-/// runner's `PATH` (without canonicalising — coreutils is a
-/// multi-call binary on Nix) and embed the path directly so the
-/// stall survives in the cleared environment.
+/// Git runs with a cleared environment. Give the script the full path to `sleep`,
+/// preserving the executable name in case it selects a command in a multi-call
+/// binary.
 #[tokio::test]
 async fn fast_forward_plan_surfaces_timeout_when_subprocess_stalls() {
     let dir = tempfile::tempdir().unwrap();

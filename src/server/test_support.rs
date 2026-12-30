@@ -219,7 +219,10 @@ pub(super) fn make_state_with_approve_ready(
 
     let inner = Arc::get_mut(&mut state).expect("fresh Arc has no other handles");
     inner.promote_runtime = Some(Arc::new(runtime));
-    inner.signing_key = Some(signing_key);
+    inner.commit_publisher = Some(Arc::new(CommitPublisher {
+        committer: sample_committer(),
+        signing_key,
+    }));
     // Approve routes the staged push through `policy::decide` before
     // minting, so the staged repo must be on the write allowlist for a
     // test to drive the handler as far as its mint step (mint-failure and
@@ -496,4 +499,9 @@ pub(super) async fn connect_with_retries(sock_path: &Path) -> UnixStream {
             Err(e) => panic!("listener never came up at {}: {e}", sock_path.display()),
         }
     }
+}
+
+/// The committer for these tests. None of the test commits use this address.
+pub(super) fn sample_committer() -> crate::commit_publisher::Committer {
+    crate::commit_publisher::Committer::new("Writ Operator", "operator@example.invalid").unwrap()
 }

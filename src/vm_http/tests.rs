@@ -1,9 +1,5 @@
-//! Tests for the VM HTTP surface: request parsing/limits, bearer/basic auth,
-//! connection handling, routing, and response framing. Split out of `mod.rs`
-//! (an inline `#[cfg(test)]` module) to keep the dispatch core readable; the
-//! tests are unchanged. The `#[cfg(test)]` dispatch helpers they call
-//! (`dispatch_vm_http_head`, `DispatchedTestResponse`) stay in `mod.rs` and are
-//! reached via `super`.
+//! Exercise the guest HTTP server from request parsing through authentication,
+//! routing, response framing and audit records.
 
 use crate::test_support::InMemorySecretStore;
 use crate::test_support::{broker_state, github_app};
@@ -49,24 +45,19 @@ async fn serve_until_aborted(listener: TcpListener, session: VmHttpSession) -> s
     serve_bare(listener, session, shutdown_rx).await
 }
 
-/// The per-step timeout every clone test hands the service. No test asserts on
-/// it: the fake `git` is a shell script that returns at once, and the tests
-/// assert on the response, the audit rows, or the work-root contents.
-///
-/// It is therefore set high enough that only a genuine wedge can reach it. A
-/// bound that looks lavish beside a two-line script is not lavish at all when
-/// the harness is oversubscribed and a thousand processes are contending for
-/// eighteen cores; a 30s bound was reached there, and "clone mirror command
-/// timed out after 30s" is a spectacularly misleading way to report that the
-/// machine was busy (issue #355).
+/// Give the fake Git commands enough time to run on a busy CI host. These tests
+/// check the response and its side effects. The timeout only protects against a
+/// stalled process.
 const TEST_GIT_CLONE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
 type TestVmHttpServices = VmHttpServices<Box<dyn SecretStore>>;
 
+/// Start with all optional services disabled.
 pub(super) fn no_services() -> TestVmHttpServices {
     VmHttpServices::none()
 }
 
+/// Enable only the Claude proxy.
 pub(super) fn services_with_claude_proxy(
     claude_proxy: VmHttpClaudeProxyService<Box<dyn SecretStore>>,
 ) -> TestVmHttpServices {
@@ -81,6 +72,7 @@ pub(super) fn services_with_claude_proxy(
     }
 }
 
+/// A test session with a fixed ID and token for the specified subnet.
 pub(super) fn session_for_subnet(ipv4: Ipv4Cidr) -> VmHttpSession {
     VmHttpSession::new(
         "51b8fd0f-6c10-454c-b0e6-7df1d60e2e6d".parse().unwrap(),
@@ -89,14 +81,17 @@ pub(super) fn session_for_subnet(ipv4: Ipv4Cidr) -> VmHttpSession {
     )
 }
 
+/// The shared test token accepted by [`session_for_subnet`].
 pub(super) fn token() -> VmHttpBearerToken {
     VmHttpBearerToken::new("test-token-0123456789abcdef").unwrap()
 }
 
+/// Point the broker's GitHub App at the mock server.
 pub(super) fn make_broker_state(server: &MockServer) -> Arc<BrokerState<Box<dyn SecretStore>>> {
     make_broker_state_with_extra_secret(server, None)
 }
 
+/// Optionally add a single test credential.
 pub(super) fn make_broker_state_with_extra_secret(
     server: &MockServer,
     extra_secret: Option<(SecretKey, &str)>,
@@ -104,6 +99,7 @@ pub(super) fn make_broker_state_with_extra_secret(
     make_broker_state_with_extra_secrets(server, extra_secret.into_iter().collect())
 }
 
+/// Populate the in-memory store before configuring the mock GitHub App.
 pub(super) fn make_broker_state_with_extra_secrets(
     server: &MockServer,
     extra_secrets: Vec<(SecretKey, &str)>,
@@ -126,8 +122,7 @@ pub(super) fn loopback_host() -> Ipv4Cidr {
     Ipv4Cidr::new(Ipv4Addr::LOCALHOST, 32).unwrap()
 }
 
-/// [`make_broker_state`] plus a session for `ipv4` that is already open in the
-/// audit log: the three lines every handler test started with.
+/// Build the broker and open a session in the audit log for the supplied subnet.
 pub(super) fn broker_with_open_session(
     server: &MockServer,
     ipv4: Ipv4Cidr,
@@ -156,6 +151,7 @@ pub(super) fn broker_with_secrets_and_open_session(
     (state, session)
 }
 
+/// Register a test session in the broker's audit log.
 pub(super) fn open_audit_session(state: &BrokerState<Box<dyn SecretStore>>, session_id: SessionId) {
     state
         .audit
@@ -170,9 +166,8 @@ pub(super) fn open_audit_session(state: &BrokerState<Box<dyn SecretStore>>, sess
         .unwrap();
 }
 
-/// Record a contents-read grant for `repo` against `session_id`, as a clone
-/// would, so a test can exercise endpoints that gate on a prior grant. The
-/// session must already be open.
+/// Record a read grant like the one used for a clone. This lets a test request
+/// another operation that requires the same repository permission.
 pub(super) fn record_contents_read_grant(
     state: &BrokerState<Box<dyn SecretStore>>,
     session_id: SessionId,
@@ -231,15 +226,16 @@ pub(super) fn record_contents_read_grant(
         .unwrap();
 }
 
-/// The commit hash the fake git's `rev-parse` reports, so a test that
-/// configures a mirror cache can compute the `(repo, rev)` key the clone
-/// handler retains under.
+/// The commit ID reported by the fake Git command. Use it to look up the retained
+/// mirror.
 pub(super) const FAKE_GIT_REV_PARSE_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
+/// Write a stand-in for Git that checks where the clone token is available.
 pub(super) fn write_fake_git(dir: &Path) -> PathBuf {
     write_fake_git_with_bundle_epilogue(dir, "")
 }
 
+/// Run extra shell code at the end of the fake bundle command.
 pub(super) fn write_fake_git_with_bundle_epilogue(dir: &Path, bundle_epilogue: &str) -> PathBuf {
     let git = dir.join("fake-git.sh");
     let log_path = shell_quote_path(&dir.join("fake-git.log"));
@@ -306,6 +302,8 @@ fn write_fake_askpass(dir: &Path) -> PathBuf {
     askpass
 }
 
+/// Configure cloning under the test directory with a fake Git executable and
+/// credential helper.
 pub(super) fn git_clone_config_for_test(
     temp: &tempfile::TempDir,
     fake_git: PathBuf,
@@ -324,19 +322,14 @@ pub(super) fn git_clone_config_for_test(
     .unwrap()
 }
 
+/// A cache with an unreachable upstream and 1 KiB size limits.
 pub(super) fn nix_cache_config_for_test() -> VmHttpNixCacheConfig {
     VmHttpNixCacheConfig::new("http://127.0.0.1:9", ByteSize::kib(1), ByteSize::kib(1)).unwrap()
 }
 
-/// Bind a free TCP port and release it, returning the port number — so a
-/// test of the *fixed*-port binder has a port that is (momentarily) free.
-///
-/// "Momentarily" is load-bearing: between the probe releasing the port and the
-/// caller re-binding it, any other test in this binary (hundreds bind
-/// `127.0.0.1:0`) can be handed the same number. Linux picks ephemeral ports
-/// from a random offset, so this is a real (if rare) CI failure, not a
-/// theoretical one. Callers must therefore tolerate `AddrInUse` and retry;
-/// see [`bind_fixed_port_that_was_free`].
+/// Return a port that was free when probed. Another test may claim it before the
+/// caller binds, so retry on `AddrInUse` as [`bind_fixed_port_that_was_free`]
+/// does.
 async fn free_port() -> u16 {
     let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
     probe.local_addr().unwrap().port()
@@ -443,18 +436,19 @@ fn request(source: Ipv4Addr, authorization: Option<String>) -> VmHttpRequest {
     )
 }
 
-/// The contract declaration `writ-vm` puts on every request it originates.
-/// Full-dispatch tests send it because the guest they stand in for does; a test
-/// that omits it is now asserting the *refusal* path, which is what
-/// `the_contract_header_decides_exactly_the_routes_that_require_it` is for.
+/// The version header value a compatible `writ-vm` sends. Omit it to test a guest
+/// that does not declare its version.
 pub(super) fn declared_contract() -> String {
     VM_HTTP_CONTRACT_VERSION.to_string()
 }
 
+/// Build the guest's bearer `Authorization` value.
 pub(super) fn bearer(value: &str) -> String {
     format!("Bearer {value}")
 }
 
+/// Build the HTTP Basic `Authorization` value Nix sends with the session token as
+/// its password.
 pub(super) fn basic(value: &str) -> String {
     format!(
         "Basic {}",
@@ -463,6 +457,8 @@ pub(super) fn basic(value: &str) -> String {
     )
 }
 
+/// Serve one raw HTTP reply and capture the request. Return the server URL and
+/// the shared capture buffer.
 pub(super) async fn serve_raw_http_once(response: String) -> (String, Arc<Mutex<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -836,15 +832,9 @@ async fn disabled_agent_run_config_route_is_not_found() {
     assert_eq!(response.status, VmHttpStatus::NotFound);
 }
 
-/// **The contract header is what makes the difference, and only where it should.**
-///
-/// Driven over the whole endpoint map, so totality comes from
-/// `the_endpoint_map_covers_every_route`: a new route joins this test the moment
-/// it is documented, and must then behave as its own `contract_check` says.
-///
-/// For an exempt route the header must be *inert* — a third-party client will
-/// never send one, so any difference is a client we would break. For a required
-/// route it must be decisive.
+/// Check each documented endpoint with and without a version header. A required
+/// route must refuse an incompatible guest. On an exempt route the header must
+/// make no difference.
 #[tokio::test]
 async fn the_contract_header_decides_exactly_the_routes_that_require_it() {
     let session = session_for_subnet(loopback_host());
@@ -1484,20 +1474,10 @@ async fn a_pre_split_proxy_path_is_unknown_and_records_nothing() {
     );
 }
 
-/// The Stage-6 capstone oracle: **every** registered brokered route, driven
-/// end to end through the dispatcher, leaves a complete `(request, outcome)`
-/// audit pair.
-///
-/// This is the executable form of "complete by construction". The loop is
-/// driven by [`BrokeredRoute::ALL_NAMES`], which the route-table macro generates
-/// from the enum definition itself — so a new capability cannot be added
-/// without appearing here, and the `_` arm below fails loudly until it is
-/// actually driven. Coverage therefore grows with the route table rather than
-/// with anyone remembering to write a test.
-///
-/// Each route is checked twice over: a non-vacuity guard (the drive really
-/// recorded a request row, so a silently-skipped drive cannot pass) and the
-/// pair assertion itself.
+/// Send a request through every brokered route. Check that it actually recorded a
+/// request, then check that it recorded the corresponding outcome.
+/// [`BrokeredRoute::ALL_NAMES`] includes every variant so a new route needs a
+/// test case here.
 mod brokered_route_audit_oracle {
     use super::super::claude_proxy::VM_CLAUDE_MESSAGES_PATH;
     use super::super::openai_proxy::VM_OPENAI_RESPONSES_PATH;
@@ -1542,13 +1522,9 @@ mod brokered_route_audit_oracle {
         }
     }
 
-    /// The broker the audit oracles drive: every service configured, a real
-    /// bare mirror behind flake provisioning, a launched agent run for the
-    /// outcome route to resume, and mock upstreams for the two proxies.
-    ///
-    /// Shared by the pair oracle and the contract-refusal oracle below, so both
-    /// speak to the *same* broker — a refusal that recorded nothing against a
-    /// differently-configured broker would prove much less.
+    /// Configure all services, including mock model providers, a real mirror for
+    /// the flake and a launched run waiting for its outcome. Use the same setup
+    /// to compare accepted and refused requests.
     struct AuditOracleBroker {
         state: Arc<BrokerState<Box<dyn SecretStore>>>,
         session: VmHttpSession,
@@ -1789,6 +1765,22 @@ mod brokered_route_audit_oracle {
             // before the assertions below.
             drop(dispatch);
 
+            // A refused request also records a pair, so check that the proxies
+            // really forwarded theirs.
+            let forwarded_path = match route {
+                "ClaudeProxy" => Some("messages"),
+                "OpenAiProxy" => Some("responses"),
+                _ => None,
+            };
+            if let Some(path) = forwarded_path {
+                let mut forwarded = false;
+                for upstream in &broker._upstreams {
+                    let requests = upstream.received_requests().await.unwrap();
+                    forwarded |= requests.iter().any(|r| r.url.path().ends_with(path));
+                }
+                assert!(forwarded, "`{route}` did not reach its upstream");
+            }
+
             assert!(
                 state.audit.table_row_count_for_test(outcome_table) > before,
                 "driving `{route}` recorded no `{outcome_table}` row — the drive did not reach \
@@ -1806,14 +1798,9 @@ mod brokered_route_audit_oracle {
         }
     }
 
-    /// **A refused guest reaches no effect and records nothing.**
-    ///
-    /// Drives the *same* requests as the pair oracle above, against the *same*
-    /// broker, through the production dispatch and without a contract
-    /// declaration. Reusing `drive_for` is what makes this non-vacuous: the
-    /// oracle above proves those exact drives reach the effect and record a
-    /// pair, so a run here that records nothing did so because it was refused,
-    /// not because the drive was inert.
+    /// Repeat the requests that produced complete audit entries above, this time
+    /// without declaring a contract version. A refusal on a required route must
+    /// happen before the operation starts or creates an audit entry.
     #[tokio::test]
     async fn a_guest_that_declares_no_contract_records_nothing_on_a_required_route() {
         let broker = AuditOracleBroker::build().await;
@@ -1878,8 +1865,8 @@ mod brokered_route_audit_oracle {
             )
         };
         match route {
-            "ClaudeProxy" => post(VM_CLAUDE_MESSAGES_PATH, b"{}".to_vec()),
-            "OpenAiProxy" => post(VM_OPENAI_RESPONSES_PATH, b"{}".to_vec()),
+            "ClaudeProxy" => post(VM_CLAUDE_MESSAGES_PATH, br#"{"model":"m"}"#.to_vec()),
+            "OpenAiProxy" => post(VM_OPENAI_RESPONSES_PATH, br#"{"model":"m"}"#.to_vec()),
             "NixCache" => (
                 VmHttpRequest::new(
                     "GET",

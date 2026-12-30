@@ -1,20 +1,11 @@
-//! Supervise a host subprocess with a timeout and process-group SIGKILL.
+//! Run a host tool such as `git` or `nix flake archive` with a timeout and a limit
+//! on captured output. Use [`run_supervised`] from async code or
+//! [`run_supervised_blocking`] for a synchronous caller.
 //!
-//! Several host flows shell out to long-running tools against untrusted
-//! inputs — VM clone/push replay drive `git`, flake-input provisioning
-//! drives `nix flake archive`. Each independently needs the same delicate
-//! mechanism: resolve the program before the environment is cleared, spawn
-//! it as the leader of its own process group, bound its wall-clock with a
-//! timeout, and on timeout (or even on normal exit) SIGKILL the whole group
-//! so no helper the tool forked into the group can outlive it or hold a
-//! captured stdout pipe open.
-//!
-//! This module is that shared core. Callers own the policy: they build the
-//! [`Command`] (program, argv, env, cwd, stdin) and map the
-//! program-agnostic [`SupervisorError`] into their own step-tagged error
-//! types. The supervisor owns only the parts that are subtle and must not
-//! diverge between callers: the race-free `waitid(WNOWAIT)` observation, the
-//! process-group kill, and the stdout/stderr drains.
+//! Choose the program, arguments, environment and working directory. If you clear
+//! the child's environment, call [`resolve_program`] first. The supervisor starts a
+//! new process group and sends `SIGKILL` to that group even when the command exits
+//! normally, so helpers left in the group cannot keep working.
 
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -32,104 +23,63 @@ use capture::{Absorb, CaptureBuffer, CapturePolicy};
 
 const CHILD_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
-/// How long to wait for the leader to be reapable after the group kill, on the
-/// arms that kill a child they have *not* observed exit.
-///
-/// Those arms tolerate `EPERM` from `killpg` as "the group is already empty",
-/// which is sound for a child this process could signal. It is not sound for a
-/// child it could not: a command launched through `sudo` becomes root (sudo
-/// `exec`s it directly when no policy close hook is needed, so this is the
-/// *direct* child, not a descendant), and an unprivileged parent's `kill(2)`
-/// on it is a real permission failure wearing the same errno. Reaping such a
-/// child would block until it chose to exit, which is exactly the unbounded
-/// wait the whole-call deadline exists to rule out.
-///
-/// So the reap gets a grace period rather than forever. It is generous next to
-/// the microseconds a successful `killpg` needs, and giving up on it costs at
-/// most one unreaped child — which the caller is about to report as a timeout
-/// anyway, and whose lifetime is the privileged side's to bound.
+/// How long the async supervisor waits to reap a child after sending `SIGKILL`. A
+/// command run through `sudo` can become a privileged process the parent cannot
+/// signal. On macOS the resulting `EPERM` can also mean the group is empty. Bound
+/// the wait in case the child is still running.
 const POST_KILL_REAP_GRACE: Duration = Duration::from_secs(5);
 
-/// Upper bound on captured stderr. A [`StderrMode::Capture`] child's stderr is
-/// drained to EOF (so it never stalls on a full pipe) but only a line-aligned
-/// tail of at most this many bytes is retained: a verbose or hostile child
-/// cannot make the host buffer unbounded diagnostics, and a tool's fatal
-/// message is typically its last line, so the tail is the informative part.
+/// Maximum number of stderr bytes to keep. Retain the end of the stream because a
+/// tool often reports the cause of failure just before exiting.
 pub(crate) const STDERR_CAPTURE_TAIL_CAP: usize = 8 * 1024;
 
-/// Whether the supervisor should capture the child's stdout or discard it.
-///
-/// Stdin is the caller's responsibility (set on the [`Command`] before calling
-/// [`run_supervised`]); the supervisor manages stdout and stderr because those
-/// are the channels whose pipes it must drain to avoid a deadlock against a
-/// child that writes more than one pipe buffer's worth.
-///
-/// [`Capture`](StdoutMode::Capture) carries an explicit `byte_cap`: the drain
-/// retains at most that many bytes, and a child that writes more is rejected
-/// (the group is SIGKILLed and the run surfaces
-/// [`SupervisedOutcome::StdoutCapExceeded`]) instead of letting the host buffer
-/// unbounded output. Callers that process untrusted input (a guest-controlled
-/// git bundle whose `rev-list` output the broker parses one object per line)
-/// rely on this bound to keep a hostile input from OOM-killing the broker.
+/// Choose whether to retain the command's stdout. When parsing data such as a Git
+/// object list, require a complete result within a known size limit.
 #[derive(Copy, Clone)]
 pub(crate) enum StdoutMode {
+    /// Discard stdout without buffering it.
     Discard,
+    /// Return all of stdout if it fits. Otherwise stop the group and report
+    /// [`SupervisedOutcome::StdoutCapExceeded`].
     Capture { byte_cap: usize },
 }
 
-/// Whether the supervisor should capture the child's stderr or discard it.
-///
-/// Capture is bounded (see [`STDERR_CAPTURE_TAIL_CAP`]) and tail-biased, so it
-/// is safe even against a child that streams unbounded diagnostics. Callers
-/// that must not retain any child diagnostics at all (e.g. a hostile flake
-/// evaluation) pass [`StderrMode::Discard`].
+/// Choose how much of the command's diagnostic output to retain.
 #[derive(Copy, Clone)]
 pub(crate) enum StderrMode {
+    /// Discard stderr, for example when evaluating an untrusted flake.
     Discard,
+    /// Keep at most [`STDERR_CAPTURE_TAIL_CAP`] bytes from the end of stderr.
     Capture,
 }
 
-/// The result of a supervised run that spawned and was waited on without a
-/// supervisor-level failure. A non-zero exit is *not* an error here — it is
-/// reported as [`SupervisedOutcome::Exited`] with the failing status, so the
-/// caller decides whether a non-success exit is fatal for its flow.
+/// How a supervised command ended. Inspect the status in [`Self::Exited`] to
+/// distinguish success from a nonzero exit.
 pub(crate) enum SupervisedOutcome {
+    /// The command finished and the supervisor collected its exit status.
     Exited {
         status: ExitStatus,
-        /// The child matched the phantom-SIGKILL signature — see
-        /// [`matches_born_dead_signature`], which explains why this is a
-        /// *heuristic* and not the proof of non-execution an earlier version
-        /// claimed. Only ever true on the blocking arm, which is where the
-        /// observation is taken.
-        ///
-        /// This is evidence, not a licence. It does **not** authorise replaying a
-        /// non-idempotent command: a child that ran, took effect, and was then
-        /// killed matches this signature too. Only retry on it when replaying the
-        /// command is harmless on the command's own merits.
+        /// The blocking supervisor saw a missing PID immediately after spawn and a
+        /// `SIGKILL` exit. The command could still have run. Retry only if
+        /// repeating the operation is safe. Always false for the async supervisor.
         born_dead_signature: bool,
+        /// Complete stdout when captured, otherwise empty.
         stdout: Vec<u8>,
-        /// Line-aligned tail-capped stderr when the run used
-        /// [`StderrMode::Capture`], empty under [`StderrMode::Discard`]. Not yet
-        /// redacted — a caller that may have bound a secret into the child's
-        /// environment must sanitise this before surfacing it. The line
-        /// alignment guarantees truncation can only strand *complete* lines, so
-        /// a caller redacting per line/segment need never chase a mid-line
-        /// fragment left by the cap.
+        /// Last bytes of stderr, or empty if discarded. Truncation drops through
+        /// the first newline in the retained bytes so a cut line cannot leak a
+        /// partial credential. Redact secrets before displaying the remaining text.
         stderr: Vec<u8>,
     },
+    /// The command or its output pipes were still open at the deadline.
     TimedOut,
-    /// The child wrote more than the [`StdoutMode::Capture`] `byte_cap` to
-    /// stdout, so the supervisor stopped draining and SIGKILLed the whole
-    /// group. `cap` is the exceeded bound. No stdout is returned: it is
-    /// deliberately discarded rather than surfaced truncated, because a caller
-    /// that parses the output (e.g. one object per `rev-list` line) must reject
-    /// the whole run, not act on a prefix. Only ever produced under
-    /// [`StdoutMode::Capture`]; a [`StdoutMode::Discard`] run cannot reach it.
-    StdoutCapExceeded {
-        cap: usize,
-    },
+    /// The child wrote more than `cap` bytes to captured stdout. The supervisor
+    /// stopped the group and discarded the partial result. A truncated `git
+    /// rev-list`, for example, could look like a complete list of fewer objects.
+    StdoutCapExceeded { cap: usize },
 }
 
+/// A failure to prepare, run or monitor a command. A normal command failure is
+/// reported in [`SupervisedOutcome::Exited`].
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum SupervisorError {
     #[error(
@@ -165,21 +115,13 @@ pub(crate) enum SupervisorError {
     CaptureRead(std::io::Error),
 }
 
-/// Spawn `command` as a process-group leader, wait up to `timeout` for it to
-/// exit, then SIGKILL the whole group regardless of outcome.
+/// Run `command` in its own process group. Set the program, arguments, environment,
+/// working directory and stdin first. The supervisor configures stdout and stderr
+/// and sends `SIGKILL` to the group on exit, timeout or excess stdout.
 ///
-/// `timeout` bounds the whole call, including the capture drains. The one
-/// thing that can run past it is reaping a child the group kill did not
-/// actually kill, which is bounded separately by [`POST_KILL_REAP_GRACE`] and
-/// then abandoned — so the true worst case is `timeout + POST_KILL_REAP_GRACE`
-/// and never longer.
-///
-/// The caller must have fully configured `command` (program, argv, env, cwd,
-/// stdin) *except* stdout, stderr, and the process group, which this function
-/// sets from `stdout_mode`/`stderr_mode` and `process_group(0)` so the
-/// kill-the-group contract holds. The returned [`SupervisedOutcome`]
-/// distinguishes a clean exit (with its status and any captured stdout/stderr)
-/// from a timeout.
+/// The timeout starts after spawn and covers both the command and collection of its
+/// output. Waiting to reap a killed child may take up to [`POST_KILL_REAP_GRACE`]
+/// longer.
 pub(crate) async fn run_supervised(
     command: &mut Command,
     timeout: Duration,
@@ -203,11 +145,9 @@ pub(crate) async fn run_supervised(
     let mut child = process_spawn::spawn_async(command)
         .await
         .map_err(SupervisorError::Spawn)?;
-    // One deadline for the whole supervised call, taken once the child exists so
-    // spawn-refusal retries do not eat the caller's budget. Everything that can
-    // block afterwards — the exit poll *and* the capture drains — is bounded by
-    // it, because "wait up to `timeout`" is a promise about the call, not about
-    // one of the things the call waits on.
+    // Start one deadline after spawn so retries during spawn do not use the
+    // command's time budget. A helper can keep a pipe open after the child exits,
+    // so reading output must use the same deadline.
     let deadline = tokio::time::Instant::now() + timeout;
     let pid = child.id().ok_or(SupervisorError::MissingProcessId)?;
     let pgid = process_group_id(pid)?;
@@ -360,25 +300,15 @@ pub(crate) async fn run_supervised(
     }
 }
 
-/// Reap a child that was killed rather than observed exiting, under
-/// [`POST_KILL_REAP_GRACE`].
-///
-/// A successful group kill makes this return at once. A kill that did not take
-/// — see [`POST_KILL_REAP_GRACE`] — would otherwise block forever, so the wait
-/// is abandoned and the child left unreaped. Dropping the [`Command`]'s child
-/// afterwards detaches it; it was already outside this process's control, and
-/// the caller's outcome (a timeout, or a rejected capture) does not depend on
-/// its status.
+/// Give a killed child up to [`POST_KILL_REAP_GRACE`] to exit. If the signal did
+/// not reach it, return without waiting any longer. Timeout and excess-output
+/// results need no exit status.
 async fn reap_after_kill(child: &mut tokio::process::Child) {
     let _ = tokio::time::timeout(POST_KILL_REAP_GRACE, child.wait()).await;
 }
 
-/// Drop both capture drains without waiting for EOF.
-///
-/// For the timeout and cap-rejection outcomes the captured bytes are discarded
-/// by contract, so there is nothing to wait for — and waiting is precisely what
-/// must not happen, because the reason we are here may be a child (or an escaped
-/// descendant) that never closes the pipe.
+/// Cancel both reads without waiting for EOF. The result discards all output, and a
+/// descendant outside the process group could keep the pipe open.
 fn abort_captures(
     stdout_drain: Option<tokio::task::JoinHandle<DrainOutput>>,
     stderr_drain: Option<tokio::task::JoinHandle<DrainOutput>>,
@@ -388,34 +318,16 @@ fn abort_captures(
     }
 }
 
-/// What a finished capture drain produced.
-///
-/// `read_error` is kept *beside* the bytes rather than replacing them because
-/// the two streams want opposite things from a failed read: a failed stdout read
-/// must sink the whole run (its bytes are parsed as data), while a failed stderr
-/// read should still yield whatever diagnostic arrived. Returning `Result` would
-/// force one of those two to be wrong.
+/// Captured bytes and any error that interrupted the read. A failed stdout read
+/// invalidates the result. Partial stderr can still help diagnose a failure.
 struct DrainOutput {
     bytes: Vec<u8>,
     read_error: Option<std::io::Error>,
 }
 
-/// Drain `reader` under `policy`, publishing an overrun to `capped` as soon as
-/// it happens so the supervisor's poll loop can break out and SIGKILL the group
-/// rather than waiting for the wall clock.
-///
-/// The whole stream is consumed under [`CapturePolicy::TailCap`] so the child
-/// never stalls on a full pipe; under [`CapturePolicy::RejectOverCap`] the drain
-/// stops at the overrun, because the capture is already void and the group is
-/// about to die. All byte accounting — the bound, the tail alignment, the
-/// discard-on-overrun — lives in [`CaptureBuffer`], shared with the blocking
-/// supervisor.
-///
-/// A read error ends the drain but is *reported*, never folded into EOF. An
-/// earlier version returned the bytes accumulated so far and dropped the error,
-/// which is indistinguishable at the call site from the child having closed the
-/// stream deliberately — so a truncated `rev-list` read as a complete, shorter
-/// object list.
+/// Read until EOF, a read error or rejection by the capture policy. Signal excess
+/// stdout immediately through `capped` so the supervisor can stop the group. Keep
+/// reading truncated stderr to prevent a full pipe from blocking the child.
 async fn drain_under_policy<R>(
     mut reader: R,
     policy: CapturePolicy,
@@ -462,23 +374,9 @@ enum CaptureJoin {
     DeadlineExpired,
 }
 
-/// Join a capture drain, but never past `deadline`.
-///
-/// A drain reaches EOF only once *every* fd on the pipe's write end is closed.
-/// The group SIGKILL closes the ones held by the child and by anything it forked
-/// into the group — but a descendant that called `setsid` has left the group
-/// entirely, survives the kill, and keeps the write end open. Verified on this
-/// platform: with such a helper alive, `killpg` reports `EPERM` (the group is
-/// already empty) and the pipe never reaches EOF, so an unbounded join here
-/// outlives the supervisor's advertised wall-clock bound *indefinitely* — the
-/// one failure mode a timeout exists to prevent.
-///
-/// On expiry the task is **aborted**, releasing the read end. Note the
-/// `&mut handle`: `timeout_at` would otherwise consume the `JoinHandle`, and
-/// dropping a `JoinHandle` *detaches* the task rather than cancelling it — so the
-/// drain would keep running, holding the fd, in exactly the scenario this
-/// function exists to bound. Every supervised run against such a child would leak
-/// one task and one descriptor.
+/// Wait for captured output until `deadline`, then cancel the reader. A descendant
+/// that leaves the process group can keep the write end open after the group is
+/// killed.
 async fn join_capture(
     handle: Option<tokio::task::JoinHandle<DrainOutput>>,
     deadline: tokio::time::Instant,
@@ -486,6 +384,8 @@ async fn join_capture(
     let Some(mut handle) = handle else {
         return CaptureJoin::NotCaptured;
     };
+    // Borrow the handle so we can abort the task on timeout. Dropping a Tokio
+    // handle would leave the task running with its pipe still open.
     match tokio::time::timeout_at(deadline, &mut handle).await {
         Ok(Ok(output)) => CaptureJoin::Finished(output),
         // The drain task panicked or was cancelled. It holds the only copy of
@@ -504,85 +404,37 @@ async fn join_capture(
     }
 }
 
-/// Probe taken immediately after `spawn()` returns and before we touch the
-/// child: `true` when `getpgid(pid)` reports `ESRCH`, i.e. the kernel has no
-/// process with that pid.
-///
-/// This is the mark left by the macOS "phantom SIGKILL" (see
-/// `docs/known-test-flakes.md`): `spawn()` succeeds and yields a pid whose
-/// process is already gone microseconds later. Roughly 1 spawn in 2000 under the
-/// parallel test suite's load.
-///
-/// # What this does *not* establish
-///
-/// It does not establish that the child never ran. `f36b4c0` introduced this
-/// probe reasoning from the zombie rule — that an exited-but-unreaped child still
-/// holds a process-table entry, so `getpgid` on it would succeed and `ESRCH`
-/// could only mean the pid never became a live process. That rule holds on Linux
-/// and **not on this platform**: XNU's pid lookup excludes zombies, so `getpgid`
-/// answers `ESRCH` for a child that ran, took effect, and exited. See
-/// `getpgid_does_not_portably_prove_a_child_never_ran`, which demonstrates it
-/// against a child that writes a file before dying.
-///
-/// So the observation is a *signature*, not a proof, and the caller — not this
-/// module — has to decide what may be replayed on the strength of it. See
+/// Did `getpgid` report `ESRCH` just after spawn? On macOS this can happen even
+/// when the child ran and exited. Use this observation only with
 /// [`matches_born_dead_signature`].
 pub(crate) fn pid_absent_when_probed(pid: u32) -> bool {
+    // XNU excludes zombies from this lookup. A child can write a file and exit
+    // before this probe even though its PID is still reserved until we reap it.
     // SAFETY: `getpgid` is async-signal-safe and reads no memory we own.
     let probed = unsafe { libc::getpgid(pid as libc::pid_t) };
     probed == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
-/// Whether a finished child matches the phantom-SIGKILL signature: its pid was
-/// already absent when probed, and it ended on `SIGKILL`.
+/// Check for the macOS failure where a just-spawned PID is already absent and the
+/// child dies by `SIGKILL`. See `docs/known-test-flakes.md`.
 ///
-/// **This is a heuristic, deliberately not named as a proof.** It narrows the
-/// population of children that might have been discarded before doing anything
-/// useful; it cannot certify that any particular one was, because neither
-/// conjunct excludes a child that ran:
-///
-/// * `pid_absent` — see [`pid_absent_when_probed`]: `ESRCH` does not distinguish
-///   "never existed" from "exited without being reaped" on this platform.
-/// * `SIGKILL` — narrows to a child that did not exit under its own control, so
-///   an ordinary success or failure never matches. It does not say *when* the
-///   kill landed, and a child killed after committing its ref matches too.
-///
-/// A caller may therefore only retry on this if replaying the command is harmless
-/// **on the command's own merits** — because it is idempotent, or because git
-/// refuses it outright the second time. `notes_repo::OnBornDead` is where that
-/// judgement is recorded, per invocation. What must not happen is what the
-/// previous formulation invited: treating this as a licence to replay an
-/// arbitrary non-idempotent command.
-///
-/// Note what is deliberately *not* used: emptiness of stdout or stderr. A
-/// `Discard` stdout is empty by construction, so for mutating callers that test
-/// would be vacuous.
+/// A Git command that updates a ref and then gets killed can match both conditions.
+/// Retry only commands that are safe to repeat even if their effects have already
+/// taken place.
 pub(crate) fn matches_born_dead_signature(pid_absent: bool, status: &ExitStatus) -> bool {
     use std::os::unix::process::ExitStatusExt;
+    // Empty output says nothing about whether the child ran. A caller may have
+    // discarded the whole stream.
     pid_absent && status.signal() == Some(libc::SIGKILL)
 }
 
-/// Blocking twin of [`run_supervised`], for callers that are not on an async
-/// runtime.
+/// Run a command synchronously with the same output limits and group cleanup as
+/// [`run_supervised`]. Pass `Some(bytes)` to write those bytes to stdin or `None`
+/// for a null input stream.
 ///
-/// Same guarantees, same [`SupervisedOutcome`], same [`CaptureBuffer`] byte-cap
-/// policy, same process-group SIGKILL: the point of having this at all is that a
-/// synchronous caller should not have to choose between "no timeout" and "become
-/// async". `notes_repo` is the caller — it holds a `std::sync::Mutex` across the
-/// whole git invocation, which cannot be held across an `await`, so making it
-/// async would trade this problem for a worse one.
-///
-/// Unlike the async twin this also owns **stdin**, because a blocking caller
-/// cannot write stdin and drain stdout concurrently without either a thread or
-/// this loop. Writing stdin to completion *before* draining stdout deadlocks
-/// against a child that fills its stdout pipe while we are still writing, so
-/// stdin is driven non-blockingly alongside the reads.
-///
-/// One event loop does everything: `poll(2)` on whichever of stdin/stdout/stderr
-/// is still live, a `waitid(WNOWAIT)` exit probe, and a deadline check. Because
-/// every phase is inside the one deadline, this bounds the *whole* call — even
-/// the post-exit drain, where a stray process holding an inherited pipe open
-/// could otherwise stall forever.
+/// The timeout covers the child and its input and output pipes after spawn. The
+/// supervisor still waits to reap the child after signalling the group. Use this
+/// version for commands the parent can kill.
 pub(crate) fn run_supervised_blocking(
     command: &mut std::process::Command,
     timeout: Duration,
@@ -600,12 +452,8 @@ pub(crate) fn run_supervised_blocking(
     )
 }
 
-/// [`run_supervised_blocking`] with an injectable proof-of-life probe.
-///
-/// A genuinely born-dead child cannot be forged on demand — the kernel decides —
-/// so a test that wants to drive the born-dead path supplies its own probe.
-/// It is an explicit argument rather than hidden indirection, and
-/// [`run_supervised_blocking`] is the only production caller.
+/// Like [`run_supervised_blocking`], with a caller-supplied PID check so tests can
+/// exercise the missing-PID case reliably.
 pub(crate) fn run_supervised_blocking_probed(
     command: &mut std::process::Command,
     timeout: Duration,
@@ -636,17 +484,12 @@ pub(crate) fn run_supervised_blocking_probed(
 
     let mut child = process_spawn::spawn(command).map_err(SupervisorError::Spawn)?;
 
-    // Probe before touching the child: the zombie rule this relies on only holds
-    // while the child is unreaped, so it has to happen here and nowhere later.
+    // Probe immediately while we still hold the child's PID. The result alone
+    // cannot tell us whether the command ran.
     let pid_absent = probe(child.id());
 
-    // Everything after the spawn runs inside `supervise_blocking_child` so that
-    // *no* error path can return while the child is still un-reaped. `?` on a
-    // post-spawn failure (an `fcntl`, a `poll`, a `waitid`) would otherwise skip
-    // the `child.wait()` below, and `std::process::Child::drop` deliberately does
-    // not reap — so each such failure would leave a zombie until the daemon
-    // exits. The failures are individually near-impossible; the leak is
-    // unbounded, which is the asymmetry that matters.
+    // Handle failures after spawn here so all paths signal and reap the child.
+    // Dropping `std::process::Child` alone leaves a zombie.
     let pgid = match process_group_id(child.id()) {
         Ok(pgid) => pgid,
         Err(err) => {
@@ -686,16 +529,11 @@ pub(crate) fn run_supervised_blocking_probed(
     };
 
     if !child_exited {
-        // We are about to signal a group we have not reaped, so an empty group is
-        // benign here however we arrived: the child may have raced us between the
-        // deadline and this kill, and an over-cap rejection has already closed
-        // stdout and may have SIGPIPE'd it. See `kill_process_group` for why
-        // "empty" is the only thing EPERM can mean while the leader is unreaped.
+        // The command may have exited after the deadline, or closed stdout on
+        // `SIGPIPE` after a rejected capture. An empty group is harmless while the
+        // leader's PID is still ours and we can signal the child.
         cleanup_guard.tolerate_empty_group();
-        // Hold a kill failure rather than returning on it: we still owe the child
-        // a `wait`, and `std::process::Child::drop` does not reap. Returning here
-        // would surface the right error and leak a process — the same trap as the
-        // post-spawn paths above, one arm further on.
+        // Reap the child even if signalling failed.
         if let Err(err) = cleanup_guard.kill_now() {
             let _ = child.wait();
             cleanup_guard.disarm();
@@ -742,15 +580,10 @@ pub(crate) fn run_supervised_blocking_probed(
     }
 }
 
-/// The verdict on stdin delivery for a child that exited.
-///
-/// A born-dead child is retried whole by the caller, so nothing about its
-/// stdin is a delivery failure: its `EPIPE` is a symptom of the phantom kill,
-/// and the held error is discarded in exactly that case. In every other case a
-/// write error is surfaced as [`SupervisorError::StdinWrite`], and so are bytes
-/// still in hand with no error: a child that exits between one successful
-/// write and the next attempt (which would have failed) has not read them, and
-/// `git hash-object --stdin` exiting 0 at that point names a truncated body.
+/// Report any input the supervisor could not write. For example, `git hash-object
+/// --stdin` can exit successfully after hashing only a prefix. Preserve the
+/// missing-PID and `SIGKILL` result in preference to a broken-pipe error so the
+/// caller can decide whether a retry is safe.
 fn settle_stdin_delivery(
     total: usize,
     undelivered: usize,
@@ -780,13 +613,8 @@ fn settle_stdin_delivery(
     Ok(())
 }
 
-/// The event loop of [`run_supervised_blocking`], factored out so its caller can
-/// guarantee the child is reaped on every error path.
-///
-/// Returns how the child left the loop plus the two capture buffers. Does not
-/// reap, kill on the way out, or interpret the exit status: those belong to the
-/// caller, which is the only place that can sequence them correctly against the
-/// cleanup guard.
+/// Drive stdin, stdout and stderr until exit, timeout or excess stdout. The caller
+/// must reap the child even when this loop returns an error.
 fn supervise_blocking_child(
     child: &mut std::process::Child,
     cleanup_guard: &mut ProcessGroupCleanupGuard,
@@ -796,9 +624,9 @@ fn supervise_blocking_child(
 ) -> Result<BlockingRunState, SupervisorError> {
     let pgid = process_group_id(child.id())?;
 
-    // `Option` is the "still live" marker for each stream: taking a handle out
-    // closes that fd, which is exactly how we signal EOF to the child (stdin) or
-    // stop reading (an over-cap stdout).
+    // Read and write concurrently. Finishing stdin first can deadlock if the child
+    // fills stdout before reading the remaining input. Taking a stream out of its
+    // `Option` closes that pipe.
     let mut stdin_pipe = child.stdin.take();
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
@@ -820,9 +648,7 @@ fn supervise_blocking_child(
         cap: STDERR_CAPTURE_TAIL_CAP,
     });
     let mut stdin_remaining = stdin_input.unwrap_or(&[]);
-    // Bytes written so far, plus the failure, when a stdin write did not
-    // complete. Settled after the wait, because a born-dead child surfaces here
-    // first as `EPIPE`.
+    // Keep a failed write until we know whether the child died by `SIGKILL`.
     let mut stdin_write_error: Option<(usize, std::io::Error)> = None;
     let mut stdout_read_error: Option<std::io::Error> = None;
 
@@ -843,17 +669,9 @@ fn supervise_blocking_child(
         }
         let now = std::time::Instant::now();
         if now >= deadline {
-            // Reaching here means we did *not* finish: the arm above already
-            // broke out with `Exited` if the child was gone and both captures had
-            // hit EOF. So either the child is still alive, or something still
-            // holds a capture pipe open and its output is incomplete.
-            //
-            // Report a timeout in both cases. An earlier version returned
-            // `Exited` when the leader had been seen to exit, reasoning that the
-            // caller should get the command's real status — but that hands back a
-            // *truncated* stdout as a successful result, and `for-each-ref`
-            // output one refname per line is indistinguishable from a complete,
-            // shorter listing. Losing notes silently is far worse than a timeout.
+            // A child may have exited while a helper still holds a pipe open. A
+            // partial `git for-each-ref` result can look like a complete list and
+            // cause the caller to lose notes. Timeout applies to both exit and EOF.
             observation = ChildExitObservation::TimedOut;
             break;
         }
@@ -958,16 +776,9 @@ struct BlockingRunState {
     stdout_buf: CaptureBuffer,
     stderr_buf: CaptureBuffer,
     child_exited: bool,
-    /// The capture read ends, still open, handed back so the *caller* decides when
-    /// they close.
-    ///
-    /// They used to be locals, dropped when this function returned — which closed
-    /// them before the caller's `killpg`. A child still writing then took
-    /// `SIGPIPE` and died in that window, leaving an empty process group, and
-    /// macOS answers `EPERM` for a `killpg` on an empty group: a plain timeout was
-    /// reported as `KillProcessGroup` instead. Reproduced at roughly 1 run in 24
-    /// of `times_out_a_child_that_floods_stderr_forever`. There is no reason to
-    /// SIGPIPE a child we are about to SIGKILL.
+    /// Keep these pipe readers open until the caller signals the group. Closing
+    /// them first can kill a writer with `SIGPIPE` and leave an empty group. On
+    /// macOS that can turn a timeout into an `EPERM` error.
     retained_captures: (
         Option<std::process::ChildStdout>,
         Option<std::process::ChildStderr>,
@@ -976,8 +787,7 @@ struct BlockingRunState {
     /// error when the child exited between a successful write and the next
     /// attempt, which would have failed.
     stdin_undelivered: usize,
-    /// Set when a stdin write failed; settled by the caller, because a
-    /// born-dead child shows up here first and must be retried, not reported.
+    /// Write failure to interpret once the caller knows the exit status.
     stdin_write_error: Option<(usize, std::io::Error)>,
     /// Set when reading captured stdout failed, which invalidates the capture.
     stdout_read_error: Option<std::io::Error>,
@@ -1027,30 +837,13 @@ fn poll_wait(fds: &mut [libc::pollfd], slice: Duration) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Most reads one [`drain_available`] call will perform before yielding back to
-/// the supervisor loop, even if more data is waiting.
-///
-/// This is what makes the blocking supervisor's timeout **unconditional**. Without
-/// it, the drain reads until the pipe runs dry, so a child (or a group of them)
-/// refilling the pipe at least as fast as one reader empties it would keep the
-/// single-threaded loop inside the drain and starve the deadline check. In
-/// practice a lone reader out-paces a lone writer and `EAGAIN` arrives quickly —
-/// but "in practice" is a scheduling accident, not a guarantee, and a bound we
-/// cannot state is a bound we do not have. Capping the reads per call costs one
-/// extra `poll` per 512 KiB of output and makes the deadline hold by construction.
+/// Maximum reads before the blocking supervisor checks the deadline again. A child
+/// writing continuously might never let the pipe run dry.
 const MAX_READS_PER_DRAIN: usize = 64;
 
-/// Read what is currently available from `pipe` into `buffer` — at most
-/// [`MAX_READS_PER_DRAIN`] reads — taking the pipe out of `pipe` on EOF, on an
-/// over-cap rejection, or on a read error.
-///
-/// Setting `pipe` to `None` closes the fd, which is what makes an over-cap
-/// rejection prompt: the child's next write takes `SIGPIPE` instead of blocking
-/// on a pipe nobody is draining.
-///
-/// Returning with data still buffered is safe: the caller's `poll` reports the fd
-/// ready again immediately, so the only effect is that the deadline and exit
-/// probes get a turn in between.
+/// Read up to [`MAX_READS_PER_DRAIN`] chunks. Close the pipe on EOF, rejection or a
+/// read error. If more bytes are waiting, `poll` will report the pipe ready again
+/// after the next deadline check.
 fn drain_available<R: std::io::Read>(
     pipe: &mut Option<R>,
     buffer: &mut CaptureBuffer,
@@ -1106,13 +899,9 @@ fn write_available<W: std::io::Write>(pipe: &mut W, bytes: &[u8]) -> std::io::Re
     }
 }
 
-/// Resolve a program to an executable, canonicalised path the same way the
-/// supervised child will, *before* the environment is cleared.
-///
-/// An absolute path must point at an executable file; a single-component
-/// basename is searched on `PATH`. `field` labels the path in
-/// [`SupervisorError::Canonicalize`] so callers can attribute the failure to
-/// their own config key (e.g. `"git_program"`, `"nix_program"`).
+/// Find an executable and return its canonical path before clearing the child's
+/// environment. Supply an absolute path or a single name to look up on `PATH`. Use
+/// `field` to identify the setting in errors, for example `git_program`.
 pub(crate) async fn resolve_program(
     program: &Path,
     field: &'static str,
@@ -1227,22 +1016,13 @@ fn child_has_exited_without_reaping(pid: libc::pid_t) -> Result<bool, Supervisor
     pid_has_exited_without_reaping(pid).map_err(SupervisorError::Wait)
 }
 
-/// Has `pid` exited, *without* reaping it?
-///
-/// `waitid(WNOWAIT)` is the load-bearing detail and the reason this is shared
-/// rather than re-derived: leaving the child un-reaped keeps its pid claimed, so
-/// the pid (and therefore the process group id that equals it) cannot be recycled
-/// by the kernel. A caller that reaps first and signals afterwards has a window in
-/// which its `killpg` can hit an unrelated group that inherited the pid. Every
-/// group kill in this codebase is ordered observe-then-kill-then-reap because of
-/// this, and getting that order wrong is silent and rare.
+/// Check for exit while retaining the child's PID. Signal the group before reaping
+/// its leader. If the kernel reuses the PID, a later signal can reach an unrelated
+/// group.
 pub(crate) use writ_core::process_group::pid_has_exited_without_reaping;
 
-/// Poll [`pid_has_exited_without_reaping`] until the leader is observed exited.
-///
-/// Unbounded by design: the caller wants the pid held un-reaped until exit is
-/// observed so its subsequent group kill is race-free. Callers that need a
-/// deadline use [`run_supervised`] / [`run_supervised_blocking`] instead.
+/// Wait indefinitely for the leader to exit without reaping it. Use
+/// [`run_supervised`] or [`run_supervised_blocking`] when you need a timeout.
 pub(crate) async fn wait_for_pid_exit_no_reap(pid: libc::pid_t) -> std::io::Result<bool> {
     loop {
         if pid_has_exited_without_reaping(pid)? {
@@ -1256,15 +1036,12 @@ fn process_group_id(pid: u32) -> Result<libc::pid_t, SupervisorError> {
     writ_core::process_group::process_group_id(pid).ok_or(SupervisorError::InvalidProcessId(pid))
 }
 
-/// Guarantees a process group is SIGKILLed on *every* exit path — including a
-/// panic or a cancelled future — until explicitly disarmed.
+/// Send `SIGKILL` to the group on drop, including during unwinding or cancellation,
+/// unless explicitly disarmed.
 ///
-/// Declaration order matters when this sits alongside the `Child` it guards:
-/// locals drop in reverse declaration order, so the guard must be declared
-/// **after** the child. That way an unwind drops the guard first, and its
-/// `killpg` runs while the leader pid is still un-reaped (so the pgid is still
-/// ours). Declared before the child, the child would drop first, free the
-/// leader's pid, and the guard's `killpg` could land on a recycled group.
+/// Declare the guard **after** the child. Locals drop in reverse order, so the
+/// guard must signal the group while the child's PID is still reserved. Disarm it
+/// once you have handled cleanup.
 pub(crate) struct ProcessGroupCleanupGuard {
     pgid: libc::pid_t,
     empty_group_is_benign: bool,
@@ -1280,25 +1057,23 @@ impl ProcessGroupCleanupGuard {
         }
     }
 
-    /// Accept an already-empty group as success for this guard's kill.
-    ///
-    /// Sound wherever the caller still holds the leader unreaped — see
-    /// [`kill_process_group`] for the argument, which does not require having
-    /// observed the exit.
+    /// Allow an already-empty group when the leader is still unreaped. See
+    /// [`kill_process_group`] for the conditions under which this is safe.
     pub(crate) fn tolerate_empty_group(&mut self) {
         self.empty_group_is_benign = true;
     }
 
+    /// Signal the group now, leaving the guard armed.
     pub(crate) fn kill_now(&self) -> Result<(), SupervisorError> {
         kill_process_group_inner(self.pgid, self.empty_group_is_benign)
     }
 
-    /// Kill the group, reporting failure as an `io::Error` for callers outside
-    /// the [`SupervisorError`] world.
+    /// Signal the group now and return any failure as an I/O error.
     pub(crate) fn kill_now_io(&self) -> std::io::Result<()> {
         kill_process_group(self.pgid, self.empty_group_is_benign)
     }
 
+    /// Prevent further signals when the guard drops.
     pub(crate) fn disarm(&mut self) {
         self.armed = false;
     }
@@ -1334,14 +1109,8 @@ fn kill_process_group_inner(
         .map_err(|source| SupervisorError::KillProcessGroup { pgid, source })
 }
 
-/// The group kill, which now lives in `writ-core` so that `writ-agent-run` can
-/// use the same one — see [`writ_core::process_group`] for the errno argument
-/// and the leader-unreaped precondition it depends on.
-///
-/// Kept as a name here because this module's reasoning refers to it throughout,
-/// and because every group kill in this codebase is ordered
-/// observe-then-kill-then-reap, which is what makes the precondition hold at
-/// each of them.
+/// Send `SIGKILL` to the group before reaping its leader. See
+/// [`writ_core::process_group`] for how to interpret an empty group.
 pub(crate) use writ_core::process_group::kill_process_group;
 
 #[cfg(test)]
@@ -1349,17 +1118,9 @@ mod tests {
     use super::*;
     use crate::test_support::required_tool;
 
-    /// A child the group kill does not reach still leaves the call inside its
-    /// bound, rather than blocking forever on a reap that will never come.
-    ///
-    /// The production shape of this is a probe launched through `sudo`: sudo
-    /// `exec`s the command directly when no policy close hook is needed, so the
-    /// *direct* child is root, an unprivileged `killpg` on it is `EPERM`, and
-    /// `EPERM` is exactly what this module treats as "the group is already
-    /// empty". A test cannot become root, but it can produce the same
-    /// observable state — a kill that reports success and a live child — by
-    /// having the child leave the group the supervisor created for it, which is
-    /// what the `pre_exec` below does.
+    /// A privileged command started through `sudo` may outlive our attempt to kill
+    /// the group. Simulate a successful signal with a surviving child by moving it
+    /// to another group before exec. Reaping must still respect the grace period.
     #[tokio::test]
     async fn a_child_the_group_kill_does_not_reach_still_ends_inside_the_bound() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -1796,13 +1557,8 @@ mod tests {
     }
 }
 
-/// Parity tests for [`run_supervised_blocking`].
-///
-/// The blocking and async supervisors are two implementations of one contract,
-/// which is precisely the arrangement that drifts. These deliberately mirror the
-/// async tests above case for case, so a behavioural change to one that is not
-/// made to the other shows up as a failing test rather than as two subtly
-/// different disciplines that each look complete where they are defined.
+/// Exercise the same cases as the async tests so both supervisors agree on output
+/// limits, timeouts and exit status.
 #[cfg(test)]
 mod blocking_tests {
     use super::*;
@@ -2036,18 +1792,9 @@ mod blocking_tests {
         }
     }
 
-    /// The born-dead predicate is a proof, not a heuristic: it fires only when
-    /// the proof-of-life probe found no process at all AND the child died by
-    /// SIGKILL.
-    ///
-    /// The negative cases are the important ones: a child the probe found alive,
-    /// and a clean exit, must both fail to match however they died. An earlier
-    /// formulation keyed on empty stdout/stderr instead, which is vacuous for a
-    /// caller that discards stdout.
-    ///
-    /// From #354 (`f36b4c0`); the predicate moved here when the supervisor took
-    /// ownership of the spawn. What it does *not* establish is the subject of
-    /// [`getpgid_does_not_portably_prove_a_child_never_ran`].
+    /// Both the missing PID and `SIGKILL` are required for a match. Even then the
+    /// child may have run, as [`getpgid_does_not_portably_prove_a_child_never_ran`]
+    /// demonstrates.
     #[test]
     fn the_born_dead_signature_needs_both_an_absent_pid_and_a_sigkill() {
         use std::os::unix::process::ExitStatusExt;
@@ -2176,29 +1923,9 @@ mod blocking_tests {
         }
     }
 
-    /// `getpgid` answering `ESRCH` does **not** mean the child never ran.
-    ///
-    /// This is the load-bearing platform fact behind
-    /// [`matches_born_dead_signature`] being documented as a heuristic. `f36b4c0`
-    /// reasoned from the zombie rule — an exited-but-unreaped child still holds a
-    /// process-table entry, so `getpgid` would find it and `ESRCH` could only mean
-    /// the pid never became a live process. That holds on Linux. XNU's pid lookup
-    /// excludes zombies, so here a child that ran, left a side effect, and exited
-    /// answers `ESRCH` too.
-    ///
-    /// The test drives exactly that: a child that *proves* it ran by creating a
-    /// file, then dies by `SIGKILL`. If both halves of the signature can be true
-    /// after an observable effect, the signature cannot authorise replaying a
-    /// command that must not be applied twice — which is why the retry decision
-    /// lives with the caller, per invocation.
-    ///
-    /// Asserted on macOS only, because macOS is where it was measured. The zombie
-    /// rule is expected to hold on Linux, making the probe answer `false` there
-    /// and these assertions fail — but "expected" is not "verified", and the point
-    /// of this test is to record a measurement rather than to encode a belief
-    /// about a platform this developer cannot run. Either way the conclusion is
-    /// unchanged: a proof that holds on only some of the platforms the daemon runs
-    /// on is not a proof the shared supervisor can offer its callers.
+    /// On macOS a child can write a file, die by `SIGKILL` and disappear from
+    /// `getpgid` before the parent reaps it. The file proves the command took
+    /// effect. Callers must consider that possibility before retrying.
     #[test]
     fn getpgid_does_not_portably_prove_a_child_never_ran() {
         if !cfg!(target_os = "macos") {
@@ -2253,22 +1980,10 @@ mod blocking_tests {
         );
     }
 
-    /// A child that floods stderr *forever* must still hit the deadline.
-    ///
-    /// This is where the blocking supervisor could diverge from its async twin in
-    /// a way that matters. The async version drains on separate tasks, so its
-    /// timeout fires regardless of how much the child emits. This version is
-    /// single-threaded, so a drain that read until the pipe ran dry would never
-    /// return to the deadline check against a writer that refills as fast as one
-    /// reader empties — and stderr is the bad case, because a tail cap truncates
-    /// instead of stopping the drain, so no overrun breaks the loop.
-    /// [`MAX_READS_PER_DRAIN`] is what forecloses that.
-    ///
-    /// Honest limitation: this test passed even before that bound existed, because
-    /// one reader out-paces one writer and `EAGAIN` arrives quickly. It guards the
-    /// deadline against a fast flood; it does not by itself demonstrate the bound
-    /// is load-bearing. The bound is there so the guarantee does not rest on
-    /// scheduling, which no single test can establish.
+    /// A child that continually fills stderr must still time out. The reader can
+    /// outpace the writer in this test, so passing alone cannot establish the read
+    /// bound. [`MAX_READS_PER_DRAIN`] ensures the loop returns to check the
+    /// deadline even when a pipe never empties.
     #[test]
     fn times_out_a_child_that_floods_stderr_forever() {
         let started = std::time::Instant::now();
@@ -2327,16 +2042,9 @@ mod blocking_tests {
         }
     }
 
-    /// A child that exits without reading its stdin must not be reported as a
-    /// success when we only delivered a prefix.
-    ///
-    /// This is the sharpest edge in the whole module. `notes_repo` pipes note
-    /// bodies and seed blobs into `git hash-object --stdin`, which exits 0 and
-    /// prints the id of *whatever it read*. Treating the resulting `EPIPE` as a
-    /// benign early EOF — which an earlier version of this loop did, with a
-    /// comment saying the exit status was the verdict — means persisting an object
-    /// id that attests to truncated content. Silent corruption of the audit trail,
-    /// from a write error we already held in our hand.
+    /// Reject incomplete input even if the child exits successfully. For example,
+    /// `git hash-object --stdin` can return a valid object ID for just the prefix
+    /// of a note that reached the pipe.
     #[test]
     fn a_partially_delivered_stdin_is_never_reported_as_success() {
         // Far more than any pipe buffer, against a child that reads none of it.

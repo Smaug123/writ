@@ -1,13 +1,6 @@
-//! Filesystem-backed secret store.
-//!
-//! Secrets are stored as individual files under a base directory with mode
-//! 0600. The base directory itself must be a directory with no group or
-//! world access bits set — equivalent to the permission predicate SSH
-//! applies to `~/.ssh`. `create_or_open` creates new directories with
-//! exact mode 0700; `open` only enforces the "no group/world access"
-//! side, so a pre-existing directory the owner has further restricted
-//! (e.g. 0500 for read-only operation) is also accepted. Writes are
-//! atomic via tempfile + rename.
+//! Keep each secret in its own file under a private directory. Writers replace a
+//! file atomically so a reader sees either the previous value or the complete
+//! replacement.
 
 use std::fs;
 use std::io::Write;
@@ -16,18 +9,18 @@ use std::path::{Path, PathBuf};
 
 use super::{SecretError, SecretKey, SecretStore};
 
+/// A [`SecretStore`] for a trusted local directory. New secret files request mode
+/// `0600`. Use [`Self::open`] to require an existing directory or
+/// [`Self::create_or_open`] to create it if necessary.
 #[derive(Debug)]
 pub struct FileSecretStore {
     base: PathBuf,
 }
 
 impl FileSecretStore {
-    /// Open an existing store at `base`. `base` must already exist, be a
-    /// directory, and carry no group or world permission bits (i.e.
-    /// `mode & 0o077 == 0`). Owner bits aren't further constrained:
-    /// whether the caller has enough access to perform subsequent reads
-    /// or writes is their problem, not a security condition this method
-    /// enforces.
+    /// Open an existing directory. Refuse it if its mode grants any access to the
+    /// group or other users. A more restrictive mode such as `0500` is allowed, but
+    /// later writes may fail.
     pub fn open(base: impl Into<PathBuf>) -> Result<Self, SecretError> {
         let base = base.into();
         let meta = fs::metadata(&base)?;
@@ -47,10 +40,9 @@ impl FileSecretStore {
         Ok(Self { base })
     }
 
-    /// Open `base` if it exists; otherwise create it with mode 0700 and
-    /// open it. Either way, the resulting directory is verified to have
-    /// no group or world permission bits set (owner bits are left to the
-    /// caller — see `open` for the full contract).
+    /// Open an existing store or create the directory and set its mode to `0700`.
+    /// An existing directory must pass the checks in [`Self::open`]. Its
+    /// permissions are preserved.
     pub fn create_or_open(base: impl Into<PathBuf>) -> Result<Self, SecretError> {
         let base = base.into();
         if !Path::new(&base).exists() {
@@ -121,11 +113,8 @@ impl SecretStore for FileSecretStore {
     }
 }
 
-/// RAII cleanup for the tempfile used by `put`. Every failure between
-/// open and rename would otherwise leave `.tmp.<uuid>` orphans in the
-/// secrets directory; on a flaky disk they accumulate indefinitely.
-/// Call `disarm` once the rename has succeeded to hand ownership of the
-/// dirent over to the final path.
+// Remove a temporary secret file if a write fails before rename. Disarm the guard
+// once the file has its final name.
 struct TempFileGuard {
     path: Option<PathBuf>,
 }

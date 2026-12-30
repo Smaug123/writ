@@ -1,7 +1,5 @@
-//! Tests for the staged-push approve-preparation logic (`PreparedApprove`,
-//! `StagingRepo`, and the bring-up/verify helpers). Split out of
-//! `git_push_approve.rs` (an inline `#[cfg(test)]` module) to keep the
-//! production file readable; the tests are unchanged.
+//! Test how the broker prepares a staged push and checks that the remote branch
+//! still matches what the operator reviewed.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -10,14 +8,17 @@ use std::time::Duration;
 
 use serde_json::json;
 use time::macros::datetime;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::*;
 use crate::git_push_promote::UpdateRefError;
 use crate::git_push_walker::{GitObjectSourceError, ReplayError};
 use crate::github_git_db::{CommitIdentity, GitDataError};
-use crate::test_support::{find_in_path, required_tool, rev_parse, run_git, sample_object_id};
+use crate::signing::WritSigningKey;
+use crate::test_support::{
+    find_in_path, git_stdout, init_test_repo, required_tool, rev_parse, run_git, sample_object_id,
+};
 use crate::vm_git::GitBranchName;
 use crate::vm_git_bundle::{GitCloneBaseUrl, GitCredentialBoundary, GitSecretEnvVar};
 use writ_core::git_env::apply_clean_git_config;
@@ -30,6 +31,18 @@ fn sample_repo() -> GitCloneRepo {
 
 fn sample_token() -> GitSecretValue {
     GitSecretValue::new("ghs_test_token_value").unwrap()
+}
+
+/// A bundle for tests that fail before reading it.
+fn sample_bundle() -> StagedBundle<'static> {
+    use std::sync::LazyLock;
+    static BRANCH: LazyLock<GitBranchName> = LazyLock::new(|| GitBranchName::new("main").unwrap());
+    static TIP: LazyLock<GitObjectId> = LazyLock::new(|| sample_object_id('b'));
+    StagedBundle {
+        branch: &BRANCH,
+        tip: &TIP,
+        bytes: b"not a bundle",
+    }
 }
 
 /// The client the approve orchestrator is handed, pointed at a test
@@ -45,12 +58,15 @@ fn sample_client(api_base: impl Into<String>) -> GitDataClient {
 
 use crate::test_support::ED25519_SIGNING_PEM as PRIVATE_PEM;
 
-fn sample_signing_key() -> WritSigningKey {
-    // Re-uses the same test fixture the promote/walker tests use so
-    // signed commit bodies stay byte-identical across the B-track
-    // test suite — useful when a regression somewhere downstream
-    // changes the canonicalisation.
-    WritSigningKey::from_openssh_pem(PRIVATE_PEM).expect("fixture private key parses")
+fn sample_publish_as() -> PublishAs<'static> {
+    use std::sync::LazyLock;
+    static KEY: LazyLock<WritSigningKey> =
+        LazyLock::new(|| WritSigningKey::from_openssh_pem(PRIVATE_PEM).unwrap());
+    static COMMITTER: LazyLock<CommitIdentity> = LazyLock::new(sample_identity);
+    PublishAs {
+        committer: &COMMITTER,
+        signing_key: &KEY,
+    }
 }
 
 fn sample_runtime(work_root: PathBuf) -> PromoteRuntimeConfig {
@@ -99,7 +115,7 @@ fn fetch_prereq_invocation_pins_credential_wiring() {
     let staging = PathBuf::from("/tmp/promote/approve/abc");
     let repo = sample_repo();
     let head = sample_object_id('a');
-    let inv = build_fetch_prereq_invocation(&runtime, &staging, &repo, &head);
+    let inv = build_fetch_prereq_invocation(&runtime, &staging, &repo, std::slice::from_ref(&head));
     assert_eq!(inv.program(), Path::new("/usr/bin/git"));
     assert_eq!(
         inv.display_args_lossy(),
@@ -115,7 +131,7 @@ fn fetch_prereq_invocation_pins_credential_wiring() {
             "--quiet".to_string(),
             "--".to_string(),
             "https://github.com/owner/name.git".to_string(),
-            head.as_str().to_string(),
+            format!("{head}:refs/writ/base/{head}"),
         ],
     );
     assert_eq!(inv.required_secret_env(), &["WRIT_GIT_TOKEN".to_string()]);
@@ -134,7 +150,8 @@ fn unbundle_invocation_pins_argv_and_takes_no_secret() {
     let runtime = sample_runtime(PathBuf::from("/tmp/promote"));
     let staging = PathBuf::from("/tmp/promote/approve/abc");
     let bundle = staging.join("staged.bundle");
-    let inv = build_unbundle_invocation(&runtime, &staging, &bundle);
+    let branch = GitBranchName::new("agent/topic").unwrap();
+    let inv = build_unbundle_invocation(&runtime, &staging, &bundle, &branch);
     assert_eq!(
         inv.display_args_lossy(),
         vec![
@@ -143,6 +160,7 @@ fn unbundle_invocation_pins_argv_and_takes_no_secret() {
             "bundle".to_string(),
             "unbundle".to_string(),
             bundle.display().to_string(),
+            "refs/heads/agent/topic".to_string(),
         ],
     );
     // `--quiet` must not appear: `git bundle unbundle` rejects it as
@@ -181,10 +199,10 @@ async fn prepare_refuses_pre_existing_staging_dir() {
     let err = prepare_staging_repo(
         &runtime,
         attempt_id,
-        &sample_object_id('a'),
+        ReplayBase::ExpectedHead(sample_object_id('a')),
         &sample_repo(),
         &sample_token(),
-        b"unused-bundle",
+        &sample_bundle(),
     )
     .await
     .expect_err("must refuse pre-existing staging dir");
@@ -261,7 +279,6 @@ async fn prepare_and_commit(
     api_base: &str,
     repo: &RepoRef,
     branch: &GitBranchName,
-    expected_remote_head: &GitObjectId,
     bundle_tip: &GitObjectId,
 ) -> Result<Result<RunApproveOutcome, CommitError>, RunApproveError> {
     let attempt_id = ApproveAttemptId::new();
@@ -271,9 +288,10 @@ async fn prepare_and_commit(
         sample_client(api_base),
         repo,
         branch,
-        expected_remote_head,
         bundle_tip,
-        &sample_signing_key(),
+        RequestId::new(),
+        &Review::Skipped,
+        sample_publish_as(),
         &[],
         attempt_id,
     )
@@ -281,6 +299,17 @@ async fn prepare_and_commit(
     Ok(prepared
         .commit(&UncertainAttempt::for_test(attempt_id))
         .await)
+}
+
+/// A repository where the default branch is at `head` and there are no others.
+fn published_at(head: GitObjectId) -> ReplayBase {
+    ReplayBase::PublishedHeads {
+        heads: vec![head.clone()],
+        default: Some(DefaultBranch {
+            name: GitBranchName::new("main").unwrap(),
+            head,
+        }),
+    }
 }
 
 fn ref_response_body(branch: &str, sha: &GitObjectId) -> serde_json::Value {
@@ -317,7 +346,8 @@ fn runtime_pointed_at(staging_parent: &Path) -> PromoteRuntimeConfig {
 #[tokio::test]
 async fn run_approve_advances_branch_when_bundle_is_fast_forward() {
     let (tmp, staging_path, parent, child) = build_real_staging_repo();
-    let staging = StagingRepo::from_path_for_test(staging_path);
+    let staging =
+        StagingRepo::from_path_for_test(staging_path, ReplayBase::ExpectedHead(parent.clone()));
     let runtime = runtime_pointed_at(tmp.path());
 
     let server = MockServer::start().await;
@@ -336,7 +366,9 @@ async fn run_approve_advances_branch_when_bundle_is_fast_forward() {
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({
             "sha": new_app_tree.as_str(),
         })))
-        .expect(1)
+        // This commit has the same files as its parent, so there is nothing
+        // else to upload.
+        .expect(0)
         .mount(&server)
         .await;
     Mock::given(method("POST"))
@@ -372,7 +404,6 @@ async fn run_approve_advances_branch_when_bundle_is_fast_forward() {
         &server.uri(),
         &sample_repo().as_repo_ref().clone(),
         &branch,
-        &parent,
         &child,
     )
     .await
@@ -389,7 +420,8 @@ async fn run_approve_advances_branch_when_bundle_is_fast_forward() {
 #[tokio::test]
 async fn run_approve_refuses_when_branch_moved_before_walk() {
     let (tmp, staging_path, parent, child) = build_real_staging_repo();
-    let staging = StagingRepo::from_path_for_test(staging_path);
+    let staging =
+        StagingRepo::from_path_for_test(staging_path, ReplayBase::ExpectedHead(parent.clone()));
     let runtime = runtime_pointed_at(tmp.path());
 
     let server = MockServer::start().await;
@@ -420,7 +452,6 @@ async fn run_approve_refuses_when_branch_moved_before_walk() {
         &server.uri(),
         &sample_repo().as_repo_ref().clone(),
         &branch,
-        &parent,
         &child,
     )
     .await
@@ -441,7 +472,8 @@ async fn run_approve_refuses_when_branch_moved_before_walk() {
 #[tokio::test]
 async fn run_approve_returns_noop_after_lease_check_when_bundle_tip_equals_lease() {
     let (tmp, staging_path, _parent, child) = build_real_staging_repo();
-    let staging = StagingRepo::from_path_for_test(staging_path);
+    let staging =
+        StagingRepo::from_path_for_test(staging_path, ReplayBase::ExpectedHead(child.clone()));
     let runtime = runtime_pointed_at(tmp.path());
 
     let server = MockServer::start().await;
@@ -470,7 +502,6 @@ async fn run_approve_returns_noop_after_lease_check_when_bundle_tip_equals_lease
         &sample_repo().as_repo_ref().clone(),
         &branch,
         &child,
-        &child,
     )
     .await
     .expect("noop approve must prepare")
@@ -479,17 +510,14 @@ async fn run_approve_returns_noop_after_lease_check_when_bundle_tip_equals_lease
     assert_eq!(outcome.new_app_tip(), &child);
 }
 
-/// The noop's lease check is load-bearing: bundle tip equals the
-/// lease anchor, so the planner returns `AlreadyAtExpected`, but a
-/// rival has moved the branch away from the anchor since the
-/// receipt was staged. Recording "approved at <anchor>" would then
-/// be a false branch-state claim, so the commit half must refuse
-/// with `FinalLeaseMoved` (provably no mutation — `expect(0)` on
-/// PATCH) rather than resolve the push as approved.
+/// Even when the bundle tip matches the expected branch tip, somebody else may
+/// have moved the branch since staging. Approval must report `FinalLeaseMoved`
+/// and leave the branch untouched.
 #[tokio::test]
 async fn run_approve_noop_refuses_when_branch_moved_away_from_lease() {
     let (tmp, staging_path, _parent, child) = build_real_staging_repo();
-    let staging = StagingRepo::from_path_for_test(staging_path);
+    let staging =
+        StagingRepo::from_path_for_test(staging_path, ReplayBase::ExpectedHead(child.clone()));
     let runtime = runtime_pointed_at(tmp.path());
 
     let server = MockServer::start().await;
@@ -514,7 +542,6 @@ async fn run_approve_noop_refuses_when_branch_moved_away_from_lease() {
         &sample_repo().as_repo_ref().clone(),
         &branch,
         &child,
-        &child,
     )
     .await
     .expect("noop approve must prepare")
@@ -522,8 +549,8 @@ async fn run_approve_noop_refuses_when_branch_moved_away_from_lease() {
 
     match err {
         CommitError::FinalLeaseMoved { expected, actual } => {
-            assert_eq!(expected, child);
-            assert_eq!(actual, moved);
+            assert_eq!(expected, BranchState::At(child));
+            assert_eq!(actual, BranchState::At(moved));
         }
         other => panic!("expected FinalLeaseMoved, got {other:?}"),
     }
@@ -538,7 +565,8 @@ async fn run_approve_noop_refuses_when_branch_moved_away_from_lease() {
 #[tokio::test]
 async fn run_approve_surfaces_update_ref_failure_after_walk() {
     let (tmp, staging_path, parent, child) = build_real_staging_repo();
-    let staging = StagingRepo::from_path_for_test(staging_path);
+    let staging =
+        StagingRepo::from_path_for_test(staging_path, ReplayBase::ExpectedHead(parent.clone()));
     let runtime = runtime_pointed_at(tmp.path());
 
     let server = MockServer::start().await;
@@ -556,7 +584,9 @@ async fn run_approve_surfaces_update_ref_failure_after_walk() {
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({
             "sha": new_app_tree.as_str(),
         })))
-        .expect(1)
+        // This commit has the same files as its parent, so there is nothing
+        // else to upload.
+        .expect(0)
         .mount(&server)
         .await;
     Mock::given(method("POST"))
@@ -585,7 +615,6 @@ async fn run_approve_surfaces_update_ref_failure_after_walk() {
         &server.uri(),
         &sample_repo().as_repo_ref().clone(),
         &branch,
-        &parent,
         &child,
     )
     .await
@@ -598,22 +627,15 @@ async fn run_approve_surfaces_update_ref_failure_after_walk() {
     assert_eq!(status.as_u16(), 422);
 }
 
-/// The load-bearing property of the split: `prepare_approve` must
-/// carry the pipeline all the way to the PATCH's doorstep — both
-/// lease checks and every object upload — *without* issuing the
-/// PATCH. That is what lets the broker leave the attempt row in the
-/// auto-recoverable `Started` state across the whole expensive,
-/// network-bound part of an approve, and only enter the
-/// manually-reconciled `Uncertain` state for the one round-trip
-/// that can actually move the branch.
-///
-/// `expect(0)` on the PATCH mock is the assertion; dropping the
-/// `PreparedApprove` un-committed must leave GitHub's branch where
-/// it was.
+/// Preparing a push can upload objects and check the branch, but only committing
+/// the approval may move it. Drop the prepared approval and assert that GitHub
+/// received no PATCH. This lets the broker keep the attempt in `Started` during
+/// long uploads and reserve `Uncertain` for the request that can move the branch.
 #[tokio::test]
-async fn prepare_approve_uploads_every_object_but_never_patches() {
+async fn prepare_approve_uploads_every_new_object_but_never_patches() {
     let (tmp, staging_path, parent, child) = build_real_staging_repo();
-    let staging = StagingRepo::from_path_for_test(staging_path);
+    let staging =
+        StagingRepo::from_path_for_test(staging_path, ReplayBase::ExpectedHead(parent.clone()));
     let runtime = runtime_pointed_at(tmp.path());
 
     let server = MockServer::start().await;
@@ -630,7 +652,9 @@ async fn prepare_approve_uploads_every_object_but_never_patches() {
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({
             "sha": sample_object_id('e').as_str(),
         })))
-        .expect(1)
+        // This commit has the same files as its parent, so there is nothing
+        // else to upload.
+        .expect(0)
         .mount(&server)
         .await;
     Mock::given(method("POST"))
@@ -657,9 +681,10 @@ async fn prepare_approve_uploads_every_object_but_never_patches() {
         sample_client(server.uri()),
         &sample_repo().as_repo_ref().clone(),
         &GitBranchName::new("main").unwrap(),
-        &parent,
         &child,
-        &sample_signing_key(),
+        RequestId::new(),
+        &Review::Skipped,
+        sample_publish_as(),
         &[],
         ApproveAttemptId::new(),
     )
@@ -672,13 +697,9 @@ async fn prepare_approve_uploads_every_object_but_never_patches() {
     server.verify().await;
 }
 
-/// Write a `git` wrapper that behaves like the real binary for every
-/// invocation the approve pipeline makes (`cat-file -t`, `rev-list`)
-/// *except* `cat-file --batch`, which it replaces with an unbounded
-/// sleep. That is exactly the shape of a wedged object-traversal
-/// child: it accepts the request SHA on stdin (the pipe buffers it)
-/// but never writes a response, so `read_object_raw`'s `read_line`
-/// would block forever. Returns the wrapper path.
+/// Return a wrapper that runs real Git commands except for `cat-file --batch`.
+/// That command sleeps indefinitely to simulate a child that never replies to an
+/// object request.
 fn write_stalling_cat_file_wrapper(dir: &Path, git: &Path, sleep: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let wrapper = dir.join("git-stall-batch.sh");
@@ -699,35 +720,10 @@ fn write_stalling_cat_file_wrapper(dir: &Path, git: &Path, sleep: &Path) -> Path
     wrapper
 }
 
-/// End-to-end wiring check for the cat-file read deadline: the
-/// configured step timeout covered `rev-list` and the other one-shot
-/// Git commands, but not the long-lived `git cat-file --batch`
-/// traversal, whose `read_object_raw` pipe reads are unbounded. A
-/// child that stalls mid-response parked the whole approve — attempt
-/// row and operator approval still active — long after the CLI
-/// disconnected. `open` now carries `cat_file_timeout` as a per-object
-/// read deadline, so a wedged read surfaces as a retryable
-/// `ExecuteError::Replay` (a `ReadTimedOut` under the hood) instead
-/// of hanging. (The per-object placement — verified directly in
-/// `git_push_objects_cat_file` — is what keeps a legitimate
-/// multi-object upload from being folded into one step's budget.)
-///
-/// The step timeout is set *generously* here, and that is the second
-/// thing this test pins: the read deadline must be independent of it.
-/// While the two shared one field the test had to drive the shared
-/// value down to 500 ms to stay quick, which put the real `cat-file
-/// -t` subprocess in a race with the deadline under test — a race it
-/// lost under parallel-test load, so the test flaked with
-/// `ResolveBundleTip("Git command timed out")` instead of the read
-/// timeout. Now a generous step timeout costs nothing, and if the read
-/// deadline is ever re-derived from it this test fails on the outer
-/// guard rather than flaking.
-///
-/// That outer `tokio::time::timeout` is the anti-hang guard: with the
-/// fix the inner per-read deadline (500 ms) fires first and the call
-/// returns; without it the traversal blocks for the step timeout (or
-/// forever) and the guard elapses, failing the test instead of wedging
-/// CI.
+/// A stalled `git cat-file --batch` read must produce a retryable replay error
+/// within its own deadline. Give ordinary Git commands plenty of time so a busy
+/// test runner can reach the read. Set a much shorter timeout for each object and
+/// use a separate outer timeout to catch an unbounded wait.
 #[tokio::test]
 async fn prepare_approve_bounds_a_stalled_cat_file_traversal() {
     let git = required_tool("git");
@@ -736,7 +732,8 @@ async fn prepare_approve_bounds_a_stalled_cat_file_traversal() {
         return;
     };
     let (tmp, staging_path, parent, child) = build_real_staging_repo();
-    let staging = StagingRepo::from_path_for_test(staging_path);
+    let staging =
+        StagingRepo::from_path_for_test(staging_path, ReplayBase::ExpectedHead(parent.clone()));
     let wrapper = write_stalling_cat_file_wrapper(tmp.path(), &git, &sleep);
 
     // The step timeout is generous — the wrapper really does exec
@@ -799,9 +796,10 @@ async fn prepare_approve_bounds_a_stalled_cat_file_traversal() {
             sample_client(server.uri()),
             &sample_repo().as_repo_ref().clone(),
             &GitBranchName::new("main").unwrap(),
-            &parent,
             &child,
-            &sample_signing_key(),
+            RequestId::new(),
+            &Review::Skipped,
+            sample_publish_as(),
             &[],
             ApproveAttemptId::new(),
         ),
@@ -823,19 +821,15 @@ async fn prepare_approve_bounds_a_stalled_cat_file_traversal() {
     server.verify().await;
 }
 
-/// The scenario for the last-second lease recheck: both
-/// prepare-side lease checks pass, then — during the interval the
-/// broker spends closing the object source and writing the
-/// `Uncertain` row — another actor rewinds the branch. A
-/// `force=false` PATCH would still *succeed* (the prepared tip
-/// descends from the rewound head), publishing against a baseline
-/// the approval never covered. `commit` must therefore re-verify
-/// the lease immediately before the PATCH and refuse without
-/// issuing it: the `expect(0)` on the PATCH mock is the assertion.
+/// Suppose both checks during preparation succeed, then someone rewinds the
+/// branch before publication. GitHub could still accept the new tip as a
+/// fast-forward from the earlier commit. The broker must check the branch again
+/// immediately before publication and refuse without issuing a PATCH.
 #[tokio::test]
 async fn commit_rechecks_lease_and_refuses_when_branch_moved_after_prepare() {
     let (tmp, staging_path, parent, child) = build_real_staging_repo();
-    let staging = StagingRepo::from_path_for_test(staging_path);
+    let staging =
+        StagingRepo::from_path_for_test(staging_path, ReplayBase::ExpectedHead(parent.clone()));
     let runtime = runtime_pointed_at(tmp.path());
 
     let server = MockServer::start().await;
@@ -885,9 +879,10 @@ async fn commit_rechecks_lease_and_refuses_when_branch_moved_after_prepare() {
         sample_client(server.uri()),
         &sample_repo().as_repo_ref().clone(),
         &branch,
-        &parent,
         &child,
-        &sample_signing_key(),
+        RequestId::new(),
+        &Review::Skipped,
+        sample_publish_as(),
         &[],
         attempt_id,
     )
@@ -914,7 +909,8 @@ async fn commit_rechecks_lease_and_refuses_when_branch_moved_after_prepare() {
 #[should_panic(expected = "PATCH authorised by the wrong attempt")]
 async fn commit_under_another_attempts_witness_panics() {
     let (tmp, staging_path, parent, child) = build_real_staging_repo();
-    let staging = StagingRepo::from_path_for_test(staging_path);
+    let staging =
+        StagingRepo::from_path_for_test(staging_path, ReplayBase::ExpectedHead(parent.clone()));
     let runtime = runtime_pointed_at(tmp.path());
 
     let server = MockServer::start().await;
@@ -953,9 +949,10 @@ async fn commit_under_another_attempts_witness_panics() {
         sample_client(server.uri()),
         &sample_repo().as_repo_ref().clone(),
         &GitBranchName::new("main").unwrap(),
-        &parent,
         &child,
-        &sample_signing_key(),
+        RequestId::new(),
+        &Review::Skipped,
+        sample_publish_as(),
         &[],
         ApproveAttemptId::new(),
     )
@@ -966,14 +963,9 @@ async fn commit_under_another_attempts_witness_panics() {
     let _ = prepared.commit(&someone_elses).await;
 }
 
-/// Stage-3 oracle for the crash harness's fake origin: the *real*
-/// `prepare_staging_repo` — mkdir, bundle write, `git init`, an
-/// actual `git fetch` over the origin's dumb-HTTP server, and
-/// `git bundle unbundle` — succeeds end to end, leaving both the
-/// prerequisite (via the network fetch) and the bundle tip (via
-/// the unbundle) in the staging repo. This is also the first test
-/// to exercise a *successful* prepare fetch at all; everything
-/// prior stubbed git or stopped short of the network.
+/// Use real Git to fetch the prerequisite from the test HTTP server and unpack
+/// the bundle. Both the prerequisite and the proposed tip must end up in the
+/// staging repository.
 #[tokio::test]
 async fn prepare_staging_repo_fetches_prereq_from_fake_origin() {
     use crate::fake_origin::FakeOrigin;
@@ -996,10 +988,14 @@ async fn prepare_staging_repo_fetches_prereq_from_fake_origin() {
     let staging = prepare_staging_repo(
         &runtime,
         ApproveAttemptId::new(),
-        origin.prereq(),
+        ReplayBase::ExpectedHead(origin.prereq().clone()),
         &sample_repo(),
         &sample_token(),
-        origin.bundle_bytes(),
+        &StagedBundle {
+            branch: &GitBranchName::new("main").unwrap(),
+            tip: origin.tip(),
+            bytes: origin.bundle_bytes(),
+        },
     )
     .await
     .expect("prepare must fetch the prereq over dumb HTTP and unbundle the tip");
@@ -1024,13 +1020,9 @@ async fn prepare_staging_repo_fetches_prereq_from_fake_origin() {
 
 // ---------- prepare-side real-git regression tests ----------
 
-/// Regression test for the `git bundle unbundle --quiet` mistake:
-/// drive `build_unbundle_invocation` through `clean_git::run_clean_git`
-/// against a real bundle and a real bare staging repo, and verify
-/// the bundle's commit lands as an object in the staging repo. The
-/// pure invocation-shape test only pins argv; this one would have
-/// caught the bad flag because real git rejects `--quiet` for
-/// `bundle unbundle` with usage status.
+/// Run the unbundle command on a real bundle and check for the commit in the
+/// staging repository. This catches arguments such as `--quiet` that Git rejects
+/// for `bundle unbundle`.
 #[tokio::test]
 async fn unbundle_invocation_runs_against_real_git() {
     let git = required_tool("git");
@@ -1065,7 +1057,12 @@ async fn unbundle_invocation_runs_against_real_git() {
     );
 
     let runtime = runtime_pointed_at(tmp.path());
-    let inv = build_unbundle_invocation(&runtime, &staging, &bundle_path);
+    let inv = build_unbundle_invocation(
+        &runtime,
+        &staging,
+        &bundle_path,
+        &GitBranchName::new("main").unwrap(),
+    );
     clean_git::run_clean_git(&inv, runtime.step_timeout(), None)
         .await
         .expect("`git bundle unbundle` must succeed against a real staging repo");
@@ -1089,13 +1086,9 @@ async fn unbundle_invocation_runs_against_real_git() {
     );
 }
 
-/// Regression test for the annotated-tag bundle-tip bypass:
-/// `cat-file -t` reports the literal object type, so when the
-/// bundle's advertised tip is a tag SHA we must reject it
-/// instead of letting `rev-list` peel it to its target commit.
-/// Stand up a real staging repo containing both a commit and an
-/// annotated tag, pass the tag SHA as `bundle_tip`, and assert
-/// `RunApproveError::BundleTipNotACommit`.
+/// A bundle tip must name a commit directly. Pass an annotated tag that points to
+/// a commit and check for `BundleTipNotACommit`. Relying on `rev-list` alone
+/// would let Git follow the tag.
 #[tokio::test]
 async fn run_approve_rejects_non_commit_bundle_tip() {
     let git = required_tool("git");
@@ -1139,7 +1132,8 @@ async fn run_approve_rejects_non_commit_bundle_tip() {
     );
 
     let runtime = runtime_pointed_at(tmp.path());
-    let staging = StagingRepo::from_path_for_test(staging_path);
+    let staging =
+        StagingRepo::from_path_for_test(staging_path, ReplayBase::ExpectedHead(commit.clone()));
     let server = MockServer::start().await;
     // Reject before any HTTP traffic is issued: no mocks needed,
     // but assert the staging-repo type check fires first.
@@ -1150,7 +1144,6 @@ async fn run_approve_rejects_non_commit_bundle_tip() {
         &server.uri(),
         &sample_repo().as_repo_ref().clone(),
         &branch,
-        &commit,
         &tag_sha,
     )
     .await
@@ -1227,10 +1220,10 @@ async fn prepare_cleans_staging_dir_when_step_fails() {
     let err = prepare_staging_repo(
         &runtime,
         attempt_id,
-        &sample_object_id('a'),
+        ReplayBase::ExpectedHead(sample_object_id('a')),
         &sample_repo(),
         &sample_token(),
-        b"bundle-bytes-irrelevant",
+        &sample_bundle(),
     )
     .await
     .expect_err("nonexistent git binary must fail prepare");
@@ -1246,18 +1239,10 @@ async fn prepare_cleans_staging_dir_when_step_fails() {
     );
 }
 
-/// Regression test for the round-3→round-4 race. Two concurrent
-/// approves for the *same* `request_id` both passed the
-/// (now-removed) `try_exists` check, then both called the
-/// AlreadyExists-tolerant `create_private_dir`, so both could
-/// share the same staging directory; the loser would later
-/// `remove_dir_all` it out from under the winner. The fix is
-/// `create_exclusive_private_dir`: a single atomic
-/// `mkdir(path, 0700)` whose AlreadyExists surfaces as
-/// `StagingDirExists`. This test pounds the helper directly with
-/// many concurrent tasks on the same path and asserts exactly one
-/// wins; everyone else gets AlreadyExists. That is the property
-/// `prepare_staging_repo`'s per-attempt-dir call site relies on.
+/// Two approvals for the same request must never share a staging directory.
+/// Otherwise one could remove the other's files during cleanup. Race several
+/// tasks to create a single directory. Exactly one must succeed, and all others
+/// must see `AlreadyExists`.
 #[tokio::test]
 async fn create_exclusive_private_dir_serialises_concurrent_callers() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1312,4 +1297,348 @@ async fn ensure_private_dir_is_idempotent_and_tightens_mode() {
     ensure_private_dir(&path).await.unwrap();
     let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o700, "second ensure must keep 0700, got 0o{mode:o}");
+}
+
+// ---------- creating a branch ----------
+
+/// Someone else creates the branch after our last check but before our request.
+/// GitHub rejects our request and keeps their branch. We report
+/// [`CommitError::UpdateRef`], because once a request has been sent an operator
+/// has to check what happened.
+#[tokio::test]
+async fn commit_refused_by_a_rival_creation_is_reported_as_an_unconfirmed_ref_write() {
+    let (tmp, staging_path, parent, child) = build_real_staging_repo();
+    let staging = StagingRepo::from_path_for_test(staging_path, published_at(parent.clone()));
+    let runtime = runtime_pointed_at(tmp.path());
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/name/git/ref/heads/agent/topic"))
+        .respond_with(ResponseTemplate::new(404))
+        // One check before the upload, one after it, and one just before
+        // publishing.
+        .expect(3)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/owner/name/git/trees"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "sha": sample_object_id('e').as_str(),
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/owner/name/git/commits"))
+        .and(body_partial_json(json!({ "parents": [parent.as_str()] })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "sha": sample_object_id('f').as_str(),
+            "verification": { "verified": true, "reason": "valid" },
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/owner/name/git/refs"))
+        .and(body_partial_json(json!({
+            "ref": "refs/heads/agent/topic",
+            "sha": sample_object_id('f').as_str(),
+        })))
+        .respond_with(
+            ResponseTemplate::new(422)
+                .set_body_json(json!({ "message": "Reference already exists" })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let err = prepare_and_commit(
+        &staging,
+        &runtime,
+        &server.uri(),
+        &sample_repo().as_repo_ref().clone(),
+        &GitBranchName::new("agent/topic").unwrap(),
+        &child,
+    )
+    .await
+    .expect("the lease holds throughout prepare")
+    .expect_err("GitHub refused the create");
+    assert!(
+        matches!(err, CommitError::UpdateRef(_)),
+        "expected UpdateRef, got {err:?}",
+    );
+    server.verify().await;
+}
+
+/// Creating a branch at a commit that GitHub already has doesn't upload
+/// anything, but it does create the branch. The commit keeps its ID.
+#[tokio::test]
+async fn creating_a_branch_at_a_published_commit_uploads_nothing_and_creates_the_ref() {
+    let (tmp, staging_path, parent, child) = build_real_staging_repo();
+    let staging = StagingRepo::from_path_for_test(staging_path, published_at(child));
+    let runtime = runtime_pointed_at(tmp.path());
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/name/git/ref/heads/agent/topic"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/owner/name/git/refs"))
+        .and(body_partial_json(json!({
+            "ref": "refs/heads/agent/topic",
+            "sha": parent.as_str(),
+        })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({})))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // The upload endpoints aren't mocked, so any upload would fail with a 404.
+    let outcome = prepare_and_commit(
+        &staging,
+        &runtime,
+        &server.uri(),
+        &sample_repo().as_repo_ref().clone(),
+        &GitBranchName::new("agent/topic").unwrap(),
+        &parent,
+    )
+    .await
+    .expect("nothing to upload")
+    .expect("the branch is free");
+    assert_eq!(outcome.new_app_tip(), &parent);
+    server.verify().await;
+}
+
+/// GitHub's API can list a commit that the clone URL doesn't have. The fetch
+/// then fails and the operator can retry. We never carry on with only some of
+/// the commits.
+#[tokio::test]
+async fn a_head_the_clone_origin_lacks_fails_the_fetch() {
+    use crate::fake_origin::FakeOrigin;
+    let origin = FakeOrigin::start().await;
+    let work_root = tempfile::tempdir().unwrap();
+    let runtime = PromoteRuntimeConfig::new(
+        required_tool("git"),
+        origin.clone_base_url(),
+        GitCredentialBoundary::new(
+            PathBuf::from("/usr/local/bin/fake-askpass"),
+            GitSecretEnvVar::new("WRIT_GIT_TOKEN").unwrap(),
+        )
+        .unwrap(),
+        work_root.path().to_path_buf(),
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    let err = prepare_staging_repo(
+        &runtime,
+        ApproveAttemptId::new(),
+        ReplayBase::PublishedHeads {
+            heads: vec![origin.prereq().clone(), sample_object_id('c')],
+            default: None,
+        },
+        &sample_repo(),
+        &sample_token(),
+        &StagedBundle {
+            branch: &GitBranchName::new("main").unwrap(),
+            tip: origin.tip(),
+            bytes: origin.bundle_bytes(),
+        },
+    )
+    .await
+    .expect_err("an unfetchable head must fail prepare");
+    assert!(
+        matches!(err, PrepareStagingError::GitFetch(_)),
+        "got {err:?}"
+    );
+}
+
+/// Branches are listed from the server where the new branch will be created. If
+/// several branches point to the same commit, it is only listed once. The
+/// default branch might not exist.
+#[tokio::test]
+async fn a_new_branch_is_based_on_the_distinct_heads_the_api_lists() {
+    let github = crate::fake_github::FakeGitHub::start("owner", "name", 999).await;
+    let (a, b) = (sample_object_id('a'), sample_object_id('b'));
+    for (name, head) in [("main", &b), ("release", &a), ("same-as-main", &b)] {
+        github.set_ref(name, head.as_str());
+    }
+    for (default, default_head) in [("main", Some(&b)), ("release", Some(&a)), ("gone", None)] {
+        github.set_default_branch(default);
+        let base = published_heads(
+            &sample_client(github.uri()),
+            sample_repo().as_repo_ref(),
+            &GitBranchName::new("agent/topic").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            base,
+            ReplayBase::PublishedHeads {
+                heads: vec![a.clone(), b.clone()],
+                default: default_head.map(|head| DefaultBranch {
+                    name: GitBranchName::new(default).unwrap(),
+                    head: head.clone(),
+                }),
+            },
+        );
+    }
+}
+
+/// The bundle must contain exactly the commit and branch that the receipt
+/// names. Otherwise a receipt could name a commit that is already on GitHub,
+/// and it would be approved whatever the bundle contained.
+#[tokio::test]
+async fn prepare_refuses_a_bundle_that_does_not_advertise_the_receipts_tip() {
+    use crate::fake_origin::{FakeOrigin, NEW_BRANCH};
+    let origin = FakeOrigin::start().await;
+    let work_root = tempfile::tempdir().unwrap();
+    let runtime = PromoteRuntimeConfig::new(
+        required_tool("git"),
+        origin.clone_base_url(),
+        GitCredentialBoundary::new(
+            PathBuf::from("/usr/local/bin/fake-askpass"),
+            GitSecretEnvVar::new("WRIT_GIT_TOKEN").unwrap(),
+        )
+        .unwrap(),
+        work_root.path().to_path_buf(),
+        Duration::from_secs(30),
+    )
+    .unwrap();
+
+    let head = origin.prereq().clone();
+    for base in [ReplayBase::ExpectedHead(head.clone()), published_at(head)] {
+        for (branch, tip, advertised) in [
+            (NEW_BRANCH, origin.tip(), true),
+            // This commit is on GitHub and in the bundle, but isn't the
+            // bundle's tip.
+            (NEW_BRANCH, origin.prereq(), false),
+            ("agent/another-name", origin.tip(), false),
+        ] {
+            let result = prepare_staging_repo(
+                &runtime,
+                ApproveAttemptId::new(),
+                base.clone(),
+                &sample_repo(),
+                &sample_token(),
+                &StagedBundle {
+                    branch: &GitBranchName::new(branch).unwrap(),
+                    tip,
+                    bytes: origin.full_history_bundle_bytes(),
+                },
+            )
+            .await;
+            match (advertised, result) {
+                (true, Ok(_)) => {}
+                (false, Err(PrepareStagingError::BundleTipNotAdvertised { .. })) => {}
+                (_, other) => {
+                    panic!("{branch} at {tip}, {base:?}: advertised is {advertised}, got {other:?}")
+                }
+            }
+        }
+    }
+}
+
+proptest::proptest! {
+    /// A branch can be created unless its name is a parent directory of another
+    /// branch's name, or the other way round. Compare with a simple model that
+    /// splits names at each `/`. Names use only two letters, so that clashes
+    /// are common.
+    #[test]
+    fn a_branch_is_refused_exactly_when_it_nests_with_a_listed_one(
+        listed in proptest::collection::vec("[ab]{1,2}(/[ab]{1,2}){0,2}", 0..4),
+        branch in "[ab]{1,2}(/[ab]{1,2}){0,2}",
+    ) {
+        let nests = |a: &str, b: &str| {
+            let (a, b): (Vec<_>, Vec<_>) = (a.split('/').collect(), b.split('/').collect());
+            a.len() != b.len() && a.iter().zip(&b).all(|(x, y)| x == y)
+        };
+        let result = check_creatable(
+            &GitBranchName::new(branch.clone()).unwrap(),
+            listed.iter().map(String::as_str),
+        );
+        let conflict = listed.iter().find(|name| nests(name, &branch));
+        match (conflict, result) {
+            (None, Ok(_)) => {}
+            (Some(name), Err(ReplayBaseError::NameConflict { existing, .. })) => {
+                proptest::prop_assert_eq!(name, &existing);
+            }
+            (_, other) => proptest::prop_assert!(false, "{branch} beside {listed:?}: {other:?}"),
+        }
+    }
+}
+
+/// GitHub's documentation says that a branch name can't be 40 hexadecimal
+/// characters.
+#[test]
+fn a_branch_named_like_a_commit_id_is_refused() {
+    let check = |name: &str| check_creatable(&GitBranchName::new(name).unwrap(), []);
+    for name in ["0123456789abcdef0123456789abcdef01234567", &"F".repeat(40)] {
+        assert!(
+            matches!(check(name), Err(ReplayBaseError::NameReserved { .. })),
+            "{name}"
+        );
+    }
+    for name in [
+        "a".repeat(39),
+        "a".repeat(41),
+        "g".repeat(40),
+        format!("x/{}", "a".repeat(40)),
+    ] {
+        check(&name).expect(&name);
+    }
+}
+
+/// A merge can throw away the changes from `main` and keep only the agent's
+/// version. The reviewer must see that those changes would be undone.
+#[test]
+fn a_merge_that_undoes_changes_is_shown() {
+    let (_dir, repo, git) = init_test_repo();
+    let commit = |text: &str| {
+        std::fs::write(repo.join("file"), text).unwrap();
+        run_git(&git, &repo, &["add", "file"]);
+        run_git(&git, &repo, &["commit", "--quiet", "-m", text.trim()]);
+        rev_parse(&git, &repo, "HEAD")
+    };
+    let fork = commit("before\n");
+    let published = commit("security fix\n");
+    run_git(
+        &git,
+        &repo,
+        &["checkout", "--quiet", "-b", "agent", fork.as_str()],
+    );
+    run_git(
+        &git,
+        &repo,
+        &["commit", "--quiet", "--allow-empty", "-m", "work"],
+    );
+    run_git(
+        &git,
+        &repo,
+        &[
+            "merge",
+            "--quiet",
+            "--strategy=ours",
+            "-m",
+            "merge",
+            published.as_str(),
+        ],
+    );
+    let tip = rev_parse(&git, &repo, "HEAD");
+
+    let invocation =
+        build_changes_log_invocation(&runtime_pointed_at(&repo), &repo, &tip, &[published]);
+    let args: Vec<&str> = invocation
+        .args()
+        .iter()
+        .map(|arg| arg.to_str().unwrap())
+        .collect();
+    let log = git_stdout(&git, &repo, &args);
+    assert!(log.contains("\n-security fix\n+before"), "{log}");
 }

@@ -1,25 +1,16 @@
-//! Host-side detection of a network-islanded agent VM.
+//! Detect when a running VM loses the network path to its broker.
 //!
-//! A running agent VM can silently lose its host↔guest network path: the
-//! macOS vmnet bridge backing the session's `container` network can go away
-//! (e.g. across a host sleep/wake), so the broker gateway alias disappears
-//! from every host interface and the guest can no longer reach the broker —
-//! while `container network inspect` still reports the network as running.
-//!
-//! The guest is untrusted once an agent runs, so detection deliberately
-//! inspects the *daemon's own* network interfaces rather than probing through
-//! the guest. The pure core ([`evaluate_host_path`] + [`ProbeDebounce`]) maps
-//! an interface snapshot to a debounced [`NetworkHealth`]; the one imperative
-//! edge ([`host_interfaces`]) fills the snapshot from `getifaddrs(3)`. This is
-//! a host-side *proxy* for "the guest can reach the broker": it catches the
-//! observed failure (the gateway alias / route vanished) but not a subtler
-//! case where the alias persists while bridging is silently broken.
+//! For example, the host’s vmnet bridge can disappear after sleep even though
+//! `container network inspect` still reports a running network.
+//! [`evaluate_host_path`] checks whether the gateway address is still present
+//! on the host. This avoids relying on an untrusted guest. If the address
+//! remains in place but the bridge stops forwarding traffic, this check
+//! cannot detect the failure.
 
 use std::net::Ipv4Addr;
 
-/// Consecutive [`ProbeObservation::Unreachable`] observations required before a
-/// session is declared [`NetworkHealth::Unreachable`]. Absorbs a transient blip
-/// or a guest reboot window (at the daemon's probe interval).
+/// How many consecutive failed checks it takes to report the broker as
+/// unreachable. Ignore checks that could not read the host’s interfaces.
 pub const NETWORK_HEALTH_FAILURE_THRESHOLD: u32 = 3;
 
 // The wire/data type lives in writ-core (shared by the daemon, CLI, protocol,
@@ -27,13 +18,15 @@ pub const NETWORK_HEALTH_FAILURE_THRESHOLD: u32 = 3;
 // produces it. Re-exported so `agent_vm_lifecycle::NetworkHealth` is unchanged.
 pub use crate::core::NetworkHealth;
 
-/// A single host-side observation. `Indeterminate` means the snapshot itself
-/// could not be taken (e.g. `getifaddrs` failed) — it is explicitly *not*
-/// evidence of islanding and never moves the debounced health on its own.
+/// The result of one check on the host.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum ProbeObservation {
+    /// The gateway address is present on a usable host interface.
     Reachable,
+    /// No usable host interface has the gateway address.
     Unreachable,
+    /// The host could not list its interfaces. Leave the session’s health and
+    /// failure count unchanged.
     Indeterminate,
 }
 
@@ -42,7 +35,7 @@ impl ProbeObservation {
     pub const ALL: [Self; 3] = [Self::Reachable, Self::Unreachable, Self::Indeterminate];
 }
 
-/// One host network interface (IPv4 only), as the FFI edge produces it.
+/// One IPv4 address on a host interface.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HostIface {
     pub name: String,
@@ -51,9 +44,8 @@ pub struct HostIface {
     pub loopback: bool,
 }
 
-/// Pure: is the broker `gateway` bound to a usable (up, non-loopback) host
-/// interface in this snapshot? When the vmnet bridge dies the gateway alias
-/// disappears from every interface, which we observe here as `Unreachable`.
+/// Check whether an active host interface other than loopback has the
+/// broker’s gateway address.
 pub fn evaluate_host_path(ifaces: &[HostIface], gateway: Ipv4Addr) -> ProbeObservation {
     let present = ifaces
         .iter()
@@ -79,10 +71,9 @@ impl HealthTransition {
     }
 }
 
-/// Debounced per-session health tracker. Requires
-/// [`NETWORK_HEALTH_FAILURE_THRESHOLD`] consecutive `Unreachable` observations
-/// before declaring `Unreachable`; any `Reachable` resets it; `Indeterminate`
-/// is a no-op.
+/// Track one session’s connection to the broker. Report it as unreachable
+/// after [`NETWORK_HEALTH_FAILURE_THRESHOLD`] failed checks. A successful
+/// check resets the count. An inconclusive one leaves it unchanged.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProbeDebounce {
     health: NetworkHealth,
@@ -111,9 +102,8 @@ impl ProbeDebounce {
         self.consecutive_failures
     }
 
-    /// Fold one observation in. Returns `Some(transition)` iff the surfaced
-    /// `health` value changed (so the daemon can audit only on transitions, not
-    /// on every probe).
+    /// Record one check and return a transition only if the session’s
+    /// reported health changed.
     pub fn observe(&mut self, observation: ProbeObservation) -> Option<HealthTransition> {
         let from = self.health;
         match observation {
@@ -136,13 +126,9 @@ impl ProbeDebounce {
     }
 }
 
-/// Snapshot the host's IPv4 interfaces via `getifaddrs(3)`.
-///
-/// This is the only `unsafe` in the module: it interprets the kernel's
-/// interface list into plain [`HostIface`] data the pure core consumes. It
-/// never touches the guest. Callers map an `Err` to
-/// [`ProbeObservation::Indeterminate`] (a failed snapshot is not evidence of
-/// islanding).
+/// List the host’s IPv4 interfaces. If the lookup fails, report
+/// [`ProbeObservation::Indeterminate`] so a missing observation leaves the
+/// session’s health unchanged.
 #[cfg(unix)]
 pub fn host_interfaces() -> std::io::Result<Vec<HostIface>> {
     use std::ffi::CStr;

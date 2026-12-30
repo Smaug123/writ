@@ -1,20 +1,18 @@
-//! Bounded, fail-closed reads of the broker's local flake-input archive. These
-//! primitives never trust the on-disk object: the open refuses symlinks and
-//! FIFOs, requires a regular file, and hard-caps the byte budget so a file that
-//! grows or is swapped after classification cannot blow the bound.
+//! Read regular files from a local Nix cache with a size limit. A symlink at the
+//! requested filename counts as a miss.
 
 use std::path::Path;
 use writ_core::byte_size::ByteSize;
 
-/// Outcome of a bounded read of a local-archive file.
+/// Result of reading a local cache entry.
 pub(super) enum LocalCacheFile {
-    /// No such file (or not a regular file) — a local miss; the caller proxies
-    /// upstream.
+    /// No regular file at this path.
     Missing,
-    /// The file exceeds the configured byte bound; fail closed.
+    /// The file exceeds the configured byte limit.
     TooLarge,
-    /// An unexpected I/O error reading a file that exists; fail closed.
+    /// An I/O error prevented the lookup or read.
     Io(std::io::Error),
+    /// Complete contents within the size limit.
     Bytes(Vec<u8>),
 }
 
@@ -30,10 +28,7 @@ enum LocalCacheLstat {
     },
 }
 
-/// `lstat` a local-archive entry and require it be a *regular* file. Used by the
-/// HEAD path, which only needs the length and never opens the entry, so it can
-/// neither block on a FIFO nor follow a symlink. A Nix file cache holds only
-/// regular files; symlinks/FIFOs/dirs are reported as a miss.
+/// Check the length for `HEAD` without following a symlink or opening a FIFO.
 async fn lstat_local_cache_file(path: &Path) -> LocalCacheLstat {
     match tokio::fs::symlink_metadata(path).await {
         Ok(metadata) if metadata.file_type().is_file() => LocalCacheLstat::RegularFile {
@@ -45,22 +40,14 @@ async fn lstat_local_cache_file(path: &Path) -> LocalCacheLstat {
     }
 }
 
-/// Read a local-archive file, enforcing `max` fail-closed and mapping an absent
-/// (or non-regular) file to [`LocalCacheFile::Missing`] so the caller can fall
-/// through to the upstream. Then read hard-capped at `max + 1` bytes — never
-/// buffering the whole file first — so the bound holds unconditionally even if
-/// the file grows after it is opened.
-///
-/// The open closes the classify/open race a bare `lstat` would leave: `O_NOFOLLOW`
-/// refuses a final-component symlink (so a swapped-in link cannot redirect the
-/// read outside the cache dir), `O_NONBLOCK` makes opening a FIFO return
-/// immediately instead of blocking the request, and the held fd is then `fstat`'d
-/// to require a *regular* file — validating the object actually opened, not a
-/// name re-stat. A Nix file cache holds only regular files, so this rejects
-/// nothing legitimate.
+/// Read a regular file up to `max` bytes, even if it grows during the read. A
+/// missing file or final symlink returns [`LocalCacheFile::Missing`].
 pub(super) async fn read_local_cache_file(path: &Path, max: ByteSize) -> LocalCacheFile {
     use tokio::io::AsyncReadExt as _;
 
+    // Checking the filename first would leave time to swap the file before we
+    // open it. Refuse a final symlink, avoid blocking on a FIFO, then check the
+    // actual descriptor below.
     let file = match tokio::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -80,14 +67,12 @@ pub(super) async fn read_local_cache_file(path: &Path, max: ByteSize) -> LocalCa
         Err(err) => return LocalCacheFile::Io(err),
     };
     match file.metadata().await {
-        // `fstat` on the held fd: only a regular file is served. A FIFO/socket/
-        // device that `O_NONBLOCK` let us open, or a directory, is a miss.
+        // Only a regular file can supply a cache entry.
         Ok(metadata) if metadata.file_type().is_file() => {}
         Ok(_) => return LocalCacheFile::Missing,
         Err(err) => return LocalCacheFile::Io(err),
     }
-    // Read at most `max + 1` bytes: reaching the cap means the file is over
-    // budget, without ever holding more than `max + 1` bytes in memory.
+    // Read one extra byte so a file exactly at the limit succeeds.
     let cap = max.saturating_add(ByteSize::from_bytes(1));
     let mut body = Vec::new();
     if let Err(err) = file.take(cap.get()).read_to_end(&mut body).await {
@@ -99,9 +84,7 @@ pub(super) async fn read_local_cache_file(path: &Path, max: ByteSize) -> LocalCa
     LocalCacheFile::Bytes(body)
 }
 
-/// Outcome of a bounded *stat* of a local-archive file — its length without
-/// reading the body. Used to answer a NAR `HEAD` without buffering the (large)
-/// payload.
+/// Result of checking a local NAR's length for `HEAD`.
 pub(super) enum LocalCacheStat {
     Missing,
     TooLarge,
@@ -109,9 +92,8 @@ pub(super) enum LocalCacheStat {
     Len(u64),
 }
 
-/// Stat a local-archive file, enforcing `max` fail-closed and mapping an absent
-/// (or non-regular, including symlink) file to [`LocalCacheStat::Missing`].
-/// Returns the byte length without opening the body.
+/// Return the length without reading the file. Missing paths and non-regular
+/// files, including symlinks, give [`LocalCacheStat::Missing`].
 pub(super) async fn stat_local_cache_file(path: &Path, max: ByteSize) -> LocalCacheStat {
     match lstat_local_cache_file(path).await {
         LocalCacheLstat::Missing => LocalCacheStat::Missing,
@@ -123,8 +105,7 @@ pub(super) async fn stat_local_cache_file(path: &Path, max: ByteSize) -> LocalCa
     }
 }
 
-/// The `file://` URL recorded as the (non-HTTP) source of a local serve, so the
-/// audit log distinguishes a local-archive hit from an upstream proxy.
+/// Identify the local file in the audit log with a `file://` URL.
 pub(super) fn local_file_url(path: &Path) -> String {
     format!("file://{}", path.display())
 }

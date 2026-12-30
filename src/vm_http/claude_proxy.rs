@@ -1,6 +1,6 @@
-//! Claude proxy: forwards `/v1/messages`, `/v1/messages/count_tokens`, and
-//! `/v1/models/{model_id}` requests from the guest VM to Anthropic (or a
-//! configured upstream), injecting host-side auth and stripping guest auth.
+//! Forward messages, token counts and model queries under `/anthropic/v1` to the
+//! configured Anthropic API. The broker replaces the guest's session credentials
+//! with its own upstream credentials.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -27,11 +27,14 @@ pub(super) const VM_CLAUDE_MESSAGES_PATH: &str = "/anthropic/v1/messages";
 pub(super) const VM_CLAUDE_COUNT_TOKENS_PATH: &str = "/anthropic/v1/messages/count_tokens";
 pub(super) const VM_CLAUDE_MODELS_PATH: &str = "/anthropic/v1/models";
 pub(super) const VM_CLAUDE_MODELS_PREFIX: &str = "/anthropic/v1/models/";
+/// The `anthropic-version` value sent unless the caller supplies another.
 pub const DEFAULT_CLAUDE_ANTHROPIC_VERSION: &str = "2023-06-01";
 const ANTHROPIC_OAUTH_TOKEN_PREFIX: &str = "sk-ant-oat01-";
 
 pub(super) type VmHttpClaudeProxyService<S> = VmHttpProxyService<ClaudeBackend, S>;
 
+/// Where the broker sends Claude requests, how it authenticates and which limits
+/// it enforces.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VmHttpClaudeProxyConfig {
     upstream_base_url: UpstreamBaseUrl,
@@ -43,15 +46,21 @@ pub struct VmHttpClaudeProxyConfig {
     max_response_bytes: ByteSize,
 }
 
+/// How the broker presents the stored secret to Anthropic.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VmHttpClaudeProxyAuthKind {
+    /// Send an API key in `x-api-key`. The broker refuses an Anthropic OAuth
+    /// token in this mode.
     XApiKey,
+    /// Send the secret as a bearer token in `Authorization`.
     AuthorizationBearer,
+    /// Send an Anthropic OAuth bearer token with the OAuth beta header.
     #[serde(rename = "oauth")]
     OAuth,
 }
 
+/// Why the broker cannot use these Claude proxy settings.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum VmHttpClaudeProxyConfigError {
     #[error("Claude proxy upstream URL {0}")]
@@ -92,6 +101,9 @@ fn claude_proxy_upstream_auth(
 }
 
 impl VmHttpClaudeProxyConfig {
+    /// Configure the proxy with [`DEFAULT_CLAUDE_ANTHROPIC_VERSION`]. Supply
+    /// nonzero byte limits and a nonzero timeout for connecting and reading. The
+    /// request limit must fit in `usize`.
     pub fn new(
         upstream_base_url: impl AsRef<str>,
         auth_secret: SecretKey,
@@ -111,6 +123,8 @@ impl VmHttpClaudeProxyConfig {
         )
     }
 
+    /// As [`Self::new`], with an explicit `anthropic-version`. The version must
+    /// be a nonempty HTTP header value.
     pub fn new_with_anthropic_version(
         upstream_base_url: impl AsRef<str>,
         auth_secret: SecretKey,
@@ -154,26 +168,32 @@ impl VmHttpClaudeProxyConfig {
         })
     }
 
+    /// The base URL used to build upstream API requests.
     pub fn upstream_base_url(&self) -> &UpstreamBaseUrl {
         &self.upstream_base_url
     }
 
+    /// Key for looking up the credential in the broker's secret store.
     pub fn auth_secret(&self) -> &SecretKey {
         &self.auth_secret
     }
 
+    /// How the broker uses that credential.
     pub fn auth_kind(&self) -> VmHttpClaudeProxyAuthKind {
         self.auth_kind
     }
 
+    /// The `anthropic-version` header value the broker sends upstream.
     pub fn anthropic_version(&self) -> &reqwest::header::HeaderValue {
         &self.anthropic_version
     }
 
+    /// Maximum request body size the guest may send.
     pub fn max_request_bytes(&self) -> usize {
         self.max_request_bytes
     }
 
+    /// Maximum response body size the broker will relay.
     pub fn max_response_bytes(&self) -> ByteSize {
         self.max_response_bytes
     }
@@ -230,6 +250,13 @@ impl ProxyBackend for ClaudeBackend {
 
     fn route_is_unsupported(route: ClaudeProxyAuditRoute) -> bool {
         matches!(route, ClaudeProxyAuditRoute::Unsupported)
+    }
+
+    fn route_names_model(route: ClaudeProxyAuditRoute) -> bool {
+        match route {
+            ClaudeProxyAuditRoute::Messages | ClaudeProxyAuditRoute::CountTokens => true,
+            ClaudeProxyAuditRoute::Models | ClaudeProxyAuditRoute::Unsupported => false,
+        }
     }
 
     fn route_method(route: ClaudeProxyAuditRoute) -> reqwest::Method {
@@ -1427,18 +1454,11 @@ mod tests {
         assert_eq!(entries[0].2, Some(401));
     }
 
-    /// **A locally-generated proxy response records its audit pair atomically.**
-    ///
-    /// This path (auth denial, unsupported route, method-not-allowed) performs no
-    /// IO, so the request row need not be durable before anything happens: both
-    /// rows go in one commit through the coalesced guard writer. The test forces
-    /// the *outcome* half to be refused — an empty `error` string, which the
-    /// DAO's field validation rejects — and asserts that **neither** row lands.
-    ///
-    /// The two-commit form this replaced would leave the request row behind, and
-    /// `reconcile_unpaired_effect_rows` then reports it at boot as a request that
-    /// may have performed an effect. For a path that performs none, that is a
-    /// false positive the coalesced writer makes unrepresentable.
+    /// A refusal answered locally must leave either both audit entries or
+    /// neither. An isolated request entry would suggest at startup that the
+    /// broker might have contacted Anthropic. Force validation of the outcome to
+    /// fail with an empty error string, then check that the request was rolled
+    /// back too.
     #[tokio::test]
     async fn a_refused_local_response_outcome_records_neither_row() {
         let github = MockServer::start().await;

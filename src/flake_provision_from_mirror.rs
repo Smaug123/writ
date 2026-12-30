@@ -1,14 +1,9 @@
-//! Orchestrate flake-input provisioning from a retained bare mirror: look the
-//! mirror up in the cache by `(repo, rev)`, materialise the flake at that
-//! commit into a throwaway local clone, and admit it for the host provisioning
-//! primitive to run.
+//! Populate the guest's Nix cache from a commit the broker already cloned.
 //!
-//! This is the host core the `/v1/nix/flake/provision` endpoint wraps; it owns
-//! no HTTP, capability, or config-parsing concerns — the broker supplies the
-//! tool paths, directories, and bounds. It writes no audit rows either: the
-//! two-phase split it exposes ([`admit_flake_provision_from_cached_mirror`],
-//! then [`AdmittedMirrorFlakeProvision::run`]) is precisely so the *shell* can
-//! record the attempt between them, under the `broker_effect` guard.
+//! [`admit_flake_provision_from_cached_mirror`] checks the lock locally. If it
+//! accepts the request, record the attempt before
+//! [`AdmittedMirrorFlakeProvision::run`] can make network requests. The caller
+//! also records the outcome.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -21,24 +16,24 @@ use crate::flake_provision::{
 };
 use crate::vm_git_mirror_cache::{GitCommitSha, MirrorCache, MirrorCacheKey, MirrorPins};
 
-/// The host paths, directories, and bounds the broker supplies once for
-/// provisioning flake inputs from a cached mirror.
+/// Host programs, directories and limits shared by requests to cache flake
+/// inputs.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MirrorFlakeProvisionConfig {
     git_program: PathBuf,
     nix_program: PathBuf,
-    /// Where materialised throwaway clones are created (owner-only).
+    /// Where Git creates temporary checkouts, accessible only to the owner.
     materialize_scratch_root: PathBuf,
-    /// The shared content-addressed flake-input cache to provision into — the
-    /// same directory the nix-cache endpoint serves local-first (FK3a).
+    /// The shared directory the Nix cache endpoint checks before going upstream.
     cache_dir: PathBuf,
     bounds: FlakeProvisionBounds,
-    /// Timeout for the git materialisation step (the `nix` step is bounded by
-    /// `bounds`).
+    /// Timeout for each Git command. Nix has its own timeout in `bounds`.
     git_timeout: Duration,
 }
 
 impl MirrorFlakeProvisionConfig {
+    /// Use the same `cache_dir` as the broker's Nix cache endpoint. Supply
+    /// absolute paths for the scratch and cache directories.
     pub fn new(
         git_program: impl Into<PathBuf>,
         nix_program: impl Into<PathBuf>,
@@ -58,21 +53,19 @@ impl MirrorFlakeProvisionConfig {
     }
 }
 
+/// Whether the broker has a checkout ready for Nix.
 /// The result of pre-flighting a provision-from-mirror.
 #[derive(Debug)]
 pub enum MirrorFlakeProvisionAdmission {
-    /// The flake was materialised and its committed lock admitted: the run may
-    /// now be recorded and performed.
+    /// The committed lock passed the broker's checks. Record the request before
+    /// running it.
     Admitted(AdmittedMirrorFlakeProvision),
-    /// No mirror is retained for this `(repo, rev)` — a cache miss. Nothing was
-    /// fetched and nothing is worth auditing; the caller decides how to surface
-    /// it (e.g. the guest proceeds without the optimisation).
+    /// The cache has no mirror for this repository and commit. The broker did not
+    /// fetch anything.
     MirrorNotCached,
 }
 
-/// An admitted provisioning run plus the materialised checkout it reads. The
-/// checkout is a throwaway local clone whose guard must outlive the run, so it
-/// is held here and dropped when [`run`](Self::run) returns.
+/// A checked request and the temporary checkout Nix will read.
 #[derive(Debug)]
 pub struct AdmittedMirrorFlakeProvision {
     /// Held for its `Drop`: removes the materialised checkout.
@@ -81,20 +74,20 @@ pub struct AdmittedMirrorFlakeProvision {
 }
 
 impl AdmittedMirrorFlakeProvision {
-    /// What the run will do, for the caller's audit request row.
+    /// The request details to include in the audit log.
     pub fn admitted(&self) -> &AdmittedFlakeProvision {
         &self.admitted
     }
 
-    /// Run `nix flake archive` against the materialised checkout, then remove
-    /// it. Every exit is a truthful [`PerformedFlakeProvision`] for the caller
-    /// to record.
+    /// Archive the inputs and release the temporary checkout. Record the returned
+    /// outcome even if the archive failed.
     pub async fn run(self) -> PerformedFlakeProvision {
         self.admitted.run().await
         // `self._tree` drops here, removing the materialised checkout.
     }
 }
 
+/// The broker could not check out the commit or prepare the archive.
 #[derive(Debug, thiserror::Error)]
 pub enum MirrorFlakeProvisionError {
     #[error(transparent)]
@@ -103,20 +96,12 @@ pub enum MirrorFlakeProvisionError {
     Provision(#[from] FlakeProvisionError),
 }
 
-/// Pre-flight provisioning the locked flake inputs of `repo` at `rev`, reusing
-/// the bare mirror retained for `(repo, rev)`. Returns
-/// [`MirrorFlakeProvisionAdmission::MirrorNotCached`] when no mirror is
-/// retained; otherwise materialises the flake into a throwaway clone and admits
-/// its committed lock. Nothing here is auditable: a cache miss fetched nothing,
-/// a materialise failure reached no network, and a refused lock is a property of
-/// the repository. The audited egress starts only in
-/// [`AdmittedMirrorFlakeProvision::run`], which the caller records around.
+/// Check out `rev` of `repo` from the cache and check its committed `flake.lock`.
+/// A missing mirror gives [`MirrorFlakeProvisionAdmission::MirrorNotCached`].
+/// This call never fetches the repository or its inputs.
 ///
-/// `pins` guards against the clone handler's opportunistic eviction: the
-/// entry's slug is pinned across the cache lookup and the `git clone --local`
-/// materialise, so GC cannot remove the mirror mid-clone. The pin is released
-/// once the tree is materialised — it is then independent of the mirror — so the
-/// longer `nix flake archive` step does not keep the entry from being reclaimed.
+/// Use the same `pins` as the clone handler so it cannot evict the mirror during
+/// checkout.
 pub async fn admit_flake_provision_from_cached_mirror(
     config: &MirrorFlakeProvisionConfig,
     cache: &MirrorCache,
@@ -126,9 +111,9 @@ pub async fn admit_flake_provision_from_cached_mirror(
 ) -> Result<MirrorFlakeProvisionAdmission, MirrorFlakeProvisionError> {
     let key = MirrorCacheKey::new(repo, rev);
     let tree = {
-        // Hold the pin only across lookup + materialise. A pin taken here makes
-        // a concurrent eviction skip this slug; if eviction already claimed it,
-        // the lookup misses and we report a cache miss rather than racing.
+        // A concurrent eviction skips a pinned entry. If eviction already claimed
+        // the mirror, the lookup misses. Release the pin after cloning because
+        // Nix reads a standalone checkout.
         let _pin = pins.pin(key.slug());
         let Some(mirror) = cache.get(&key) else {
             return Ok(MirrorFlakeProvisionAdmission::MirrorNotCached);

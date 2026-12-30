@@ -1,5 +1,5 @@
-//! Example-based tests for the per-commit upload walker
-//! (`replay_commits`) and its `ShaMap` accounting.
+//! Check which objects replay uploads and how it maps local object IDs to the IDs
+//! GitHub returns.
 
 use super::test_fixture::InMemoryGitObjectSource;
 use super::test_support::*;
@@ -90,13 +90,9 @@ async fn replay_uploads_single_initial_commit_with_empty_tree() {
     assert_eq!(map.blob_count(), 0);
 }
 
-/// Three commits in a chain: c0 -> c1 -> c2. Each modifies a
-/// single file. Verifies that:
-///   * the seed commit is not re-uploaded (c0's parent equals
-///     the seed),
-///   * each commit's parent in the wire body is the *App-side*
-///     SHA of the previous commit,
-///   * the blob and tree maps grow once per new object.
+/// Replay three commits that each change one file. The first should reuse the
+/// existing parent. Each later commit must name the GitHub ID of the preceding
+/// commit. Check that each new blob and tree adds one mapping.
 #[tokio::test]
 async fn replay_walks_linear_chain_and_remaps_parents() {
     let server = MockServer::start().await;
@@ -182,6 +178,7 @@ async fn replay_walks_linear_chain_and_remaps_parents() {
 
     let mut seed = ShaMap::new();
     seed.seed_commit_identity(upstream.clone());
+    seed.seed_published_except(tree_bundle.iter().chain(&blob_bundle).cloned().collect());
 
     let client = client_against(&server, "ghs_fake_token");
     let (final_sha, map) = replay_commits(
@@ -202,6 +199,10 @@ async fn replay_walks_linear_chain_and_remaps_parents() {
     assert_eq!(map.blob_count(), 2);
     // Upstream stays as identity.
     assert_eq!(map.commit(&upstream), Some(&upstream));
+    // The list of new files only covered these commits. If the map is used for a
+    // later commit, we don't know whether GitHub has that commit's files.
+    let later = sample_object_id('9');
+    assert_eq!((map.tree(&later), map.blob(&later)), (None, None));
 }
 
 /// A merge commit with two parents, both of which appear earlier

@@ -120,8 +120,8 @@ the gates above is what catches feature-combination mistakes.
   obtain a grant, the SQLite log (`audit/`) *is* the history. Writes are
   two-phase (request row commits before the mint is awaited; a grant or
   mint-failure row follows), and schema evolves through migrations keyed off
-  `PRAGMA user_version`. A DB at a higher version than the binary understands is
-  refused, not opened — correctness over availability.
+  the `schema_version` table. A DB at a higher version than the binary understands
+  is refused, not opened — correctness over availability.
 - **Agent-VM subsystem** (`agent_vm_*`, `broker_vm*`, `vm_http`, `vm_git_*`,
   `flake_*`, `nix_cache`) is large and security-critical. An agent runs inside
   an Apple `container` Linux VM with no host mounts and no network egress; every

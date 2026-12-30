@@ -1,18 +1,9 @@
-//! End-to-end property test for the approve-attempt state machine
-//! (slice B1e.3d.2 of `docs/design/approve_state_machine.md`).
+//! Check how push approval, rejection and recovery interact. Each test generates a
+//! sequence of staging, approval, rejection and crash events and checks the five
+//! invariants in `docs/design/approve_state_machine.md` after each event.
 //!
-//! What this test *does*: drive the audit-log DAO + boot reconcile +
-//! `reject_blocker_for_push` against random traces of
-//! `Stage`/`Approve`/`Reject`/`Crash` events, and after every event
-//! assert the five invariants the design doc names.
-//!
-//! What this test *does not* do: run the real `approve_staged_push`
-//! orchestrator (with GitHub minter, walker, signing). The orchestrator
-//! is exercised by the unit tests in `git_push_approve` and
-//! `git_push_promote`; here the model writes the same audit-log
-//! sequence the orchestrator would write, so the test exercises the
-//! state machine + reconcile + reject-blocker composition without
-//! pulling in HTTP / signing-key fixtures.
+//! The model writes the audit entries an approval would produce. The tests in
+//! `git_push_approve` and `git_push_promote` exercise the actual approval code.
 
 use std::collections::HashSet;
 

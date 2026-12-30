@@ -1,6 +1,6 @@
-//! OpenAI proxy: forwards `/v1/responses`, `/v1/responses/{id}/cancel`, and
-//! `/v1/models[/{model_id}]` requests from the guest VM to OpenAI (or a
-//! configured upstream), injecting host-side auth and stripping guest auth.
+//! Forward guest requests under `/openai/v1` to the Responses and Models APIs.
+//! The broker replaces the guest's session credentials with its own upstream
+//! credentials.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -35,6 +35,8 @@ pub(super) const VM_OPENAI_MODELS_PREFIX: &str = "/openai/v1/models/";
 
 pub(super) type VmHttpOpenAiProxyService<S> = VmHttpProxyService<OpenAiBackend, S>;
 
+/// Where the broker sends OpenAI requests, how it authenticates and which limits
+/// it enforces.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VmHttpOpenAiProxyConfig {
     upstream_base_url: UpstreamBaseUrl,
@@ -46,21 +48,20 @@ pub struct VmHttpOpenAiProxyConfig {
     max_response_bytes: ByteSize,
 }
 
+/// How to interpret the secret stored for the OpenAI proxy.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VmHttpOpenAiProxyAuthKind {
-    /// Static bearer token; the broker reads it from the secret store
-    /// and attaches it as `Authorization: Bearer …`. Suitable for
-    /// OpenAI API keys.
+    /// Send a static token such as an OpenAI API key in the `Authorization`
+    /// header.
     AuthorizationBearer,
-    /// ChatGPT-login OAuth: the secret store holds a `codex login`
-    /// auth.json blob. The broker keeps the access token fresh
-    /// against `https://auth.openai.com/oauth/token` and injects the
-    /// `ChatGPT-Account-ID` and (when applicable) `X-OpenAI-Fedramp`
-    /// headers expected by the Responses API.
+    /// Read the `auth.json` produced by `codex login`. The broker refreshes the
+    /// access token and supplies `ChatGPT-Account-ID` and, where applicable,
+    /// `X-OpenAI-Fedramp`.
     ChatgptOauth,
 }
 
+/// Why the broker cannot use these OpenAI proxy settings.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum VmHttpOpenAiProxyConfigError {
     #[error("OpenAI proxy upstream URL {0}")]
@@ -80,6 +81,9 @@ pub enum VmHttpOpenAiProxyConfigError {
 }
 
 impl VmHttpOpenAiProxyConfig {
+    /// Configure an upstream server and name the secret the broker will read.
+    /// Supply nonzero byte limits and a nonzero timeout for connecting and
+    /// reading. The request limit must fit in `usize`.
     pub fn new(
         upstream_base_url: impl AsRef<str>,
         auth_secret: SecretKey,
@@ -114,8 +118,8 @@ impl VmHttpOpenAiProxyConfig {
         })
     }
 
-    /// Override the ChatGPT-OAuth refresh endpoint. Tests use this to
-    /// point at a `wiremock` server; production keeps the default.
+    /// Change where the broker sends ChatGPT token refresh requests. For example,
+    /// a test can supply an HTTP or HTTPS URL on its mock server.
     pub fn with_chatgpt_refresh_url(
         mut self,
         raw: impl AsRef<str>,
@@ -139,26 +143,32 @@ impl VmHttpOpenAiProxyConfig {
         Ok(self)
     }
 
+    /// The base URL used to build upstream API requests.
     pub fn upstream_base_url(&self) -> &UpstreamBaseUrl {
         &self.upstream_base_url
     }
 
+    /// Key for looking up the credential in the broker's secret store.
     pub fn auth_secret(&self) -> &SecretKey {
         &self.auth_secret
     }
 
+    /// How the broker uses that credential.
     pub fn auth_kind(&self) -> VmHttpOpenAiProxyAuthKind {
         self.auth_kind
     }
 
+    /// Endpoint for refreshing ChatGPT access tokens.
     pub fn chatgpt_refresh_url(&self) -> &reqwest::Url {
         &self.chatgpt_refresh_url
     }
 
+    /// Maximum request body size the guest may send.
     pub fn max_request_bytes(&self) -> usize {
         self.max_request_bytes
     }
 
+    /// Maximum response body size the broker will relay.
     pub fn max_response_bytes(&self) -> ByteSize {
         self.max_response_bytes
     }
@@ -222,6 +232,15 @@ impl ProxyBackend for OpenAiBackend {
         matches!(route, OpenAiProxyAuditRoute::Unsupported)
     }
 
+    fn route_names_model(route: OpenAiProxyAuditRoute) -> bool {
+        match route {
+            OpenAiProxyAuditRoute::Responses => true,
+            OpenAiProxyAuditRoute::ResponseCancel
+            | OpenAiProxyAuditRoute::Models
+            | OpenAiProxyAuditRoute::Unsupported => false,
+        }
+    }
+
     fn route_method(route: OpenAiProxyAuditRoute) -> reqwest::Method {
         match route {
             OpenAiProxyAuditRoute::Responses | OpenAiProxyAuditRoute::ResponseCancel => {
@@ -256,10 +275,9 @@ impl ProxyBackend for OpenAiBackend {
             format!("{prefix}models").into()
         } else if let Some(id) = openai_proxy_response_cancel_id(path) {
             format!("{prefix}responses/{id}/cancel").into()
-        } else if let Some(id) = openai_proxy_model_id(path) {
-            format!("{prefix}models/{id}").into()
         } else {
-            return None;
+            let id = openai_proxy_model_id(path)?;
+            format!("{prefix}models/{id}").into()
         })
     }
 

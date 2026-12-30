@@ -1,85 +1,42 @@
-//! The `ipv4_only_locked_v1` start sequence as an ordered, typed lifecycle.
+//! Track startup of a locked agent VM. [`LockedPhase`] tells you how far
+//! startup got. [`LockedLifecycle`] stores that phase and the observations
+//! made on the way, such as the interfaces the firewall protects.
 //!
-//! Stage E1 of `docs/plans/2026-09-01-ipv4-only-locked-v1.md`, and inert for
-//! the same reason Stage D was: no session can be in the locked mode until
-//! Stage E2 gives `Ipv6IsolationMode` a variant for it, so nothing in
-//! production builds the values below. What lands here is the model the locked
-//! start path will be written against, and the persisted shape (schema v3)
-//! that records how far one got.
+//! To start a session, begin with [`Claimed`] and advance through the startup
+//! steps in order. The host must install the final firewall and read the
+//! initializer’s readiness record before it can attempt to release the
+//! workload.
 //!
-//! # Two representations, deliberately
-//!
-//! Moving forward and looking back are different problems, so they have
-//! different types.
-//!
-//! **The typestates** ([`Claimed`] … [`WorkloadReleased`]) are how a *live*
-//! start advances. Each is a distinct type holding exactly the facts proven by
-//! the time it exists, and each is constructible only by consuming its
-//! predecessor. There is no other constructor, so the order is a compile-time
-//! fact rather than a convention: in particular [`ReleaseAttempted`] can be
-//! reached only from [`GuestSecurityLocked`], which can be reached only from
-//! [`FinalFirewallInstalled`]. A start path that tried to release a guest
-//! whose security it had not observed, or whose interface-scoped anchor it had
-//! not read back, would not compile.
-//!
-//! **The snapshot** ([`LockedLifecycle`]) is what a persisted record says, and
-//! what reconciliation reads. It is a discriminated union with one variant per
-//! phase, carrying that phase's facts and no others — so a record cannot claim
-//! to have released a workload while carrying no interfaces, which is a state
-//! reconciliation would otherwise have to guess about. Loading one does *not*
-//! yield a typestate: a record read from disk is an observation, not a licence
-//! to carry on, and the only way to move a session forward is to have started
-//! it in this process.
-//!
-//! # The release gate
-//!
-//! [`ReleaseAttempted`] is persisted *before* `container kill --signal USR1`
-//! is sent, and the ordering is structural: the signal is a
-//! [`ReleaseSignal`](crate::agent_vm_lifecycle::ReleaseSignal), which only the
-//! state store mints, and only after the record is written. The signal's
-//! outcome is not knowable — a failed or timed-out `kill` does not prove
-//! non-delivery, and the daemon can die between delivery and recording it — so
-//! a session found in `ReleaseAttempted` is treated exactly as one found in
-//! `WorkloadReleased`: authority revoked, then cleaned up, never resumed and
-//! never signalled again.
+//! A crash can happen between sending the signal and recording its success.
+//! Treat [`LockedPhase::ReleaseAttempted`] as a possibly running workload
+//! during recovery.
 
 use crate::agent_vm_firewall::PfInstallPhase;
 use crate::core::PfInterface;
 
-/// The signal the host sends to release a locked workload, as
-/// `container kill --signal` spells it.
-///
-/// `SIGUSR1` is what the guest initializer parks in `sigwait` for, having
-/// blocked it before it published `security-ready`; see
-/// `crates/writ-guest-init`.
+/// Signal sent to PID 1 to let it run the workload. The initializer blocks
+/// the signal until it is ready to receive it.
 pub const LOCKED_RELEASE_SIGNAL: &str = "USR1";
 
-/// How far a locked session's start got, as one ordered value.
-///
-/// Separate from [`LockedLifecycle`], which carries each phase's facts: this
-/// is the part that is compared, ordered, logged and shown to an operator.
-/// Ordering is the sequence itself, so `<` reads as "got less far".
+/// The last recorded step of startup. Phases are ordered from the initial
+/// claim to release.
 #[derive(Copy, Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum LockedPhase {
-    /// The session id and subnet are allocated; nothing exists on the host.
+    /// The session ID and subnet have been reserved.
     Claimed,
-    /// The network was created and inspected, and the bootstrap anchor is
-    /// loaded. No interface is known yet — the guest's bridge does not exist
-    /// until the VM starts.
+    /// The host checked the network and installed the initial firewall rules.
+    /// The bridge appears only once the VM starts.
     NetworkValidated,
-    /// The agent VM is running its initializer, which holds for release.
+    /// The VM is running its initializer.
     AgentVmStarted,
-    /// The interface-scoped anchor is installed over the bootstrap one, with
-    /// the bridge and its members resolved, loaded, read back exactly, and the
-    /// interfaces resolved again.
+    /// The host installed the rules on the bridge and its members, checked
+    /// the rules and confirmed that the interfaces still match.
     FinalFirewallInstalled,
-    /// The guest initializer published its `security-ready` record: it has
-    /// dropped every capability and become the unprivileged fixed identity.
+    /// The initializer reported that it dropped its capabilities and switched
+    /// to the unprivileged user.
     GuestSecurityLocked,
-    /// The release signal is about to be sent, and this was written down
-    /// first. See the module docs: this phase is indistinguishable from
-    /// [`Self::WorkloadReleased`] as far as anything that matters is
-    /// concerned.
+    /// The host recorded its intention to signal the guest. The signal may
+    /// already have been delivered.
     ReleaseAttempted,
     /// The release signal was sent and reported success.
     WorkloadReleased,
@@ -114,14 +71,9 @@ impl LockedPhase {
         Self::ALL.into_iter().find(|phase| phase.as_str() == text)
     }
 
-    /// Whether a session in this phase must be treated as having had its
-    /// workload released.
-    ///
-    /// True from [`Self::ReleaseAttempted`] on, because the signal's outcome
-    /// is not knowable: see the module docs. Reconciliation uses this to
-    /// decide nothing — it cleans up either way — but an operator report that
-    /// said "never released" of a `ReleaseAttempted` session would be stating
-    /// something the daemon does not know.
+    /// Whether the workload might be running. This is true from
+    /// [`Self::ReleaseAttempted`] onwards, even if the host never recorded a
+    /// successful signal.
     pub fn workload_may_be_running(self) -> bool {
         self >= Self::ReleaseAttempted
     }
@@ -133,31 +85,23 @@ impl std::fmt::Display for LockedPhase {
     }
 }
 
-/// What the host proved about the session's PF anchor when it installed the
-/// interface-scoped one.
-///
-/// The interfaces are the identity the anchor's rules are scoped to; teardown
-/// needs them, and an operator reading a stuck session needs them more. The
-/// install phase is the last one that completed, which is
-/// [`PfInstallPhase::Reresolve`] for an install that finished — the field
-/// exists so a record written by a *failed* install says where it stopped
-/// rather than implying it got all the way.
+/// Interfaces covered by the session’s PF rules and the last installation
+/// step the helper completed. A complete install reaches
+/// [`PfInstallPhase::Reresolve`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FirewallFacts {
     interfaces: Vec<PfInterface>,
     install_phase: PfInstallPhase,
 }
 
-/// Why a set of firewall facts is not one.
+/// The final firewall must protect at least one interface.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, thiserror::Error)]
 #[error("the final firewall is scoped to at least one interface")]
 pub struct NoInterfacesError;
 
 impl FirewallFacts {
-    /// An anchor with no interfaces scopes nothing, so there is no such thing
-    /// as a final firewall without one — and a value the writer could build
-    /// and the reader could not accept would be a record that stops
-    /// reconciliation reaching *any* session, since `load_all` fails whole.
+    /// Record the interfaces and the last completed step. An empty list of
+    /// interfaces is an error.
     pub fn new(
         interfaces: Vec<PfInterface>,
         install_phase: PfInstallPhase,
@@ -171,22 +115,20 @@ impl FirewallFacts {
         })
     }
 
+    /// The interfaces covered by the final rules.
     pub fn interfaces(&self) -> &[PfInterface] {
         &self.interfaces
     }
 
+    /// The last step the firewall helper completed.
     pub fn install_phase(&self) -> PfInstallPhase {
         self.install_phase
     }
 }
 
-/// What the guest's `security-ready` record told the host.
-///
-/// The ABI is the initializer's, read from the record it published — not the
-/// image label Stage D's admission checked. They are held equal by
-/// construction (`crates/writ-guest-init` compiles both from one file), so
-/// recording the one the *running guest* announced is what makes a
-/// disagreement visible rather than assumed away.
+/// The isolation ABI version reported by the running initializer in its
+/// `security-ready` message. The host checks the image label separately
+/// before launch.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct GuestFacts {
     isolation_abi: u32,
@@ -202,11 +144,7 @@ impl GuestFacts {
     }
 }
 
-/// What a persisted record says about a locked session: the phase it reached,
-/// and exactly the facts that phase implies.
-///
-/// One variant per [`LockedPhase`], so there is no record that claims to have
-/// released a workload without naming the interfaces its anchor was scoped to.
+/// The startup phase and observations stored for one locked session.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LockedLifecycle {
     Claimed,
@@ -242,18 +180,10 @@ impl LockedLifecycle {
         }
     }
 
-    /// The snapshot this one must have been advanced *from*, or `None` for
-    /// the first phase.
-    ///
-    /// This is what "advance" means, as one value rather than as a list of
-    /// things to check. [`LockedLifecycle`] is publicly constructible, so the
-    /// store is the only thing between a caller and a record; comparing the
-    /// rewound snapshot with the recorded one asks, in a single equality,
-    /// every question a field-by-field guard would have to remember to ask —
-    /// that the step is the next one, that the interfaces are the ones the
-    /// install loaded, that the ABI is the one the guest announced. A phase
-    /// that later gains a fact is covered without touching the store, because
-    /// the fact is part of the value being compared.
+    /// Reconstruct the required preceding snapshot, including all
+    /// observations already known at that point. Returns `None` at the first
+    /// phase. Comparing this with the stored record detects skipped steps and
+    /// changes to earlier observations.
     pub fn previous(&self) -> Option<LockedLifecycle> {
         match self {
             Self::Claimed => None,
@@ -286,20 +216,15 @@ impl LockedLifecycle {
     }
 }
 
-// --- the typestates ---------------------------------------------------------
-//
-// Each holds the facts proven by the time it exists, and each is built only
-// from its predecessor. The unit fields are private, so this module is the one
-// place that can mint one — and it only ever does so from the value before it.
+// Each step consumes the previous one. Keep the fields private so a caller
+// can’t skip a required check.
 
-/// The session id and subnet are allocated; nothing exists on the host yet.
-///
-/// The one phase with a public constructor, because it is where a start
-/// begins. Everything after it is reachable only by going through it.
+/// The session ID and subnet are reserved. Start here to advance a session
+/// through the locked startup sequence.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Claimed(());
 
-/// The network exists and validated, and the bootstrap anchor is loaded.
+/// The network is validated and the initial firewall rules are in place.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NetworkValidated(());
 
@@ -307,7 +232,7 @@ pub struct NetworkValidated(());
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AgentVmStarted(());
 
-/// The interface-scoped anchor is installed and read back.
+/// The host installed and checked the rules on the VM’s interfaces.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FinalFirewallInstalled(FirewallFacts);
 
@@ -315,11 +240,8 @@ pub struct FinalFirewallInstalled(FirewallFacts);
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GuestSecurityLocked(FirewallFacts, GuestFacts);
 
-/// The release signal is about to be sent, and this has been written down.
-///
-/// Constructible only from [`GuestSecurityLocked`], which is constructible
-/// only from [`FinalFirewallInstalled`]: the design's rule that a workload is
-/// never released without both is enforced by the compiler, not by review.
+/// The host intends to release the workload. Persist this step before sending
+/// a signal.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReleaseAttempted(FirewallFacts, GuestFacts);
 
@@ -362,9 +284,8 @@ impl NetworkValidated {
 }
 
 impl AgentVmStarted {
-    /// The interface-scoped anchor replaced the bootstrap one, and the helper
-    /// reported which interfaces it was resolved to and which install phase it
-    /// completed.
+    /// Record the helper’s report after replacing the initial rules with
+    /// rules for the VM’s interfaces.
     pub fn final_firewall_installed(self, firewall: FirewallFacts) -> FinalFirewallInstalled {
         FinalFirewallInstalled(firewall)
     }
@@ -391,12 +312,8 @@ impl FinalFirewallInstalled {
 }
 
 impl GuestSecurityLocked {
-    /// Declare the intent to release.
-    ///
-    /// Deliberately *not* the thing that sends the signal: sending it requires
-    /// a [`ReleaseSignal`](crate::agent_vm_lifecycle::ReleaseSignal), which
-    /// only the state store mints, and only once this value's
-    /// [`Self::lifecycle`] has been persisted.
+    /// Declare the intent to release the guest. This step alone sends no
+    /// signal. The state store must first record the attempt.
     pub fn release_attempted(self) -> ReleaseAttempted {
         ReleaseAttempted(self.0, self.1)
     }

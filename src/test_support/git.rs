@@ -1,10 +1,6 @@
-//! Real-git helpers for tests that build repositories on disk.
-//!
-//! Every command runs under the same hardened environment production uses
-//! (`writ_core::git_env::apply_clean_git_config`, so an operator's
-//! `/etc/gitconfig` cannot change what a test observes) plus a pinned
-//! author/committer identity and date, so commit SHAs are deterministic
-//! across runs and machines as long as their parents are.
+//! Use real Git repositories with fixed identities and dates. The helpers isolate
+//! tests from user and system Git configuration so identical histories produce
+//! identical commit IDs.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -15,8 +11,7 @@ use crate::vm_git::GitObjectId;
 
 use super::required_tool;
 
-/// `git -C <repo> <args>`, asserting success. Returns the full output for
-/// callers that need stdout.
+/// Run `git -C <repo> <args>` and return the captured output. Panics if Git fails.
 pub fn run_git(git: &Path, repo: &Path, args: &[&str]) -> std::process::Output {
     let output = writ_core::process_spawn::output(
         apply_clean_git_config(Command::new(git).arg("-C").arg(repo).args(args).env_clear())
@@ -60,9 +55,8 @@ pub fn rev_parse(git: &Path, repo: &Path, rev: &str) -> GitObjectId {
     .expect("rev-parse output must be a valid 40-hex SHA")
 }
 
-/// A fresh tempdir with `git init` run inside it and no global config.
-/// Returns `(tempdir, repo path, git path)`; the caller keeps the tempdir
-/// alive for the test's duration, since dropping it deletes the repository.
+/// Create a repository and return the temporary directory, repository path and Git
+/// executable. Keep the directory alive while using the repository.
 pub fn init_test_repo() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().to_path_buf();
@@ -87,7 +81,7 @@ pub fn init_test_repo() -> (tempfile::TempDir, PathBuf, PathBuf) {
     (dir, repo, git)
 }
 
-/// An empty commit on `HEAD` with `message`; returns its SHA.
+/// Add an empty commit at `HEAD` and return its ID.
 pub fn commit_empty(git: &Path, repo: &Path, message: &str) -> GitObjectId {
     run_git(
         git,
@@ -97,8 +91,8 @@ pub fn commit_empty(git: &Path, repo: &Path, message: &str) -> GitObjectId {
     rev_parse(git, repo, "HEAD")
 }
 
-/// A merge commit over `parents` (first parent's tree) via `commit-tree`;
-/// returns its SHA.
+/// Create a commit with the supplied parents and the first parent’s tree. Supply
+/// at least one parent. Returns the new commit ID without moving a branch.
 pub fn commit_merge(
     git: &Path,
     repo: &Path,

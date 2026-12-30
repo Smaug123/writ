@@ -1,10 +1,10 @@
 //! `writ` — the writ broker CLI client.
 //!
-//! Connects to the running daemon over a Unix socket and issues one
-//! request per invocation. Designed to be called from agent bash blocks:
+//! Ask `writd` for a credential over the local Unix socket. For example,
+//! to clone a repository using the GitHub App configured for Claude, run
 //!
 //! ```bash
-//! SESSION=$(writ open-session --label "fixing bug 42")
+//! SESSION=$(writ open-session --agent claude --label "fixing bug 42")
 //! TOKEN=$(writ request "$SESSION" github contents read smaug123/writ)
 //! git -c "http.extraheader=Authorization: Bearer $TOKEN" \
 //!     clone https://github.com/smaug123/writ
@@ -15,6 +15,7 @@
 //! stderr and exit with code 1.
 
 use std::io::{BufRead, BufReader, Write};
+use std::os::fd::AsFd as _;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
@@ -22,8 +23,13 @@ use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
 
 use writ::agent_run::{AgentPrompt, CorrelationId};
 use writ::cli::identity::{capture_operator_identity, resolve_reconcile_outcome};
+use writ::cli::interactive::{
+    NOT_INTERACTIVE, attach_container_args, commands_for_running_vm, hold_guest_command,
+    wait_for_input,
+};
 use writ::cli::output::{
-    write_agent_vm_sessions, write_staged_push_detail, write_staged_push_summaries,
+    write_agent_vm_sessions, write_staged_push_changes, write_staged_push_detail,
+    write_staged_push_summaries, write_untrusted_text,
 };
 use writ::cli::parse::{parse_agent_kind, parse_correlation_id};
 use writ::cli::workspace::{
@@ -33,6 +39,7 @@ use writ::cli::workspace::{
 use writ::core::{
     AgentKind, CapabilityRequest, GitHubAccess, GitHubRequest, RepoRef, RequestId, SessionId,
 };
+use writ::git_push_review::{Review, ReviewCode};
 use writ::protocol::{ClientMessage, RejectionReason, ServerMessage};
 use writ::vm_git::{AgentVmWorkspaceBootstrap, WorkspaceWarmMode};
 
@@ -54,7 +61,8 @@ enum Cmd {
         /// Human-readable description stored in the audit log.
         #[arg(long)]
         label: Option<String>,
-        /// Session agent identity used for GitHub App selection.
+        /// The daemon requires an agent name (claude or codex) to select
+        /// the GitHub App for this session.
         #[arg(long, value_parser = parse_agent_kind)]
         agent: Option<AgentKind>,
         /// Agent model identifier stored in the audit log.
@@ -79,7 +87,7 @@ enum Cmd {
         #[command(subcommand)]
         action: AgentCmd,
     },
-    /// Inspect VM-staged git pushes awaiting promotion review.
+    /// Inspect, approve or reject a Git push proposed by a VM.
     Promote {
         #[command(subcommand)]
         action: PromoteCmd,
@@ -88,62 +96,65 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum PromoteCmd {
-    /// List every staged push the broker is holding for review, optionally
-    /// filtered to one audit session. Filtering exists so an operator (or
-    /// the bailiff promote workflow) can isolate the pushes a single run
-    /// produced without scanning every pending staged entry on disk.
+    /// List pushes awaiting review. To see just one session, pass `--session-id`.
     List {
         /// Audit session id to restrict the listing to. When omitted, the
         /// broker returns every staged push it is holding.
         #[arg(long)]
         session_id: Option<String>,
     },
-    /// Show the full detail of one staged push, including its audit context.
-    Show { request_id: String },
-    /// Approve a staged push: the broker mints an installation token,
-    /// replays the staged commits onto GitHub under the App's identity
-    /// (signing each one), points the branch at the resulting tip,
-    /// writes the audit resolution row, and removes the staging
-    /// directory. Prints the App-side commit SHA on success so the
-    /// caller can verify the push landed without querying the audit
-    /// DB. Bare verb (no `--reason`): the broker's wire shape carries
-    /// no reason field and adding one CLI-side that the broker
-    /// discards would mislead the operator. Operator identity is taken
-    /// from `$USER` (or `unknown` if unset).
-    Approve { request_id: String },
-    /// Reject a staged push: records the operator decision in the audit
-    /// log and removes the staging directory. The operator identity is
-    /// taken from `$USER` (or `unknown` if unset); the host is trusted to
-    /// assert its own identity over the local broker socket.
+    /// Show where a staged push came from, and the commits and patches that it
+    /// adds to its branch. For a new branch, this shows every commit that isn't on
+    /// the default branch. It asks GitHub where the branches are.
+    ///
+    /// At the end, this prints the command that approves those commits.
+    ///
+    /// An agent wrote these commits. Invisible characters, and ones that could
+    /// change how your terminal displays the text, are shown as codes such as
+    /// `\u{1b}`.
+    Show {
+        request_id: String,
+        /// Only show the summary. Don't contact GitHub or print the commits.
+        #[arg(long)]
+        no_changes: bool,
+    },
+    /// Publish the proposed commits on GitHub under the App's identity.
+    ///
+    /// The broker signs each commit and updates the branch, or creates it if
+    /// the push was staged with `--create-branch`. On success, this prints the
+    /// new commit ID on GitHub. The broker records `$USER` as the operator, or
+    /// `unknown` if it is unset.
+    #[command(group(
+        ArgGroup::new("review")
+            .required(true)
+            .args(["reviewed", "without_review"])
+    ))]
+    Approve {
+        request_id: String,
+        /// The code that `writ promote show` printed. Nothing is published if the
+        /// push would now add different commits.
+        #[arg(long, value_name = "CODE")]
+        reviewed: Option<ReviewCode>,
+        /// Approve the push without checking that you have seen its commits. Use
+        /// this if the push is too large for `writ promote show`.
+        #[arg(long)]
+        without_review: bool,
+    },
+    /// Record why you rejected the push and remove the staged files. The broker
+    /// records `$USER` as the operator, or `unknown` if it is unset.
     Reject {
         request_id: String,
         /// Human-readable justification recorded verbatim in the audit row.
         #[arg(long)]
         reason: String,
     },
-    /// Reconcile a quarantined staged push by recording an operator's
-    /// out-of-band observation of GitHub. Used when a prior approve
-    /// attempt left the push in a blocking state — `Resolved(PostPatchFailure)`
-    /// or a boot-observed `Uncertain` — that the broker can't clear on
-    /// its own. Exactly one of `--confirmed-applied` and
-    /// `--confirmed-not-applied` must be passed.
+    /// Record what happened after an approval whose result the broker couldn't
+    /// confirm.
     ///
-    /// `--confirmed-applied` records that the operator confirmed the
-    /// PATCH did land on GitHub; the broker writes a born-terminal
-    /// reconciliation row that supersedes the predecessor and a
-    /// `git_push_resolution(decision='approved')` row. `--new-app-tip`
-    /// is the App-side commit SHA the operator observed on the branch
-    /// and `--reason` carries the human-readable justification stored
-    /// verbatim on the audit row.
-    ///
-    /// `--confirmed-not-applied` records that the operator confirmed
-    /// the PATCH did NOT land; the broker writes only the
-    /// reconciliation row (no resolution), so the push becomes
-    /// rejectable/retryable. `--detail` carries the audit-row
-    /// justification.
-    ///
-    /// As with reject/approve, the operator identity is taken from
-    /// `$USER` (or `unknown` if unset).
+    /// Check the branch on GitHub first. If GitHub applied the update, use
+    /// `--confirmed-applied` to record the approval. If it didn't, use
+    /// `--confirmed-not-applied` so you can retry or reject the push. The broker
+    /// records `$USER` as the operator, or `unknown` if it is unset.
     #[command(group(
         ArgGroup::new("reconcile_verdict")
             .required(true)
@@ -151,37 +162,27 @@ enum PromoteCmd {
     ))]
     Reconcile {
         request_id: String,
-        /// Record that the operator confirmed the PATCH landed on
-        /// GitHub. Requires `--new-app-tip` and `--reason`.
+        /// GitHub updated the branch. Supply `--new-app-tip` and `--reason`.
         #[arg(long)]
         confirmed_applied: bool,
-        /// Record that the operator confirmed the PATCH did NOT land
-        /// on GitHub. Requires `--detail`.
+        /// GitHub left the branch unchanged. Supply `--detail`.
         #[arg(long)]
         confirmed_not_applied: bool,
-        /// App-side commit SHA the operator observed at the branch tip
-        /// on GitHub. Required with `--confirmed-applied`; forbidden
-        /// with `--confirmed-not-applied` so a mistyped verdict can't
-        /// silently discard a SHA the operator meant to record.
+        /// Commit ID you saw at the tip of the updated branch on GitHub.
         #[arg(
             long,
             required_if_eq("confirmed_applied", "true"),
             conflicts_with = "confirmed_not_applied"
         )]
         new_app_tip: Option<String>,
-        /// Human-readable justification recorded verbatim on the
-        /// reconciliation audit row. Required with `--confirmed-applied`;
-        /// forbidden with `--confirmed-not-applied` (use `--detail`).
+        /// Explain how you confirmed that GitHub applied the update.
         #[arg(
             long,
             required_if_eq("confirmed_applied", "true"),
             conflicts_with = "confirmed_not_applied"
         )]
         reason: Option<String>,
-        /// Human-readable detail recorded verbatim on the
-        /// reconciliation audit row. Required with
-        /// `--confirmed-not-applied`; forbidden with `--confirmed-applied`
-        /// (use `--reason`).
+        /// Explain how you confirmed that GitHub left the branch unchanged.
         #[arg(
             long,
             required_if_eq("confirmed_not_applied", "true"),
@@ -193,12 +194,12 @@ enum PromoteCmd {
 
 #[derive(Subcommand)]
 enum AgentCmd {
-    /// Bootstrap a repository workspace and run the selected agent there.
+    /// Prepare a checkout in a VM and queue the agent to run there.
     Run {
         /// GitHub repository to clone into the VM before starting the agent.
         #[arg(long)]
         repo: String,
-        /// Session agent identity used for GitHub App selection.
+        /// Choose the GitHub App configured for this agent (claude or codex).
         #[arg(long, value_parser = parse_agent_kind)]
         agent: AgentKind,
         /// Prompt to pass to the selected agent.
@@ -217,19 +218,52 @@ enum AgentCmd {
         /// Workspace warmup level to complete before starting the agent.
         #[arg(long, value_enum, default_value = "devshell")]
         warm: WorkspaceWarmArg,
-        /// Opaque caller-supplied id that ties this run to a wider
-        /// task. Validated only as a safe id (`[A-Za-z0-9_-]`, 1..=64
-        /// bytes); the broker never interprets the contents.
+        /// An ID for matching the run to your task. Use 1 to 64 ASCII letters,
+        /// digits, underscores or hyphens.
         #[arg(long, value_parser = parse_correlation_id)]
         correlation_id: Option<CorrelationId>,
     },
-    /// Ask writ whether its audit log corroborates a signed run note.
+    /// Start a VM with a copy of a repository, and work with an agent in this
+    /// terminal.
     ///
-    /// `writ agent verify` answers the question a signature cannot: not "is
-    /// this note internally consistent and signed by a key I trust" — a
-    /// verifier settles that on its own — but "did this daemon actually run
-    /// what the note describes". Only writd holds the audit database and the
-    /// stream files, so only writd can say.
+    /// When you leave the agent, you are asked whether to stop the VM. If you
+    /// don't, or if you lose the terminal, use `writ agent attach` to go back
+    /// to it.
+    Interactive {
+        /// GitHub repository to clone into the VM.
+        #[arg(long)]
+        repo: String,
+        /// Which agent to run. This also decides which GitHub App to use.
+        #[arg(long, value_parser = parse_agent_kind)]
+        agent: AgentKind,
+        /// Model to pass to the agent.
+        #[arg(long)]
+        model: String,
+        /// Human-readable description stored in the audit log.
+        #[arg(long)]
+        label: Option<String>,
+        /// Destination path for the clean checkout. Defaults to /workspace/<repo-name>.
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        /// Workspace warmup level to complete before starting the agent.
+        #[arg(long, value_enum, default_value = "devshell")]
+        warm: WorkspaceWarmArg,
+        /// Apple's `container` program. Set this if it isn't on your PATH.
+        #[arg(long, default_value = "container")]
+        container: PathBuf,
+    },
+    /// Go back to a VM that `writ agent interactive` started. This starts a new
+    /// agent in the same directory.
+    Attach {
+        session_id: String,
+        /// Apple's `container` program. Set this if it isn't on your PATH.
+        #[arg(long, default_value = "container")]
+        container: PathBuf,
+    },
+    /// Compare a signed run note with this daemon's audit log and output files.
+    ///
+    /// The client checks the output in your copy. The daemon verifies the signed
+    /// metadata and compares it with the run it recorded.
     Verify {
         /// Path to a file holding the signed envelope bytes, as stored in a
         /// note body. `-` reads from stdin.
@@ -245,7 +279,8 @@ enum AgentVmCmd {
         /// Human-readable description stored in the audit log.
         #[arg(long)]
         label: Option<String>,
-        /// Session agent identity used for GitHub App selection.
+        /// The daemon requires an agent name (claude or codex) to select
+        /// the GitHub App for this session.
         #[arg(long, value_parser = parse_agent_kind)]
         agent: Option<AgentKind>,
         /// Agent model identifier stored in the audit log.
@@ -266,21 +301,15 @@ enum AgentVmCmd {
     },
     /// Stop a daemon-managed agent VM.
     Stop { session_id: String },
-    /// List daemon-managed agent VM state records.
+    /// List the agent VMs the daemon manages and their current status.
     List,
-    /// Build the agent VM guest OCI image from the repo's Nix flake and
-    /// load it into the local Apple container image store. Mirrors what
-    /// the `scripts/prove-agent-vm-*.sh` proof harnesses do before they
-    /// boot a guest. macOS-only — the `container` CLI is Apple's.
+    /// Build the guest image from a Nix flake and load it into Apple’s local
+    /// container image store (macOS only).
     BuildImage {
-        /// Build the proof variant (`agent-vm-guest-proof-image-*`,
-        /// which bundles `ip`, `wget`, and `nslookup`) instead of the
-        /// default production guest image.
+        /// Include the network tools used by the VM tests.
         #[arg(long)]
         proof: bool,
-        /// Guest system to target. Defaults to mapping the host CPU
-        /// architecture to `aarch64-linux` or `x86_64-linux`, matching
-        /// the proof harness's `default_guest_system` helper.
+        /// Target Linux system. Defaults to the architecture of this host.
         #[arg(long, value_enum)]
         guest_system: Option<GuestSystemArg>,
         /// Flake reference passed to `nix build`. Defaults to `.` so
@@ -288,14 +317,14 @@ enum AgentVmCmd {
         #[arg(long, default_value = ".")]
         flake: String,
     },
-    /// Build the broker VM OCI image (`broker_placement = vm`) from the
-    /// repo's Nix flake and load it into the local Apple container image
-    /// store, the same way `build-image` does for the agent guest. The
-    /// daemon's `agent_vm.lifecycle.broker_image` must name the loaded
-    /// image (`writ-broker-vm:latest`). macOS-only.
+    /// Build and load the broker VM image (macOS only).
+    ///
+    /// This loads `writ-broker-vm:latest` without changing your configuration.
+    /// Keep `broker_placement` set to `host` for new sessions. The daemon
+    /// refuses to start them with `vm` because the host firewall can miss
+    /// IPv6 traffic between guests.
     BuildBrokerImage {
-        /// Guest system to target. Defaults to mapping the host CPU
-        /// architecture to `aarch64-linux` or `x86_64-linux`.
+        /// Target Linux system. Defaults to the architecture of this host.
         #[arg(long, value_enum)]
         guest_system: Option<GuestSystemArg>,
         /// Flake reference passed to `nix build`. Defaults to `.`.
@@ -363,7 +392,9 @@ impl From<Access> for GitHubAccess {
 
 fn main() {
     if let Err(e) = run() {
-        eprintln!("error: {e}");
+        // Some errors quote text that a guest wrote.
+        let message = format!("error: {e}\n");
+        let _ = write_untrusted_text(&mut std::io::stderr(), message.as_bytes());
         std::process::exit(1);
     }
 }
@@ -456,12 +487,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let id: SessionId = session_id
                     .parse()
                     .map_err(|e| format!("invalid session ID: {e}"))?;
-                let msg = ClientMessage::StopAgentVm { session_id: id };
-                match call_with_timeout(&socket_path(&socket)?, &msg, AGENT_VM_CALL_TIMEOUT)? {
-                    ServerMessage::AgentVmStopped => {}
-                    ServerMessage::Error { message } => return Err(message.into()),
-                    other => return Err(format!("unexpected response: {other:?}").into()),
-                }
+                stop_agent_vm(&socket_path(&socket)?, id)?;
             }
             AgentVmCmd::List => {
                 let msg = ClientMessage::ListAgentVms {};
@@ -511,6 +537,42 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     correlation_id,
                 )?;
             }
+            AgentCmd::Interactive {
+                repo,
+                agent,
+                model,
+                label,
+                workspace,
+                warm,
+                container,
+            } => {
+                require_terminal()?;
+                let warm = warm.into();
+                let workspace = build_workspace_bootstrap_from_repo(repo, workspace, warm)?;
+                let guest_command = hold_guest_command(agent, &model, warm);
+                let socket = socket_path(&socket)?;
+                eprintln!("starting the VM and preparing the checkout; this can take minutes");
+                let (session_id, _) = request_agent_vm(
+                    &socket,
+                    label,
+                    Some(agent),
+                    Some(model),
+                    Some(workspace),
+                    guest_command,
+                )?;
+                println!("session_id={session_id}");
+                attach_to_agent(&socket, &container, session_id)?;
+            }
+            AgentCmd::Attach {
+                session_id,
+                container,
+            } => {
+                require_terminal()?;
+                let session_id = session_id
+                    .parse()
+                    .map_err(|e| format!("invalid session ID: {e}"))?;
+                attach_to_agent(&socket_path(&socket)?, &container, session_id)?;
+            }
             AgentCmd::Verify { envelope } => {
                 verify_agent_run(&socket_path(&socket)?, &envelope)?;
             }
@@ -536,7 +598,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     other => return Err(format!("unexpected response: {other:?}").into()),
                 }
             }
-            PromoteCmd::Show { request_id } => {
+            PromoteCmd::Show {
+                request_id,
+                no_changes,
+            } => {
                 let id: RequestId = request_id
                     .parse()
                     .map_err(|e| format!("invalid request ID: {e}"))?;
@@ -552,8 +617,44 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     ServerMessage::Error { message } => return Err(message.into()),
                     other => return Err(format!("unexpected response: {other:?}").into()),
                 }
+                if !no_changes {
+                    let msg = ClientMessage::ShowStagedPushChanges { request_id: id };
+                    let reply = call_with_timeout(
+                        &socket_path(&socket)?,
+                        &msg,
+                        PROMOTE_APPROVE_CALL_TIMEOUT,
+                    )?;
+                    match reply {
+                        ServerMessage::StagedPushChanges {
+                            request_id,
+                            log,
+                            already_published,
+                            code,
+                        } => {
+                            let mut out = std::io::stdout().lock();
+                            write_staged_push_changes(
+                                &mut out,
+                                request_id,
+                                &log,
+                                &already_published,
+                                &code,
+                            )?;
+                        }
+                        ServerMessage::UnknownStagedPush { .. }
+                        | ServerMessage::StagedPushAlreadyResolved { .. } => {
+                            return Err("somebody has just approved or rejected this push".into());
+                        }
+                        ServerMessage::Error { message } => return Err(message.into()),
+                        other => return Err(format!("unexpected response: {other:?}").into()),
+                    }
+                }
             }
-            PromoteCmd::Approve { request_id } => {
+            PromoteCmd::Approve {
+                request_id,
+                reviewed,
+                // The command line needs exactly one of these flags.
+                without_review: _,
+            } => {
                 let id: RequestId = request_id
                     .parse()
                     .map_err(|e| format!("invalid request ID: {e}"))?;
@@ -561,6 +662,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let msg = ClientMessage::ApproveStagedPush {
                     request_id: id,
                     operator,
+                    review: reviewed.map_or(Review::Skipped, Review::Reviewed),
                 };
                 // Use the promote-specific timeout: the broker's approve
                 // pipeline (mint → walk-and-sign → push → audit) can run
@@ -688,6 +790,27 @@ fn start_agent_vm(
     workspace: Option<AgentVmWorkspaceBootstrap>,
     guest_command: Vec<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let (session_id, broker_url) = request_agent_vm(
+        socket_path,
+        label,
+        agent_kind,
+        agent_model,
+        workspace,
+        guest_command,
+    )?;
+    println!("session_id={session_id}");
+    println!("broker_url={broker_url}");
+    Ok(())
+}
+
+fn request_agent_vm(
+    socket_path: &Path,
+    label: Option<String>,
+    agent_kind: Option<AgentKind>,
+    agent_model: Option<String>,
+    workspace: Option<AgentVmWorkspaceBootstrap>,
+    guest_command: Vec<String>,
+) -> Result<(SessionId, String), Box<dyn std::error::Error>> {
     let timeout = if workspace.is_some() {
         AGENT_VM_WORKSPACE_CALL_TIMEOUT
     } else {
@@ -704,31 +827,100 @@ fn start_agent_vm(
         ServerMessage::AgentVmStarted {
             session_id,
             broker_url,
-        } => {
-            println!("session_id={session_id}");
-            println!("broker_url={broker_url}");
-            Ok(())
-        }
+        } => Ok((session_id, broker_url)),
         ServerMessage::Error { message } => Err(message.into()),
         other => Err(format!("unexpected response: {other:?}").into()),
     }
 }
 
-/// Parse an envelope and build the provenance request for it, refusing one
-/// whose own body does not match what it was signed over.
-///
-/// The local check is not redundant with the daemon's answer — it is the half
-/// the daemon *cannot* give. Only the metadata and signature travel, so if the
-/// output bytes in the file were swapped after signing, writd re-derives the
-/// digest from its own intact files, finds everything agrees, and truthfully
-/// answers a question about a note that is not the one on disk. The operator
-/// reads "corroborated" about a file whose body is now someone else's.
-///
-/// So the two checks compose in one order only: establish that this envelope
-/// is the envelope it claims to be, then ask whether writ's history backs it.
-///
-/// Split out from the IO for testability: this is the whole decision, over
-/// bytes.
+fn stop_agent_vm(
+    socket_path: &Path,
+    session_id: SessionId,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let msg = ClientMessage::StopAgentVm { session_id };
+    match call_with_timeout(socket_path, &msg, AGENT_VM_CALL_TIMEOUT)? {
+        ServerMessage::AgentVmStopped => Ok(()),
+        ServerMessage::Error { message } => Err(message.into()),
+        other => Err(format!("unexpected response: {other:?}").into()),
+    }
+}
+
+fn require_terminal() -> Result<(), &'static str> {
+    use std::io::IsTerminal;
+    if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+        Ok(())
+    } else {
+        Err(
+            "`writ agent interactive` has to be run in a terminal; use `writ agent run` instead if you don't have one",
+        )
+    }
+}
+
+/// Run the agent for a session in this terminal. When it exits, ask whether to
+/// stop the VM, and only stop it if the answer is yes.
+fn attach_to_agent(
+    socket: &Path,
+    container: &Path,
+    session_id: SessionId,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let msg = ClientMessage::ListAgentVms {};
+    let sessions = match call_with_timeout(socket, &msg, AGENT_VM_CALL_TIMEOUT)? {
+        ServerMessage::AgentVmSessions { sessions } => sessions,
+        ServerMessage::Error { message } => return Err(message.into()),
+        other => return Err(format!("unexpected response: {other:?}").into()),
+    };
+    let session = sessions
+        .into_iter()
+        .find(|session| session.session_id == session_id)
+        .ok_or_else(|| format!("there is no agent VM with session id {session_id}"))?;
+
+    let terminal: Vec<_> = ["TERM", "COLORTERM"]
+        .into_iter()
+        .filter_map(|name| Some((name, std::env::var_os(name)?)))
+        .collect();
+    let default_socket = socket_path(&None).ok();
+    let still_running = format!(
+        "The VM is still running. Go back to it or stop it with:\n{}",
+        commands_for_running_vm(
+            session_id,
+            (Some(socket) != default_socket.as_deref()).then_some(socket),
+            container,
+        ),
+    );
+    let ended = writ_core::process_spawn::spawn(
+        std::process::Command::new(container)
+            .args(attach_container_args(&session.vm_name, &terminal)),
+    )
+    .map_err(|e| format!("cannot run {}: {e}\n{still_running}", container.display()))?
+    .wait();
+    wait_for_input(std::io::stdin().as_fd())
+        .map_err(|e| format!("cannot use the terminal again: {e}\n{still_running}"))?;
+    let status = ended.map_err(|e| format!("lost track of the agent: {e}\n{still_running}"))?;
+    if status.code() == Some(NOT_INTERACTIVE) {
+        return Err(format!("cannot attach to session {session_id}").into());
+    }
+
+    let mut out = std::io::stdout();
+    write!(
+        out,
+        "Stop the VM and discard everything in it that was not pushed? [y/N] "
+    )?;
+    out.flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    if matches!(answer.trim(), "y" | "Y" | "yes") {
+        stop_agent_vm(socket, session_id)?;
+    } else {
+        writeln!(out, "{still_running}")?;
+    }
+    if !status.success() {
+        return Err(format!("the agent ended with {status}").into());
+    }
+    Ok(())
+}
+
+/// Check the output digest locally and prepare the metadata and signature for the
+/// daemon.
 fn verification_request(bytes: &[u8]) -> Result<ClientMessage, String> {
     let envelope = writ::run_envelope::SignedRunEnvelope::from_bytes(bytes)
         .map_err(|e| format!("not a signed run envelope: {e}"))?;
@@ -739,18 +931,8 @@ fn verification_request(bytes: &[u8]) -> Result<ClientMessage, String> {
     })
 }
 
-/// Present a signed run note to writd and print what its audit log says.
-///
-/// Reads the *envelope* — the note body as stored — but sends only its
-/// metadata and signature: the output bytes stay here, because
-/// `output_envelope_sha256` already binds them and writd re-derives that
-/// digest from its own stream files. Comparing writd's copy against writd's
-/// row is the whole point; sending ours would only ask it to agree with us.
-///
-/// Exit status is the answer: zero when the log corroborates the note, one
-/// otherwise. A verdict that is anything other than a clean comparison —
-/// including "no such run" — is a reason not to trust the note, so it must
-/// not exit zero.
+/// Print the result of comparing a run note with the audit log. Succeed only when
+/// the daemon confirms the record and every field agrees.
 fn verify_agent_run(
     socket_path: &Path,
     envelope_path: &Path,
@@ -765,6 +947,8 @@ fn verify_agent_run(
         std::fs::read(envelope_path)
             .map_err(|e| format!("cannot read {}: {e}", envelope_path.display()))?
     };
+    // The broker only receives the metadata and signature. It checks its
+    // own files, so only the client can detect changed output in this copy.
     let msg =
         verification_request(&bytes).map_err(|e| format!("{}: {e}", envelope_path.display()))?;
     let verdict = match call(socket_path, &msg)? {
@@ -841,15 +1025,8 @@ fn start_agent_run(
     }
 }
 
-/// Build the agent VM guest OCI image with Nix and load it into the
-/// local Apple container store. Mirrors the `load_guest_image` shell
-/// helper used by the proof harnesses in `scripts/`.
-///
-/// The `nix build` step is run with stderr inherited so the user sees
-/// substituter progress; stdout is captured because that's where
-/// `--print-out-paths` writes the store path. The `container image
-/// load` step inherits both so any tag/manifest output reaches the
-/// terminal.
+/// Build the guest image with Nix and load it into the local Apple container image
+/// store.
 fn build_agent_vm_guest_image(
     proof: bool,
     guest_system: Option<GuestSystemArg>,
@@ -1177,7 +1354,7 @@ fn call_with_timeout(
 /// not a stylistic choice: `set_read_timeout(Some(Duration::ZERO))` means *no
 /// timeout at all* in `std`, so passing an exhausted budget through would
 /// silently remove the bound at exactly the moment it was doing its job.
-fn apply_remaining_budget(
+fn set_socket_timeouts_from_deadline(
     socket_path: &Path,
     stream: &UnixStream,
     deadline: std::time::Instant,
@@ -1218,7 +1395,7 @@ fn write_and_read_reply(
     msg: &ClientMessage,
     deadline: std::time::Instant,
 ) -> Result<ServerMessage, BrokerCallError> {
-    apply_remaining_budget(socket_path, stream, deadline)?;
+    set_socket_timeouts_from_deadline(socket_path, stream, deadline)?;
     let line = writ::protocol::framing::encode_frame(msg)
         .map_err(|source| BrokerCallError::Encode { source })?;
 
@@ -1301,11 +1478,11 @@ mod tests {
         let path = Path::new("/nonexistent.sock");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
 
-        apply_remaining_budget(path, &stream, deadline).unwrap();
+        set_socket_timeouts_from_deadline(path, &stream, deadline).unwrap();
         let first = stream.read_timeout().unwrap().unwrap();
 
         std::thread::sleep(std::time::Duration::from_millis(50));
-        apply_remaining_budget(path, &stream, deadline).unwrap();
+        set_socket_timeouts_from_deadline(path, &stream, deadline).unwrap();
         let second = stream.read_timeout().unwrap().unwrap();
 
         assert!(
@@ -1336,7 +1513,7 @@ mod tests {
             .unwrap();
 
         let past = std::time::Instant::now() - std::time::Duration::from_secs(1);
-        let err = apply_remaining_budget(path, &stream, past).unwrap_err();
+        let err = set_socket_timeouts_from_deadline(path, &stream, past).unwrap_err();
 
         assert!(
             matches!(err, BrokerCallError::BudgetExhausted { ref socket_path } if socket_path == path),
@@ -1592,29 +1769,37 @@ mod tests {
         assert!(debug.contains("<redacted>"), "{debug}");
     }
 
-    /// `writ promote approve <id>` parses into `PromoteCmd::Approve`
-    /// with the request id threaded verbatim. The variant is bare —
-    /// no flags, no reason, no per-resolution metadata — because the
-    /// wire shape (`ClientMessage::ApproveStagedPush`) is bare; a
-    /// surface that asked for more than the broker recorded would
-    /// silently discard operator input.
+    /// The operator must either give the code from `writ promote show` or say
+    /// that they are skipping the review. Giving neither or both is an error.
     #[test]
-    fn promote_approve_cli_parses_request_id() {
-        let args = Args::try_parse_from([
-            "writ",
-            "promote",
-            "approve",
-            "22222222-2222-2222-2222-222222222222",
-        ])
-        .unwrap();
-        match args.cmd {
-            Cmd::Promote {
-                action: PromoteCmd::Approve { request_id },
-            } => {
-                assert_eq!(request_id, "22222222-2222-2222-2222-222222222222");
-            }
-            _ => panic!("unexpected command"),
-        }
+    fn promote_approve_cli_needs_exactly_one_kind_of_review() {
+        let id = "22222222-2222-2222-2222-222222222222";
+        let code = "ab".repeat(32);
+        let parse = |flags: &[&str]| {
+            let args = ["writ", "promote", "approve", id];
+            let args = Args::try_parse_from(args.iter().chain(flags)).ok()?;
+            let Cmd::Promote {
+                action:
+                    PromoteCmd::Approve {
+                        request_id,
+                        reviewed,
+                        without_review,
+                    },
+            } = args.cmd
+            else {
+                panic!("unexpected command");
+            };
+            assert_eq!(request_id, id);
+            Some((reviewed.map(|code| code.to_string()), without_review))
+        };
+        assert_eq!(
+            parse(&["--reviewed", &code]),
+            Some((Some(code.clone()), false))
+        );
+        assert_eq!(parse(&["--without-review"]), Some((None, true)));
+        assert_eq!(parse(&[]), None);
+        assert_eq!(parse(&["--reviewed", &code, "--without-review"]), None);
+        assert_eq!(parse(&["--reviewed", &code[1..]]), None, "a truncated code");
     }
 
     /// `writ promote approve` with no positional argument must fail
@@ -1645,6 +1830,7 @@ mod tests {
             "promote",
             "approve",
             "33333333-3333-3333-3333-333333333333",
+            "--without-review",
             "--reason",
             "lgtm",
         ]) {

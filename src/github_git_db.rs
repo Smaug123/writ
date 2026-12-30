@@ -1,23 +1,12 @@
-//! GitHub Git Database REST client used by the broker's push-replay engine.
+//! Recreate the objects in a staged push through GitHub’s Git Database API.
 //!
-//! Replay re-creates every commit between the upstream branch tip and a
-//! VM-supplied bundle tip via the GitHub `git/blobs`, `git/trees`, and
-//! `git/commits` endpoints under the host App's identity, so the published
-//! commits land with the Verified badge while preserving provenance back
-//! to the bundle. This module exposes typed wrappers for those endpoints;
-//! the per-commit walker that orchestrates them lives in
-//! [`crate::git_push_walker`].
+//! Build one [`GitDataHttp`] when the broker starts. For each approval, give
+//! [`GitDataClient::new`] this transport and a fresh installation token. The
+//! client can create blobs, trees and commits without changing any branch.
 //!
-//! Three endpoint families are wrapped:
-//!
-//! * POST `git/blobs`, `git/trees`, `git/commits` — the create-side
-//!   primitives the walker uses to upload bundle objects one at a time.
-//! * GET `repos/{o}/{r}/git/ref/heads/{branch}` — the lookup the
-//!   promote workflow uses to check the App-side branch tip against the
-//!   `expected_remote_head` the staged receipt declares.
-//! * PATCH `repos/{o}/{r}/git/refs/heads/{branch}` — the publish step
-//!   the promote workflow uses to fast-forward the App-side branch
-//!   to the new commit chain the walker uploaded.
+//! To publish a commit, check the current branch tip and call
+//! [`GitDataClient::update_ref`]. The update must be a fast-forward. A signed
+//! commit is eligible for publication only after GitHub confirms its signature.
 
 use std::time::Duration;
 
@@ -32,41 +21,10 @@ use crate::vm_git::{GitBranchName, GitObjectId};
 /// module. Split out to keep `github_git_db.rs` readable.
 mod client;
 
-/// Per-request bounds for the Git Data transport.
-///
-/// `reqwest`'s defaults are *no* connect timeout, *no* read timeout and
-/// *no* total timeout, so a `reqwest::Client::new()` parked against a
-/// black-holed or slow-drip endpoint waits forever. That is never
-/// acceptable here: the promote path issues these requests with an
-/// approve attempt row in flight, so an unbounded request wedges the
-/// staged push (and, once the attempt is `Uncertain`, blocks any
-/// concurrent reject) until the broker is killed. Bound every phase.
-///
-/// The three bounds:
-///
-/// * `connect` — TCP/TLS handshake only. Tight, so a black-holed route
-///   fails fast instead of eating the whole request budget.
-/// * `small_call` — wall-clock ceiling for the fixed-size control
-///   calls (ref GET, repo-metadata GET, ref PATCH). Their request and
-///   response bodies are a few hundred bytes by construction, so
-///   elapsed time above this is a degraded server or a failed network,
-///   never a legitimate slow transfer.
-/// * `total` — wall-clock ceiling on any request, and the *only* time
-///   bound the object uploads (blob, tree and commit creates) run
-///   under besides `connect`. Their bodies scale with repo content —
-///   a blob or a commit message up to the staging repo's 256 MiB
-///   per-object ceiling, a tree with one wire entry per row — which
-///   legitimately takes minutes on a slow uplink.
-///
-/// A per-phase "idle gap" bound would be strictly nicer for the upload
-/// (fail on silence in 30 s instead of on the 300 s ceiling), but
-/// reqwest's builder-level `read_timeout` does not implement one: it
-/// arms a flat deadline at dispatch that runs until the response
-/// *headers* arrive, so the entire upload counts against it and any
-/// blob taking longer than the bound is killed mid-transfer despite
-/// making progress. Hence: no `read_timeout` anywhere, `small_call`
-/// applied per-request to the metadata calls, and the upload bounded
-/// by `total` alone. Bounded-but-slower beats wrongly-failed.
+/// Time limits for connections, branch requests and object uploads. A branch
+/// lookup has a small response, while an upload can include an entire file
+/// encoded in Base64. The longer upload budget allows for slow links while still
+/// limiting how long approval can wait.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct GitDataTimeouts {
     connect: Duration,
@@ -87,7 +45,8 @@ const GIT_DATA_SMALL_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const GIT_DATA_TOTAL_TIMEOUT: Duration = Duration::from_secs(300);
 
 impl GitDataTimeouts {
-    /// The bounds every production Git Data call runs under.
+    /// Allow 10 seconds to connect, 30 seconds for a branch request and five
+    /// minutes for a full upload.
     pub const fn production() -> Self {
         Self {
             connect: GIT_DATA_CONNECT_TIMEOUT,
@@ -96,8 +55,8 @@ impl GitDataTimeouts {
         }
     }
 
-    /// Arbitrary bounds. Tests use this to drive the timeout paths
-    /// without waiting out the production values.
+    /// Choose positive limits. `total` must be at least as long as `small_call`.
+    /// The connection limit applies to both types of request.
     pub const fn new(connect: Duration, small_call: Duration, total: Duration) -> Self {
         Self {
             connect,
@@ -107,30 +66,9 @@ impl GitDataTimeouts {
     }
 }
 
-/// The bounded HTTP transport every Git Data client is driven through:
-/// a connection pool plus the parsed TLS root store, with
-/// [`GitDataTimeouts`] already applied.
-///
-/// Separate from [`GitDataClient`] because the two halves have different
-/// lifetimes and *very* different costs. The credentials (`api_base`,
-/// installation token) are per-approve — a token is minted fresh for each
-/// one — and cost nothing to carry. The transport is per-broker and
-/// expensive: `reqwest`'s `rustls-tls-native-roots` backend reads and
-/// parses the platform root store inside every `ClientBuilder::build()`,
-/// which measures at ~7 s for a process's first build on macOS and ~80 ms
-/// steady-state, and each build also starts an empty connection pool that
-/// forfeits every established TLS session. Cloning one, by contrast, is an
-/// `Arc` bump.
-///
-/// So the broker builds one at boot ([`crate::server::BrokerState`]) and
-/// every approve borrows it. Holding this type is what makes "the transport
-/// is shared" a fact of the call graph rather than a convention: the approve
-/// pipeline is handed a client and has no way to build a transport of its
-/// own.
-///
-/// Constructing it from [`GitDataTimeouts`] (rather than accepting a
-/// prebuilt `reqwest::Client`) keeps the older invariant intact too — there
-/// is no way to reach the Git Data endpoints over an unbounded transport.
+/// Shared HTTP connection pool and timeouts for GitHub requests. Create one per
+/// broker and give it to each [`GitDataClient`]. Installation tokens belong to
+/// the clients, so a new approval can reuse the pool with a fresh token.
 #[derive(Clone, Debug)]
 pub struct GitDataHttp {
     http: reqwest::Client,
@@ -141,14 +79,8 @@ pub struct GitDataHttp {
 
 #[cfg(test)]
 thread_local! {
-    /// Transports built on *this thread*, so a test can assert that an
-    /// operation builds none without a timing measurement.
-    ///
-    /// Thread-local rather than a process-wide atomic because the test
-    /// harness runs tests in parallel on one process: a global counter
-    /// would fold other tests' builds into the delta and make the
-    /// assertion racy. `#[cfg(test)]` — the production build carries
-    /// neither the counter nor the increment.
+    /// Count transports built on this thread so parallel tests cannot affect the
+    /// measurement.
     static TRANSPORTS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -160,8 +92,8 @@ pub(crate) fn transports_built_on_this_thread() -> usize {
 }
 
 impl GitDataHttp {
-    /// Build the transport. Expensive (see the type docs) — call once per
-    /// broker, not once per request.
+    /// Build a transport with the supplied limits. Reuse it across approvals to
+    /// avoid repeatedly loading the system TLS roots.
     pub fn new(timeouts: GitDataTimeouts) -> Self {
         #[cfg(test)]
         TRANSPORTS_BUILT.with(|built| built.set(built.get() + 1));
@@ -175,6 +107,8 @@ impl GitDataHttp {
             timeouts.total >= timeouts.small_call,
             "a total timeout below the small-call bound makes `small_call` meaningless",
         );
+        // A client-wide read timeout would also run while an upload waits for
+        // response headers. Apply the shorter limit only to branch requests.
         let http = reqwest::Client::builder()
             .connect_timeout(timeouts.connect)
             .timeout(timeouts.total)
@@ -186,7 +120,7 @@ impl GitDataHttp {
         }
     }
 
-    /// The transport every production Git Data client runs over.
+    /// Build a shared transport with [`GitDataTimeouts::production`].
     pub fn production() -> Self {
         Self::new(GitDataTimeouts::production())
     }
@@ -201,18 +135,8 @@ pub(crate) const API_VERSION_HEADER: &str = "2022-11-28";
 /// not a client preference.
 const USER_AGENT_HEADER: &str = "writ/0.1";
 
-/// Authenticated client for one installation's Git Database namespace.
-///
-/// Holds the installation token and the resolved `api_base` so callers
-/// can drive several blob/tree/commit creates with a single client. The
-/// token is private and the hand-rolled `Debug` redacts it; the only
-/// way to surface the token after construction is through the request
-/// path, which writes it into the `Authorization: Bearer …` header and
-/// nowhere else.
-///
-/// The transport is *borrowed* from a shared [`GitDataHttp`], not built
-/// here: constructing one of these is meant to be cheap enough to do per
-/// approve, which is exactly as often as the token changes.
+/// A GitHub client authenticated for one installation. Create a new client for
+/// each approval using the broker’s shared [`GitDataHttp`].
 pub struct GitDataClient {
     http: reqwest::Client,
     /// Per-request override applied to the fixed-size control calls
@@ -233,8 +157,15 @@ impl std::fmt::Debug for GitDataClient {
     }
 }
 
+/// Why a GitHub Git Database operation failed.
 #[derive(Debug, thiserror::Error)]
 pub enum GitDataError {
+    /// The repository has more branches than writ can handle.
+    #[error("the repository has more than {max} branches")]
+    TooManyBranches { max: usize },
+    /// Branches were created, moved or deleted each time we tried to list them.
+    #[error("the repository's branches kept changing while writ was listing them; try again")]
+    BranchesKeepChanging,
     #[error("GitHub Git Data request failed: {0}")]
     Http(#[from] reqwest::Error),
     #[error("GitHub Git Data API returned {status}: {body}")]
@@ -253,17 +184,8 @@ pub enum GitDataError {
         ref_name: String,
         object_type: String,
     },
-    /// A [`CommitRequest`] carried a `signature`, GitHub created the
-    /// commit, and then reported `verification.verified = false`.
-    ///
-    /// Supplying a signature *is* the claim that the published commit
-    /// will carry the Verified badge — that is the guarantee the whole
-    /// replay path exists to provide. GitHub is the only authority on
-    /// whether the signature actually verifies against the commit it
-    /// assembled, so a `false` verdict means the guarantee is broken
-    /// and the SHA must not travel on to branch publication. Returning
-    /// it as an error strands the commit as an unreferenced object in
-    /// the repo instead (harmless; GitHub garbage-collects it).
+    /// GitHub created the signed commit but reported that verification failed. Do
+    /// not publish this commit.
     #[error(
         "GitHub created signed commit {sha} but reported it as unverified (reason: {}); \
          refusing to publish an unverified commit",
@@ -275,15 +197,8 @@ pub enum GitDataError {
         /// it reported the signature unverified without saying why.
         reason: Option<String>,
     },
-    /// A [`CommitRequest`] carried a `signature` and GitHub's response
-    /// omitted the `verification` object entirely.
-    ///
-    /// Distinct from [`GitDataError::UnverifiedSignedCommit`] only in
-    /// diagnosis — an absent verdict is not an affirmative one, so the
-    /// Verified guarantee is equally unconfirmable and we equally
-    /// refuse to publish. In practice this means talking to something
-    /// that is not the GitHub API (a stale GHES, a proxy rewriting
-    /// bodies), which is worth naming distinctly.
+    /// GitHub created the signed commit without reporting a verification result.
+    /// The caller cannot treat it as verified.
     #[error(
         "GitHub's response for signed commit {sha} carried no `verification` object, so the \
          Verified guarantee cannot be confirmed; refusing to publish"
@@ -291,19 +206,19 @@ pub enum GitDataError {
     MissingVerification { sha: GitObjectId },
 }
 
-/// One row in a tree being uploaded to GitHub. The kind constrains
-/// `mode` and `type` jointly so a caller can't write a (mode, type)
-/// pair the API would reject — e.g. `040000` paired with `blob`.
+/// One direct entry in a Git tree to create on GitHub.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TreeEntry {
+    /// The entry’s name relative to this tree.
     pub path: String,
+    /// The file mode and type of object referenced.
     pub kind: TreeEntryKind,
+    /// The GitHub ID of the referenced object.
     pub sha: GitObjectId,
 }
 
-/// What a tree entry points at. Each variant fixes both the file
-/// `mode` and the object `type` GitHub expects, so the on-wire pair
-/// is always valid by construction.
+/// A Git tree entry’s kind determines both the mode and object type sent to
+/// GitHub.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TreeEntryKind {
     /// Regular file: mode `100644`, type `blob`.
@@ -349,41 +264,28 @@ impl TreeEntryKind {
     }
 }
 
-/// Name, email, and pre-formatted authoring timestamp of a Git
-/// author or committer.
-///
-/// Construct via [`CommitIdentity::new`], which validates the
-/// supplied `OffsetDateTime` by formatting it as RFC 3339 once and
-/// caching the string. From that point the value is known-good for
-/// the wire, so [`GitDataClient::create_commit`] cannot fail at
-/// send time on a malformed date — the failure surfaces at the
-/// boundary where it can be reported back to whichever bundle
-/// commit produced the bad metadata.
+/// The name, email and date recorded for a Git author or committer.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CommitIdentity {
     name: String,
     email: String,
-    /// Pre-formatted RFC 3339 timestamp with sub-second precision
-    /// truncated. Preserves the original timezone offset.
+    /// RFC 3339 timestamp rounded towards the start of the second, preserving the
+    /// original UTC offset.
     date_rfc3339: String,
 }
 
+/// Why the broker cannot represent the author's or committer's identity.
 #[derive(Debug, thiserror::Error)]
 pub enum CommitIdentityError {
-    /// The supplied `OffsetDateTime` is outside what RFC 3339 can
-    /// represent (e.g. a sub-minute UTC offset, or a year outside
-    /// `0000..=9999`). Git commit dates Git itself emits are
-    /// always within range, so this typically indicates corrupted
-    /// or hand-crafted bundle metadata.
+    /// The date cannot be written as RFC 3339, for example because the UTC offset
+    /// includes a fraction of a minute.
     #[error("commit identity date cannot be formatted as RFC 3339: {0}")]
     Rfc3339Format(#[from] time::error::Format),
 }
 
 impl CommitIdentity {
-    /// Validate the date by formatting it as RFC 3339 (seconds
-    /// precision, original offset preserved) and store the result
-    /// alongside the name/email. The whole struct is known
-    /// wire-ready after this returns `Ok`.
+    /// Format the date for GitHub with its original UTC offset and whole-second
+    /// precision. Return an error if RFC 3339 cannot represent it.
     pub fn new(
         name: impl Into<String>,
         email: impl Into<String>,
@@ -400,43 +302,38 @@ impl CommitIdentity {
         })
     }
 
+    /// The author’s or committer’s name.
     pub fn name(&self) -> &str {
         &self.name
     }
 
+    /// The email address recorded in the commit.
     pub fn email(&self) -> &str {
         &self.email
     }
 
-    /// The validated RFC 3339 representation of the authoring date,
-    /// with seconds precision and the original timezone offset
-    /// preserved. Round-tripping this string through
-    /// [`time::OffsetDateTime::parse`] with the `Rfc3339` format
-    /// description is guaranteed to succeed.
+    /// The RFC 3339 timestamp with its original offset and no fractional seconds.
     pub fn date_rfc3339(&self) -> &str {
         &self.date_rfc3339
     }
 }
 
-/// Inputs to [`GitDataClient::create_commit`].
-///
-/// Bundled as a struct so the call site is readable and so adding
-/// optional fields (notably `signature`) does not blow past
-/// clippy's argument-count threshold.
-///
-/// `signature`, when `Some`, must be a detached PGP or SSH
-/// signature over the canonical commit object the API would
-/// construct from the other fields. GitHub validates the signature
-/// against the supplied identities; if it does not match the
-/// commit GitHub assembles, the published commit's
-/// `verification.reason` reflects that mismatch.
+/// Contents of a commit to create with [`GitDataClient::create_commit`]. Prepare
+/// the final message and identities before signing. A signature must cover
+/// exactly the commit that GitHub builds from these fields.
 #[derive(Clone, Debug)]
 pub struct CommitRequest<'a> {
+    /// Root tree of the new commit.
     pub tree: &'a GitObjectId,
+    /// Parents in commit order. Use an empty slice for a root commit.
     pub parents: &'a [GitObjectId],
+    /// Complete message, including any trailers.
     pub message: &'a str,
+    /// Who wrote the change and when.
     pub author: &'a CommitIdentity,
+    /// Who created this commit and when.
     pub committer: &'a CommitIdentity,
+    /// Detached signature over the canonical commit, if supplied.
     pub signature: Option<&'a str>,
 }
 
@@ -476,6 +373,38 @@ fn identity_wire(identity: &CommitIdentity) -> CommitIdentityWire<'_> {
         name: &identity.name,
         email: &identity.email,
         date: &identity.date_rfc3339,
+    }
+}
+
+/// How many times to list the branches before giving up, if they keep changing.
+const MAX_BRANCH_LISTINGS: usize = 5;
+
+/// The largest page that GitHub allows.
+const BRANCHES_PER_PAGE: usize = 100;
+
+/// The most branches that [`GitDataClient::list_branch_heads`] will list.
+///
+/// Approve passes each branch tip to `git fetch` as an argument of about 105
+/// bytes. macOS limits the arguments to 1 MiB in total, and this many fit.
+pub const MAX_LISTED_BRANCHES: usize = 9_000;
+
+/// Where a branch is on GitHub, or that it doesn't exist.
+///
+/// Compare the state that an operator approved with the current one to find out
+/// whether anything has changed. This works for new branches too, where the
+/// expected state is [`Self::Absent`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BranchState {
+    At(GitObjectId),
+    Absent,
+}
+
+impl std::fmt::Display for BranchState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::At(head) => write!(f, "at {head}"),
+            Self::Absent => f.write_str("absent"),
+        }
     }
 }
 
@@ -562,6 +491,32 @@ struct CommitVerification {
 struct UpdateRefBody<'a> {
     sha: &'a GitObjectId,
     force: bool,
+}
+
+/// The body of `POST /repos/{owner}/{repo}/git/refs`. It contains the full ref
+/// name, without percent-encoding.
+#[derive(serde::Serialize)]
+struct CreateRefBody<'a> {
+    #[serde(rename = "ref")]
+    ref_name: &'a str,
+    sha: &'a GitObjectId,
+}
+
+/// One entry in the response from `GET /repos/{owner}/{repo}/branches`.
+#[derive(serde::Deserialize)]
+struct GetRepoResponse {
+    default_branch: String,
+}
+
+#[derive(serde::Deserialize)]
+struct ListedBranch {
+    name: String,
+    commit: ListedBranchCommit,
+}
+
+#[derive(serde::Deserialize)]
+struct ListedBranchCommit {
+    sha: GitObjectId,
 }
 
 /// `GET /repos/{owner}/{repo}/git/ref/{ref}` response. The wire

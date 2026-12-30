@@ -268,23 +268,24 @@
       # binary downloaded from upstream. The wrapper derivation refuses to
       # build on Darwin (it uses makeBinaryWrapper and autoPatchelfHook), and
       # no public substituter currently caches the aarch64-linux output. Since
-      # the upstream artifact is already a self-contained binary, fetch it
-      # directly on the build host and lay it out as /bin/claude. The
+      # the upstream artifact is already a self-contained binary (compressed
+      # with zstd), fetch it directly on the build host, decompress it, and lay
+      # it out as /bin/claude. The
       # derivation runs on `buildPkgs.system` (e.g. aarch64-darwin) but the
       # file it emits is a Linux executable that the guest VM can run.
       mkGuestClaudeCode = buildPkgs: guestSystem:
         let
           manifest = lib.importJSON
-            "${nixpkgs}/pkgs/by-name/cl/claude-code/manifest.json";
+            "${nixpkgs}/pkgs/by-name/cl/claude-code/manifest.zst.json";
           platformKey = {
             aarch64-linux = "linux-arm64-musl";
             x86_64-linux = "linux-x64-musl";
           }.${guestSystem} or (throw
             "unsupported guest system for claude-code: ${guestSystem}");
           platformEntry = manifest.platforms.${platformKey};
-          baseUrl = "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases";
-          binary = buildPkgs.fetchurl {
-            url = "${baseUrl}/${manifest.version}/${platformKey}/claude";
+          baseUrl = "https://downloads.claude.ai/claude-code-releases";
+          compressedBinary = buildPkgs.fetchurl {
+            url = "${baseUrl}/${manifest.version}/${platformKey}/${platformEntry.binary}";
             sha256 = platformEntry.checksum;
           };
           cross = guestCross guestSystem;
@@ -298,7 +299,7 @@
         in
         buildPkgs.runCommand "claude-code-${manifest.version}-${guestSystem}"
           {
-            nativeBuildInputs = [ buildPkgs.patchelf ];
+            nativeBuildInputs = [ buildPkgs.patchelf buildPkgs.zstd ];
             passthru = {
               inherit (manifest) version;
               guestSystem = guestSystem;
@@ -311,7 +312,9 @@
             };
           }
           ''
-            install -Dm0755 ${binary} $out/bin/claude
+            mkdir -p $out/bin
+            unzstd -q ${compressedBinary} -o $out/bin/claude
+            chmod 0755 $out/bin/claude
             # The upstream binary's ELF interpreter is /lib/ld-musl-<arch>.so.1,
             # but the Nix-style guest rootfs has no /lib. Point it at a real
             # store path; nix2container will pull the musl closure into the
@@ -559,6 +562,10 @@
           nix2containerPkgs.nix2container.buildImage {
             name = imageName;
             tag = "latest";
+            # Tell Nix which packages the image contains. Otherwise it treats them as
+            # missing. When a dev shell needs one of them, Nix deletes it and downloads
+            # it again, which breaks any program in the VM that is using it.
+            initializeNixDatabase = true;
             copyToRoot = [ guestRuntimeDirs guestRoot guestInitInstall ];
             arch = guestArchitecture guestSystem;
             perms = guestImagePerms;

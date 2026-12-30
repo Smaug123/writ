@@ -1,10 +1,10 @@
-//! Example-based tests for inline commit signing in the walker:
-//! the `Some(signing_key)` path emits a verifiable SSHSIG, every
-//! commit in a chain is signed, and `None` omits the field.
+//! Check signatures on every replayed commit when a key is provided and the
+//! absence of a signature field otherwise.
 
 use super::test_fixture::InMemoryGitObjectSource;
 use super::test_support::*;
 use super::*;
+use crate::signing::WritSigningKey;
 use serde_json::json;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -23,16 +23,15 @@ fn load_test_public_key() -> ssh_key::PublicKey {
     ssh_key::PublicKey::from_openssh(PUBLIC_OPENSSH).expect("fixture public key parses")
 }
 
-/// Drive `replay_commits` with `signing_key: Some(&key)` for a
-/// single-commit chain and assert the create_commit POST body
-/// carries an SSHSIG signature that verifies under the `"git"`
-/// namespace against the canonical bytes
-/// [`crate::git_commit_sign::canonical_commit_bytes`] would
-/// produce for the same wire fields. This is the property the
-/// promotion path leans on: GitHub verifies the signature against
-/// the bytes it re-canonicalises from the wire body, so a
-/// signature that round-trips under our own canonicaliser is the
-/// same bytes GitHub will see.
+/// The committer that signed commits use. None of the original commits use this
+/// one.
+fn writ_committer() -> CommitIdentity {
+    sample_identity("Writ")
+}
+
+/// Rebuild a single commit from the fields sent to GitHub. Its SSH signature must
+/// verify against those bytes in the `git` namespace. This checks that the broker
+/// signs the same content it uploads.
 #[tokio::test]
 async fn replay_with_signing_key_sends_verifiable_signature_to_create_commit() {
     use crate::git_commit_sign::{CommitSigningInput, canonical_commit_bytes};
@@ -87,7 +86,10 @@ async fn replay_with_signing_key_sends_verifiable_signature_to_create_commit() {
         std::slice::from_ref(&commit_bundle),
         ShaMap::new(),
         &[],
-        Some(&key),
+        Some(PublishAs {
+            committer: &writ_committer(),
+            signing_key: &key,
+        }),
     )
     .await
     .expect("walker ok");
@@ -116,7 +118,9 @@ async fn replay_with_signing_key_sends_verifiable_signature_to_create_commit() {
         tree: &tree_app,
         parents: &[],
         author: &author,
-        committer: &committer,
+        // The original commit's committer is "Bot", but the new one must be
+        // writ's.
+        committer: &writ_committer(),
         message,
     })
     .expect("canonicalise");
@@ -202,7 +206,10 @@ async fn replay_with_signing_key_signs_every_commit_in_a_chain() {
         &[c0_bundle.clone(), c1_bundle.clone()],
         ShaMap::new(),
         &[],
-        Some(&key),
+        Some(PublishAs {
+            committer: &writ_committer(),
+            signing_key: &key,
+        }),
     )
     .await
     .expect("walker ok");
@@ -230,7 +237,7 @@ async fn replay_with_signing_key_signs_every_commit_in_a_chain() {
             tree: &tree_app,
             parents: &expected_parents,
             author: &author,
-            committer: &committer,
+            committer: &writ_committer(),
             message: expected_message,
         })
         .expect("canonicalise");
@@ -239,10 +246,8 @@ async fn replay_with_signing_key_signs_every_commit_in_a_chain() {
     }
 }
 
-/// Regression pin against an inverted-Option bug: when
-/// `signing_key` is `None`, the request body must omit the
-/// `signature` field entirely (not send an empty string or a
-/// `null`). GitHub treats both as malformed.
+/// Without `publish_as`, leave the `signature` field out of the request. GitHub
+/// rejects an empty string or `null`.
 #[tokio::test]
 async fn replay_without_signing_key_omits_signature_field_from_body() {
     let server = MockServer::start().await;

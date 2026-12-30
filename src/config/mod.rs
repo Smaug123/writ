@@ -1,4 +1,6 @@
-//! Daemon configuration loaded from a JSON file at startup.
+//! Read the settings `writd` uses at startup. Deserialize the JSON file into
+//! [`DaemonConfig`], then call [`check_daemon_sections`] to resolve defaults,
+//! report configuration errors together and prepare the required directories.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -16,6 +18,7 @@ use crate::agent_vm_lifecycle::{
     AgentVmLifecycleConfigError, AgentVmResources, AgentVmSessionStateStore, AgentVmToolPaths,
     BrokerPlacement, ConfiguredIpv6Profile, ContainerImage, default_agent_vm_state_dir,
 };
+use crate::commit_publisher::{CommitPublisher, Committer};
 use crate::core::{
     AgentNetworkPool, AgentVmConfigError, BrokerPortRange, CidrParseError, Ipv4Cidr, Ipv6Cidr,
 };
@@ -56,10 +59,11 @@ pub use audit_dir::{
 pub mod default_paths;
 pub use default_paths::{BaseDirError, DefaultPath};
 
-/// Top-level daemon configuration. Loaded from a JSON file at startup;
-/// runtime-mutable config is not a goal for v1.
+/// Settings for one `writd` process. Restart the daemon to apply changes.
 ///
-/// Example config:
+/// For example, this configuration lets Claude run on the host and request write
+/// access to `smaug123/writ`.
+///
 /// ```json
 /// {
 ///   "github_apps": {
@@ -76,6 +80,7 @@ pub use default_paths::{BaseDirError, DefaultPath};
 ///   },
 ///   "run_agent": {
 ///     "spawn_command": "/usr/local/bin/claude",
+///     "spawn_agent_kind": "claude",
 ///     "spawn_args": ["--headless"]
 ///   }
 /// }
@@ -83,145 +88,82 @@ pub use default_paths::{BaseDirError, DefaultPath};
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DaemonConfig {
-    /// Agent-keyed GitHub Apps. The session's [`crate::core::AgentKind`] selects which App
-    /// mints tokens. Must contain at least one entry; sessions whose
-    /// `agent_kind` is absent or has no entry here are refused at request
-    /// time.
+    /// Configure at least one GitHub App. A session can request tokens only if its
+    /// [`crate::core::AgentKind`] has an entry here.
     pub github_apps: GitHubAppRegistryConfig,
+    /// Which repositories agents may write to and how long a token may last.
     pub policy: PolicyConfig,
-    /// Optional static configuration for agent-VM HTTP sessions. It does not
-    /// start a VM by itself; per-session lifecycle code supplies the session
-    /// ID and source subnet before binding a listener.
+    /// How to start agent VMs and serve their HTTP requests. The daemon starts a VM
+    /// only when a session needs one.
     #[serde(default)]
     pub agent_vm: Option<AgentVmDaemonConfig>,
-    /// Where long-lived secrets (notably the GitHub App private key) are
-    /// stored. Absent means the file backend at [`default_secret_store_path`],
-    /// which [`Self::secret_store_or_default`] resolves; set to
-    /// `{ "type": "keyring" }` to opt in to the OS keychain.
-    ///
-    /// `Option` rather than a `serde` default because the default is derived
-    /// from the environment and can *fail* — an environment with no usable
-    /// base directory has nowhere to put a secret store, and inventing one
-    /// under `/tmp` is what this refuses to do. A `serde`
-    /// default must be infallible, so the resolution moves out of
-    /// deserialization and into the boot path, where the failure can be
-    /// reported alongside every other config error.
+    /// Where to keep long-lived secrets such as the GitHub App private key.
+    /// Defaults to a file store at [`default_secret_store_path`]. Use `{ "type":
+    /// "keyring" }` for the OS keychain.
     #[serde(default)]
     pub secret_store: Option<SecretStoreConfig>,
     /// Override the default Unix socket path. If absent, uses
     /// `$XDG_RUNTIME_DIR/writ/writd.sock` (see [`default_paths::SOCKET`]).
     #[serde(default)]
     pub socket_path: Option<PathBuf>,
-    /// Override the default audit DB path. If absent, uses
-    /// `$XDG_DATA_HOME/writ/audit/audit.db` (see [`default_paths::AUDIT_DB`]).
-    /// The DB's directory is mounted read-write into the broker VM under
-    /// `broker_placement = vm`, so it must hold nothing but the audit DB; see
+    /// Path to the audit database. Defaults to
+    /// `$XDG_DATA_HOME/writ/audit/audit.db`. A broker VM mounts the containing
+    /// directory read-write. Give the database its own directory as described in
     /// [`ensure_audit_dir_is_dedicated`].
     #[serde(default)]
     pub audit_db: Option<PathBuf>,
-    /// Optional read-only JSON HTTP listener for external UIs (web,
-    /// TUI, MCP, `curl`). Absent by default — when absent, no
-    /// listener is started and no bearer file is written. See
-    /// `docs/plans/2026-05-12-ui-data-api.md`.
+    /// Enable the read-only HTTP API for local clients. Omit this section to leave
+    /// the listener off and skip writing its bearer token.
     #[serde(default)]
     pub ui_http: Option<UiHttpConfig>,
-    /// Configuration for the `RunAgent` dispatch path. Absent means
-    /// the daemon refuses `RunAgent` with an explicit "not configured"
-    /// reply; present means writd opens (or initialises) the bare
-    /// notes repo, ensures the signing key in the secret store, and
-    /// wires the spawn config into [`crate::server::BrokerState`]. See
-    /// [`RunAgentDaemonConfig`].
+    /// Enable `RunAgent`. At startup the daemon opens the notes repository and
+    /// loads a signing key for the results. Host runs also use the command
+    /// configured here. A VM started with `StartAgentRun` works without this
+    /// section.
     #[serde(default)]
     pub run_agent: Option<RunAgentDaemonConfig>,
-    /// Directory under which writd keeps one subdirectory per agent run
-    /// holding that run's captured `stdout.log` and `stderr.log`. Defaults to
+    /// Who to publish approved pushes as. If this is missing, writd refuses to
+    /// approve pushes. You can still stage, list and reject them.
+    #[serde(default)]
+    pub git_push_publish: Option<GitPushPublishConfig>,
+    /// Where to store agent output. Both host and VM runs write `stdout.log` and
+    /// `stderr.log` under `<root>/<run-id>/`. Defaults to
     /// [`default_agent_run_log_root`].
     ///
-    /// Both `RunAgent` arms write here: the VM arm materialises the streams
-    /// the guest uploads into `<root>/<run-id>/`, and the host-spawn arm
-    /// captures its child's output there directly. Each records the run's
-    /// audit pair with these paths for the rows to point at.
-    ///
-    /// It is top-level rather than under `agent_vm` because neither section
-    /// can own it: `ClientMessage::StartAgentRun` reaches the VM arm with no
-    /// `run_agent` section configured at all, and a daemon that serves only
-    /// host-spawn runs has no `agent_vm` section.
-    ///
-    /// The paths recorded on `agent_run_outcome` rows are absolute, so moving
-    /// this root leaves already-recorded runs resolvable where they were
-    /// written.
+    /// The audit log records absolute paths. Changing this setting affects future
+    /// runs only. Keep existing logs at their original paths.
     #[serde(default)]
     pub agent_run_log_root: Option<PathBuf>,
-    /// How many agent runs writd will execute at once — every way of starting
-    /// one: both `RunAgent` dispatch arms and `StartAgentRun` (what
-    /// `writ agent run` sends). Defaults to
+    /// Maximum number of agent runs that can execute at once, shared by
+    /// `RunAgent` and `StartAgentRun`. Must be positive. Defaults to
     /// [`DEFAULT_MAX_CONCURRENT_AGENT_RUNS`](crate::server::DEFAULT_MAX_CONCURRENT_AGENT_RUNS).
     ///
-    /// Requests over the limit **queue**; they are not refused. An agent run is
-    /// a minutes-long job dispatched by a workflow tool, so a delay is a far
-    /// better answer than a failure the caller has to build retry logic around.
-    ///
-    /// One consequence is worth knowing before setting this low. A
-    /// `StartAgentRun` session holds its place until someone stops it, so
-    /// leaving `max_concurrent_agent_runs` sessions running and walking away
-    /// blocks every later run — `writ agent-vm list` shows what is holding them
-    /// and `writ agent-vm stop <session-id>` returns one.
-    ///
-    /// A writd restart does not carry these slots over, because it does not
-    /// carry the sessions over: boot reconciliation tears down every persisted
-    /// agent VM before the daemon serves, so a fresh writd starts with the full
-    /// limit available and no agents running. If session reattachment is ever
-    /// added, this is the paragraph to revisit — a reattached VM is a running
-    /// agent that holds no slot.
-    ///
-    /// Top-level for the same reason as [`Self::agent_run_log_root`]: neither
-    /// section can own it. A daemon serving only VM runs has no `run_agent`
-    /// section, and one serving only host runs has no `agent_vm` section, but
-    /// the bound has to hold across both.
-    ///
-    /// `NonZeroUsize` so a zero — which would wedge every run forever behind a
-    /// permit that can never be issued — is rejected by the config parser rather
-    /// than discovered at runtime.
+    /// A run counts until its agent finishes and its VM has stopped. Further
+    /// runs wait in a queue. An agent that gets stuck keeps its place until you
+    /// stop it. Use `writ agent-vm list` to find the sessions and `writ
+    /// agent-vm stop <session-id>` to free a slot. At startup the daemon tears
+    /// down sessions from the previous process.
     #[serde(default)]
     pub max_concurrent_agent_runs: Option<std::num::NonZeroUsize>,
-    /// How many agent runs may be *waiting* for a slot before writd stops
-    /// accepting more. Defaults to
+    /// How many extra runs the daemon can accept while all execution slots are
+    /// busy. Must be positive. Defaults to
     /// [`DEFAULT_MAX_PENDING_AGENT_RUNS`](crate::server::DEFAULT_MAX_PENDING_AGENT_RUNS).
     ///
-    /// This is the other half of [`Self::max_concurrent_agent_runs`], and the
-    /// two answer different questions: that one is how many runs the machine
-    /// will do at once, this one is how far ahead of itself writd will accept
-    /// work. So the most runs writd holds at all is their sum.
-    ///
-    /// Requests over *this* bound are **refused**, immediately and with an
-    /// error saying so — the opposite of the queueing behaviour above, and
-    /// deliberately. Queueing is a delay, which is the right answer for a
-    /// minutes-long job; but a queue nothing bounds stops being a delay, and a
-    /// caller parked in one cannot tell being scheduled from being forgotten.
-    /// Past this depth writd would rather fail a request than make a promise it
-    /// cannot size, so the caller gets a failure it can retry.
-    ///
-    /// Raising this trades memory and descriptors for tolerance of bursts:
-    /// every waiting run holds a connection and its prompt (up to 1 MiB). Set it
-    /// low and a burst is refused early; set it high and writd absorbs the burst
-    /// but the runs at the back of the queue wait proportionally longer.
-    ///
-    /// `NonZeroUsize` because a zero would refuse every run that could not start
-    /// instantly, which is not a queue bound but an accidental "no queueing"
-    /// switch — and one an operator would much more likely reach by mistake than
-    /// on purpose.
+    /// For example, with two execution slots and four pending places, the daemon
+    /// can hold six runs. It rejects a seventh immediately so the caller can retry
+    /// later. A longer queue can absorb a burst of requests, but retains more
+    /// prompts in memory and increases the wait for later runs.
     #[serde(default)]
     pub max_pending_agent_runs: Option<std::num::NonZeroUsize>,
 }
 
-/// Configuration for the read-only UI HTTP transport. Distinct from
-/// the host Unix socket and the per-VM HTTP listener.
+/// How local clients reach the read-only HTTP API. This listener is separate from
+/// the Unix socket and the HTTP listeners for agent VMs.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UiHttpConfig {
-    /// Bind address. Must be loopback in v1: the bearer file is the
-    /// access boundary, and a non-loopback bind would need TLS and a
-    /// reworked threat model.
+    /// A loopback address and fixed nonzero port, for example `127.0.0.1:8080`.
+    /// Clients send a bearer token over plain HTTP, so the API must stay local.
     pub bind: SocketAddr,
     /// Override the path the daemon writes the bearer file to.
     /// Defaults to [`default_paths::UI_HTTP_BEARER`].
@@ -229,6 +171,7 @@ pub struct UiHttpConfig {
     pub bearer_path: Option<PathBuf>,
 }
 
+/// The UI listener would be reachable off-host or could change ports on restart.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum UiHttpConfigError {
     #[error("ui_http.bind must be a loopback address (got {0})")]
@@ -241,15 +184,8 @@ pub enum UiHttpConfigError {
 }
 
 impl UiHttpConfig {
-    /// Reject bind addresses that are not loopback or that request
-    /// an ephemeral port. Called at daemon startup before the
-    /// listener is bound so the operator sees the error immediately
-    /// rather than discovering a public-facing listener — or a
-    /// daemon that picks a different port on every restart — by
-    /// accident.
-    ///
-    /// The two faults are independent — `0.0.0.0:0` is both — so both are
-    /// reported rather than only whichever is checked first.
+    /// Check the listener address before binding. For example, `0.0.0.0:0` produces
+    /// two errors because it listens on all interfaces and requests a random port.
     pub fn validate(&self) -> Result<(), Errors<UiHttpConfigError>> {
         let mut errors = Accumulator::new();
         if !self.bind.ip().is_loopback() {
@@ -261,132 +197,110 @@ impl UiHttpConfig {
         errors.finish()
     }
 
+    /// Where the daemon will write the bearer token, using
+    /// [`default_paths::UI_HTTP_BEARER`] if the operator omitted the path.
     pub fn bearer_path_or_default(&self) -> Result<PathBuf, BaseDirError> {
         default_paths::UI_HTTP_BEARER.or_resolve(self.bearer_path.clone())
     }
 }
 
-/// Configuration for the `RunAgent` dispatch path. Absent from
-/// [`DaemonConfig`] means the daemon refuses `RunAgent` with an
-/// explicit "not configured" reply — useful for agent-VM-only test
-/// boots and for staged rollout.
-///
-/// Present means writd:
-/// 1. opens (or initialises) the bare `NotesRepo` at
-///    [`Self::notes_repo_path_or_default`] for envelope storage,
-/// 2. loads or ensures the writ signing key under
-///    [`Self::signing_key_secret_or_default`] in the secret store,
-/// 3. uses [`Self::spawn_command`] + [`Self::spawn_args`] as the child
-///    binary every `RunAgent` invocation drives.
-///
-/// **Known gap — per-`AgentKind` spawn dispatch.** [`Self::spawn_command`]
-/// is a *single* binary for the whole daemon, so the host arm serves one
-/// agent kind; per-kind selection would reshape both this struct and
-/// [`crate::server::RunAgentSpawnConfig`].
+/// How `RunAgent` records signed results and starts agents on the host. All host
+/// runs use one executable and one agent kind. VM runs use the same signing key and
+/// notes repository but run the agent in the guest.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunAgentDaemonConfig {
-    /// Absolute path to the bare git repository writ uses to store
-    /// signed-run envelope notes. Defaults to
-    /// `$XDG_DATA_HOME/writ/repo`. Initialised idempotently at
-    /// boot via [`crate::notes_repo::NotesRepo::init_or_open`], so
-    /// re-running writd is safe.
+    /// Absolute path to the bare Git repository that holds signed results. Defaults
+    /// to `$XDG_DATA_HOME/writ/repo`. The daemon creates it on first use at startup
+    /// and reopens it on later starts.
     #[serde(default)]
     pub notes_repo_path: Option<PathBuf>,
-    /// `SecretStore` key under which the writ signing-key PEM is
-    /// stored. Defaults to `writ-signing-key`. On first boot the
-    /// daemon generates a fresh Ed25519 keypair and persists it here;
-    /// every subsequent boot loads the same key.
+    /// Name of the secret containing Writ's signing key in PEM format. The daemon
+    /// generates an Ed25519 keypair if the secret is missing. Defaults to
+    /// `writ-signing-key`.
     #[serde(default)]
     pub signing_key_secret: Option<SecretKey>,
-    /// Absolute path to the child binary writd spawns for every
-    /// `RunAgent` call. Required when the section is present.
+    /// Absolute path to the agent executable for host runs.
     pub spawn_command: PathBuf,
-    /// Which agent [`Self::spawn_command`] is. Required, and required
-    /// *here*, because this is where the operator who chose the binary can
-    /// say what it is — the only party who knows.
-    ///
-    /// It lands on every host-spawned run's `agent_run` row, and a caller
-    /// whose session declares a different kind is refused. Taking the row's
-    /// value from the session instead would let writd record "Codex ran"
-    /// while spawning Claude, since the session's kind is a *caller's*
-    /// declaration about a daemon-side configuration it cannot see. Neither
-    /// value is machine-checkable against the binary, but only one of them is
-    /// written by someone in a position to know.
-    ///
-    /// One kind for the whole daemon, matching the single `spawn_command`;
-    /// per-kind dispatch is the slice-C work noted on
-    /// [`crate::server::RunAgentSpawnConfig`].
+    /// Which agent [`Self::spawn_command`] starts. Writ records this kind in the
+    /// audit log and refuses sessions that specify a different kind. For example, a
+    /// session for Codex cannot run the configured Claude binary.
     pub spawn_agent_kind: crate::core::AgentKind,
     /// Extra args passed to [`Self::spawn_command`] before the prompt
     /// arrives on the child's stdin.
     #[serde(default)]
     pub spawn_args: Vec<String>,
-    /// How long writd will let one host-spawned agent run before killing it
-    /// and its process group, in seconds.
+    /// After this many seconds the daemon kills the host agent and its process
+    /// group. Omit the field to wait indefinitely. The JSON parser accepts values
+    /// from 1 through [`crate::agent_run::MAX_AGENT_RUN_TIMEOUT_SECS`].
     ///
-    /// **Absent means no timeout**, and that is the default: a host run waits
-    /// for its agent however long that takes, which is what writd has always
-    /// done. Setting it is a deliberate choice by the operator who knows what
-    /// their agent's longest legitimate run looks like — writ has no basis for
-    /// guessing that number, and a wrong guess kills real work.
-    ///
-    /// Zero is refused rather than treated as "no timeout": absence already
-    /// means that, and a second spelling of it would be one an operator could
-    /// reach by accident while meaning "immediately". So is anything past
-    /// [`crate::agent_run::MAX_AGENT_RUN_TIMEOUT_SECS`].
-    ///
-    /// Both refusals happen *at deserialisation* — the field's type is the
-    /// checked one — so a bad value stops writd before it has created a notes
-    /// repo, generated a signing key, or migrated the audit log to a schema the
-    /// previous binary would refuse to open.
-    ///
-    /// Bounds only the host arm. The VM arm has its own, unrelated deadline on
-    /// waiting for a guest's outcome upload.
+    /// VM runs have a separate deadline for the guest to upload its result.
     #[serde(default)]
     pub spawn_timeout_secs: Option<AgentRunTimeout>,
 }
 
-/// Default `SecretStore` key under which writd persists its SSH
-/// signing key. Exposed so the same string drives the operator-facing
-/// CLI (`writ key inspect`, future) and the daemon boot path.
+/// The `git_push_publish` section of the configuration, which says who to
+/// publish commits as.
+///
+/// writ only publishes commits that GitHub marks as Verified. For that, the
+/// signing key must be registered on the GitHub account that owns the
+/// committer's email address, with the type "Signing Key".
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitPushPublishConfig {
+    pub committer: Committer,
+    /// Name of the SSH signing key in the secret store. Defaults to
+    /// `writ-signing-key`, which is also used to sign the records of agent
+    /// runs. The key is created when writd first starts.
+    #[serde(default)]
+    pub signing_key_secret: Option<SecretKey>,
+}
+
+fn default_signing_key_secret() -> SecretKey {
+    SecretKey::new(DEFAULT_WRIT_SIGNING_KEY_SECRET)
+        .expect("DEFAULT_WRIT_SIGNING_KEY_SECRET is a valid SecretKey")
+}
+
+impl GitPushPublishConfig {
+    pub fn materialize(
+        &self,
+        store: &dyn SecretStore,
+    ) -> Result<CommitPublisher, SigningKeyStoreError> {
+        let key = self
+            .signing_key_secret
+            .clone()
+            .unwrap_or_else(default_signing_key_secret);
+        Ok(CommitPublisher {
+            committer: self.committer.clone(),
+            signing_key: ensure_signing_key(store, &key)?.into_signing_key(),
+        })
+    }
+}
+
+/// Name of the secret that holds Writ's SSH signing key unless the operator chooses
+/// another name.
 pub const DEFAULT_WRIT_SIGNING_KEY_SECRET: &str = "writ-signing-key";
 
 impl RunAgentDaemonConfig {
-    /// Resolve [`Self::notes_repo_path`] against the documented default
-    /// so callers don't repeat the fallback logic.
+    /// Return the configured repository path or derive it from
+    /// [`default_paths::NOTES_REPO`].
     pub fn notes_repo_path_or_default(&self) -> Result<PathBuf, BaseDirError> {
         default_paths::NOTES_REPO.or_resolve(self.notes_repo_path.clone())
     }
 
-    /// Resolve [`Self::signing_key_secret`] against the documented
-    /// default ([`DEFAULT_WRIT_SIGNING_KEY_SECRET`]). The default name
-    /// is a static string that satisfies [`SecretKey::new`]'s
-    /// parse-don't-validate constraint, so the `expect` is correct.
+    /// Return the configured secret name or [`DEFAULT_WRIT_SIGNING_KEY_SECRET`].
     pub fn signing_key_secret_or_default(&self) -> SecretKey {
-        self.signing_key_secret.clone().unwrap_or_else(|| {
-            SecretKey::new(DEFAULT_WRIT_SIGNING_KEY_SECRET)
-                .expect("DEFAULT_WRIT_SIGNING_KEY_SECRET is a valid SecretKey")
-        })
+        self.signing_key_secret
+            .clone()
+            .unwrap_or_else(default_signing_key_secret)
     }
 
-    /// Realise the on-disk side effects this config declares: open (or
-    /// initialise) the bare notes repo, load or generate the signing
-    /// key in the secret store, and return them together with the
-    /// spawn config. The three values feed straight into
-    /// [`crate::server::BrokerState`].
+    /// Open or create the notes repository, then load the signing key from `store`.
+    /// If the key is missing, generate and save one. Check
+    /// [`RunAgentBootState::signing`] to see whether this call created it.
     ///
-    /// The signing key is loaded via
-    /// [`crate::signing::ensure_signing_key`], so first boot generates
-    /// and persists a fresh Ed25519 keypair; every subsequent boot
-    /// returns the same key. The returned [`EnsureOutcome`] lets the
-    /// caller log "generated new key" once at INFO/WARN level.
-    ///
-    /// `agent_run_log_root` is a parameter rather than a field of this
-    /// section because the root is daemon-wide: the VM `RunAgent` arm
-    /// needs the same directory and reaches writd without a `run_agent`
-    /// section at all. It arrives already checked and prepared (see
-    /// [`check_daemon_sections`]), so this method only stores it.
+    /// Pass the log root and notes path returned by [`check_daemon_sections`]. The
+    /// log root is shared with VM runs.
     pub fn materialize(
         &self,
         store: &dyn SecretStore,
@@ -420,20 +334,18 @@ impl RunAgentDaemonConfig {
     }
 }
 
-/// The triple writd hands to [`crate::server::BrokerState`] when
-/// [`RunAgentDaemonConfig`] is present. Carrying [`EnsureOutcome`]
-/// (rather than a bare [`crate::signing::WritSigningKey`]) lets the
-/// boot path log first-boot generation distinctly from "loaded
-/// existing key".
+/// Resources the daemon needs to run agents and record their results.
 #[derive(Debug)]
 pub struct RunAgentBootState {
+    /// Repository for signed results.
     pub notes_repo: NotesRepo,
+    /// Signing key and whether this startup generated it.
     pub signing: EnsureOutcome,
+    /// Command, agent kind, log directory and timeout for host runs.
     pub spawn: RunAgentSpawnConfig,
 }
 
-/// Failure modes of [`RunAgentDaemonConfig::materialize`]. Each
-/// variant carries the path or key the operator needs to fix.
+/// The repository or signing key that prevented `RunAgent` from starting up.
 #[derive(Debug, thiserror::Error)]
 pub enum RunAgentBootError {
     #[error("opening writ notes repo at {path}: {source}", path = path.display())]
@@ -450,60 +362,73 @@ pub enum RunAgentBootError {
     },
 }
 
+/// How the daemon manages agent VMs and handles requests from their guests.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentVmDaemonConfig {
+    /// Create a VM, allocate its network and keep the state needed to stop it.
     pub lifecycle: AgentVmLifecycleConfig,
+    /// Serve Git, Nix and model requests from the agent VM.
     pub vm_http: AgentVmHttpConfig,
 }
 
-/// JSON-deserialized lifecycle settings for daemon-managed agent VMs. Convert
-/// with [`AgentVmLifecycleConfig::to_runtime_config`] before use; runtime code
-/// receives [`AgentVmLifecycleRuntimeConfig`] instead.
+/// Settings for starting and stopping agent VMs. Call [`Self::to_runtime_config`]
+/// before allocating a session.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentVmLifecycleConfig {
+    /// IPv4 network in CIDR notation from which Writ allocates session subnets.
     pub ipv4_pool: String,
+    /// IPv6 network in CIDR notation for those same sessions.
     pub ipv6_pool: String,
+    /// First subnet index available for a session.
     pub subnet_index_min: u16,
+    /// Last subnet index available for a session.
     pub subnet_index_max: u16,
+    /// Program used to manage the VMs. Defaults to `container`.
     #[serde(default = "default_container_program")]
     pub container: PathBuf,
+    /// Program used to run the packet filter helper with elevated privileges.
+    /// Defaults to `sudo`.
     #[serde(default = "default_sudo_program")]
     pub sudo: PathBuf,
+    /// Helper that installs and removes packet filter rules.
     pub pf_helper: PathBuf,
+    /// Where to persist session state so Writ can clean up VMs after a restart.
     #[serde(default)]
     pub state_dir: Option<PathBuf>,
-    /// Which IPv6 profile the operator selected.
-    ///
-    /// The key keeps its name; the type is [`ConfiguredIpv6Profile`] rather
-    /// than the active [`crate::agent_vm_lifecycle::Ipv6IsolationMode`], because a config may name a
-    /// profile no new session may start under. Parsing it and admitting it are
-    /// different questions, and `writd` has to answer the first `Ok` under a
-    /// closed profile in order to stop and reconcile the sessions already
-    /// running beneath it.
+    /// IPv6 isolation profile. Writ can read a profile that no longer permits new
+    /// sessions so it can still stop VMs that used it.
     pub ipv6_mode: ConfiguredIpv6Profile,
-    /// Where the per-session broker runs; defaults to [`BrokerPlacement::Host`]
-    /// (today's in-process host broker). Set to `vm` to run the broker in a
-    /// dedicated VM, working around the macOS vmnet `accept()` defect.
+    /// Run each session's broker on the host (the default) or in a dedicated VM.
+    /// Choose `vm` to work around the macOS vmnet `accept()` issue.
     #[serde(default)]
     pub broker_placement: BrokerPlacement,
+    /// Container image for the agent.
     pub image: String,
-    /// Image for the dedicated broker VM. Required when `broker_placement = vm`
-    /// (validated in [`Self::to_runtime_config`]); ignored for the host broker.
+    /// Image for a dedicated broker VM. Required for `vm` placement and ignored for
+    /// host placement.
     #[serde(default)]
     pub broker_image: Option<String>,
+    /// Virtual CPUs for the agent VM.
     pub cpus: u16,
+    /// Memory for the agent VM in MiB.
     pub memory_mib: u32,
 }
 
+/// Settings for the HTTP broker that serves requests from an agent VM. Use
+/// [`Self::check`] to validate them before creating any directories.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentVmHttpConfig {
+    /// Local IPv4 bind address. The daemon requires the default, `0.0.0.0`.
     #[serde(default = "default_vm_http_bind_addr")]
     pub bind_addr: Ipv4Addr,
+    /// First port available for a session's HTTP listener.
     pub broker_port_min: u16,
+    /// Last port available for a session's HTTP listener.
     pub broker_port_max: u16,
+    /// Git executable for preparing clones. Defaults to `git`.
     #[serde(default = "default_vm_http_git_program")]
     pub git_program: PathBuf,
     /// `nix` binary the broker runs to provision a flake's locked inputs
@@ -511,141 +436,156 @@ pub struct AgentVmHttpConfig {
     /// enabled (`flake_mirror_cache_dir` set).
     #[serde(default = "default_vm_http_nix_program")]
     pub nix_program: PathBuf,
+    /// Base URL to which the broker appends the repository name when cloning.
     #[serde(default = "default_git_clone_base_url")]
     pub git_clone_base_url: String,
+    /// Git credential helper invoked through `GIT_ASKPASS`.
     pub askpass_program: PathBuf,
+    /// Environment variable that supplies the token to the helper. Defaults to
+    /// `WRIT_GIT_TOKEN`.
     #[serde(default = "default_vm_git_token_env")]
     pub token_env: String,
-    /// `Option` rather than a `serde` default because the default is derived
-    /// from the environment and can *fail*; see
-    /// [`DaemonConfig::secret_store`]. Resolve with
-    /// [`Self::work_root_or_default`].
+    /// Private directory for temporary clones and other broker files. Defaults to
+    /// [`default_vm_http_work_root`].
     #[serde(default)]
     pub work_root: Option<PathBuf>,
+    /// Time limit in seconds for cloning a repository.
     #[serde(default = "default_clone_timeout_secs")]
     pub clone_timeout_secs: u64,
+    /// Largest Git bundle the broker may return for a clone.
     #[serde(default = "default_max_bundle_bytes")]
     pub max_bundle_bytes: ByteSize,
+    /// Upstream Nix cache to query when the local caches miss.
     #[serde(default = "default_nix_cache_url")]
     pub nix_cache_url: String,
+    /// Keys trusted to sign cache entries, including those in the prewarmed cache.
     #[serde(default = "default_nix_cache_trusted_public_keys")]
     pub nix_cache_trusted_public_keys: Vec<String>,
+    /// Maximum size of a Nix cache metadata response.
     #[serde(default = "default_nix_cache_max_metadata_bytes")]
     pub nix_cache_max_metadata_bytes: ByteSize,
+    /// Maximum size of a Nix archive response.
     #[serde(default = "default_nix_cache_max_nar_bytes")]
     pub nix_cache_max_nar_bytes: ByteSize,
-    /// Directory of the broker-local, content-addressed flake-input cache the
-    /// nix-cache endpoint serves local-first (before proxying upstream).
-    /// `None` defaults to `<work_root>/flake-input-cache`. Flake-input
-    /// provisioning (a later bootstrap stage) populates it; an empty directory
-    /// leaves nix-cache behaviour identical to upstream-only.
+    /// Local cache of flake inputs. The broker checks here before fetching from the
+    /// upstream Nix cache. Defaults to `<work_root>/flake-input-cache`.
     #[serde(default)]
     pub flake_input_cache_dir: Option<PathBuf>,
-    /// Directory of a durable, operator-managed pre-warmed devShell-closure
-    /// cache, served local-first **ahead of** `flake_input_cache_dir`. `None`
-    /// (the default) means no pre-warm dir — behaviour is identical to before.
+    /// Optional read-only cache of Nix store paths needed for development shells.
+    /// Populate it separately, for example with `nix copy`. The broker looks here
+    /// first, then in [`Self::flake_input_cache_dir`], then upstream.
     ///
-    /// Unlike `flake_input_cache_dir`, the broker only *reads* this dir; an
-    /// egress builder populates it out of band (`nix copy --to file://…
-    /// ?secret-key=…`), so it is never created or written by the broker, and a
-    /// missing/empty dir simply serves nothing. Its signed, input-addressed
-    /// paths are admitted iff their key is in `nix_cache_trusted_public_keys`
-    /// (the same list the guest verifies against) — there is no separate
-    /// pre-warm key.
+    /// The broker never creates this directory. A missing or empty directory
+    /// contributes no entries. For signed, input-addressed paths the signing key
+    /// must be in [`Self::nix_cache_trusted_public_keys`].
     #[serde(default)]
     pub nix_prewarm_cache_dir: Option<PathBuf>,
-    /// Directory of the `(repo, rev)`-keyed cache that retains each clone's bare
-    /// mirror for later flake-input provisioning. `None` (the default) keeps the
-    /// historical behaviour — the mirror is discarded once its bundle is read.
-    /// The cache holds bare clones of possibly-private repositories, so the
-    /// directory is created owner-only (0700) on first use.
+    /// Set this directory to keep a bare Git mirror for each repository and
+    /// revision and enable `/v1/nix/flake/provision`. The broker uses the mirror to
+    /// check out the revision when the guest requests its locked inputs. Mirrors
+    /// can contain private code, so Writ creates the directory with mode `0700`.
     ///
-    /// Setting this also enables the `/v1/nix/flake/provision` endpoint, which
-    /// re-derives a checkout from a retained mirror; with the cache absent there
-    /// is nothing to provision from, so the endpoint stays disabled.
+    /// Omit this setting to discard mirrors after reading each bundle and leave the
+    /// endpoint disabled.
     #[serde(default)]
     pub flake_mirror_cache_dir: Option<PathBuf>,
-    /// Eviction ceiling on the number of retained mirrors. After each clone an
-    /// opportunistic pass evicts oldest-first (skipping mirrors an in-flight
-    /// provision has pinned) until the cache is under both this and
-    /// `flake_mirror_cache_max_bytes`. Only meaningful with
-    /// `flake_mirror_cache_dir` set.
+    /// Target number of mirrors to retain. After each clone the broker removes the
+    /// oldest mirrors until it meets both the count and size limits. It skips
+    /// mirrors in use, so the cache may temporarily exceed either limit.
     #[serde(default = "default_flake_mirror_cache_max_entries")]
     pub flake_mirror_cache_max_entries: usize,
-    /// Eviction ceiling on the total bytes the retained mirrors occupy. See
-    /// `flake_mirror_cache_max_entries`.
+    /// Target size of the mirror cache. See
+    /// [`Self::flake_mirror_cache_max_entries`] for how eviction works.
     #[serde(default = "default_flake_mirror_cache_max_bytes")]
     pub flake_mirror_cache_max_bytes: ByteSize,
-    /// Directory under which the broker materialises throwaway local clones to
-    /// run `nix flake archive` against. `None` defaults to
-    /// `<work_root>/flake-materialize`. Created owner-only (0700).
+    /// Where to create temporary checkouts for `nix flake archive`. Writ creates
+    /// the directory with mode `0700`. Defaults to `<work_root>/flake-materialize`.
     #[serde(default)]
     pub flake_materialize_scratch_dir: Option<PathBuf>,
-    /// Maximum number of locked flake inputs the broker will provision in one
-    /// request; a lock with more inputs is refused fail-closed.
+    /// Reject a request if the lock file contains more than this many inputs.
     #[serde(default = "default_flake_provision_max_input_count")]
     pub flake_provision_max_input_count: usize,
-    /// Maximum total bytes the broker will archive for one provision request;
-    /// an over-budget archive is not published (fail-closed).
+    /// Maximum total size of the archives for one request. The broker declines to
+    /// publish archives that exceed the limit.
     #[serde(default = "default_flake_provision_max_total_bytes")]
     pub flake_provision_max_total_bytes: ByteSize,
-    /// Timeout (seconds) for the `nix flake archive` step of one provision
-    /// request.
+    /// Time limit in seconds for one `nix flake archive` invocation.
     #[serde(default = "default_flake_provision_timeout_secs")]
     pub flake_provision_timeout_secs: u64,
+    /// Enable the broker's Claude API proxy.
     #[serde(default)]
     pub claude_proxy: Option<AgentVmHttpClaudeProxyConfig>,
+    /// Enable the broker's OpenAI API proxy.
     #[serde(default)]
     pub openai_proxy: Option<AgentVmHttpOpenAiProxyConfig>,
+    /// Where to hold Git pushes awaiting approval. Defaults to
+    /// `<work_root>/git-push-staging`.
     #[serde(default)]
     pub git_push_staging_root: Option<PathBuf>,
+    /// Maximum size of the entire push request body.
     #[serde(default = "default_git_push_max_body_bytes")]
     pub git_push_max_body_bytes: ByteSize,
+    /// Maximum size of the metadata within a push request.
     #[serde(default = "default_git_push_max_metadata_bytes")]
     pub git_push_max_metadata_bytes: ByteSize,
+    /// Maximum size of the Git bundle within a push request.
     #[serde(default = "default_git_push_max_bundle_bytes")]
     pub git_push_max_bundle_bytes: ByteSize,
 }
 
+/// How the broker authenticates and bounds requests to the Claude API.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentVmHttpClaudeProxyConfig {
+    /// Base URL of the API that receives the request.
     pub upstream_base_url: String,
+    /// Name of the secret containing the upstream credential.
     pub auth_secret: SecretKey,
+    /// How to use the credential when forwarding a request.
     pub auth_kind: VmHttpClaudeProxyAuthKind,
+    /// Value to send in the `anthropic-version` header.
     #[serde(default = "default_claude_anthropic_version")]
     pub anthropic_version: String,
+    /// Request timeout in seconds.
     pub timeout_secs: u64,
+    /// Largest request body the broker will forward.
     pub max_request_bytes: ByteSize,
+    /// Largest response body the broker will return.
     pub max_response_bytes: ByteSize,
 }
 
+/// How the broker authenticates and bounds requests to the OpenAI API.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentVmHttpOpenAiProxyConfig {
+    /// Base URL of the API that receives the request.
     pub upstream_base_url: String,
+    /// Name of the secret containing the upstream credential.
     pub auth_secret: SecretKey,
+    /// How to use the credential when forwarding a request.
     pub auth_kind: VmHttpOpenAiProxyAuthKind,
+    /// Request timeout in seconds.
     pub timeout_secs: u64,
+    /// Largest request body the broker will forward.
     pub max_request_bytes: ByteSize,
+    /// Largest response body the broker will return.
     pub max_response_bytes: ByteSize,
 }
 
-/// Which secret backend to use. The file backend is recommended for
-/// headless Linux hosts; the keyring backend uses the OS native keychain
-/// (macOS Keychain or freedesktop Secret Service).
+/// Where to store long-lived credentials such as GitHub App keys.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SecretStoreConfig {
-    File {
-        path: PathBuf,
-    },
+    /// Use a directory of private files. This works on headless Linux hosts.
+    File { path: PathBuf },
+    /// Use macOS Keychain or the freedesktop Secret Service.
     Keyring {
         #[serde(default = "default_keyring_service")]
         service: String,
     },
 }
 
+/// A setting or directory that prevents the VM's HTTP broker from starting.
 #[derive(Debug, thiserror::Error)]
 pub enum AgentVmHttpConfigError {
     /// A key was left to its default and the environment could not supply one.
@@ -710,63 +650,32 @@ pub enum AgentVmHttpConfigError {
     FlakeProvisionBounds(#[from] FlakeProvisionBoundsError),
 }
 
-/// What [`check_daemon_sections`] resolved: the optional agent-VM runtime
-/// config, and the agent-run log root — which is not optional, because it is
-/// resolved from a default when the operator names none.
+/// Settings and directories prepared by [`check_daemon_sections`]. The daemon can
+/// now open its stores and bind its listeners.
 #[derive(Debug)]
 pub struct CheckedDaemonSections {
+    /// Runtime settings for agent VMs if the `agent_vm` section is present.
     pub agent_vm: Option<AgentVmDaemonRuntimeConfig>,
-    /// The broker-wide agent-run bounds, built from
-    /// [`DaemonConfig::max_concurrent_agent_runs`] and
-    /// [`DaemonConfig::max_pending_agent_runs`], each against its default.
-    ///
-    /// Built during the preflight rather than at the point of use so that an
-    /// unrepresentable limit joins the same error report as every other config
-    /// problem, and so it is refused before writd creates directories, opens the
-    /// audit DB, or binds a socket.
+    /// Execution slots and queue capacity shared by all agent runs.
     pub agent_run_slots: crate::server::AgentRunSlots,
+    /// Prepared directory for host and VM run logs.
     pub agent_run_log_root: AgentRunLogRoot,
-    /// [`DaemonConfig::secret_store`] resolved against its default.
-    ///
-    /// Resolved *here* rather than at the point of use because the default is
-    /// derived from the environment and can fail: resolving it in `writd`
-    /// would return before this function ran, so an operator with both an
-    /// unusable environment and a bad `ui_http.bind` would learn about them
-    /// one restart at a time.
+    /// Where to open the secret store, with the default applied.
     pub secret_store: SecretStoreConfig,
-    /// [`RunAgentDaemonConfig::notes_repo_path`] resolved against its default,
-    /// when a `run_agent` section is present.
-    ///
-    /// Resolved here rather than inside `materialize` for the same reason as
-    /// the bearer path: `materialize` runs after the audit DB is opened, the
-    /// socket bound and the reconcile passes done, so a path that could not be
-    /// derived would abort boot having already left filesystem and audit
-    /// side effects behind.
+    /// Where to open the notes repository if `run_agent` is enabled.
     pub notes_repo_path: Option<PathBuf>,
-    /// [`UiHttpConfig::bearer_path`] resolved against its default, when a
-    /// `ui_http` section is present.
-    ///
-    /// Resolved here for a second reason beyond joining the report: at the
-    /// point of *use* the daemon has already created directories, reconciled
-    /// the audit DB, materialised signing state, and bound listeners. Exiting
-    /// there over a path that could have been resolved before any of it is
-    /// the "check before irreversible steps" rule this function exists for.
-    /// Writing the file still waits until after the bind.
+    /// Where to write the bearer token once the UI listener is bound. Absent when
+    /// the UI is disabled.
     pub ui_http_bearer_path: Option<PathBuf>,
 }
 
-/// Validate every daemon section that can be checked before writd takes an
-/// irreversible step, reporting all the failures together.
+/// Resolve defaults and check the supplied sections together. For example, an
+/// invalid `ui_http.bind` and an excessive run limit appear in the same report. No
+/// directories are created if these checks fail.
 ///
-/// Takes the sections rather than the whole [`DaemonConfig`] because the
-/// binary destructures it first. Living here — rather than being assembled in
-/// `writd` — keeps the accumulator vocabulary, and in particular the `Failed`
-/// marker, inside this crate.
-///
-/// `agent_run_log_root` is [`DaemonConfig::agent_run_log_root`] verbatim;
-/// `None` resolves to [`default_agent_run_log_root`]. It is checked and
-/// created unconditionally, because it is not a subsystem's directory — see
-/// that field for which arm writes there today.
+/// Once the settings pass, prepare the agent log directory even if neither run mode
+/// is configured. Also prepare the broker directories if `agent_vm` is present. An
+/// I/O error at this stage can leave some directories in place.
 pub fn check_daemon_sections(
     agent_vm: Option<&AgentVmDaemonConfig>,
     ui_http: Option<&UiHttpConfig>,
@@ -777,10 +686,7 @@ pub fn check_daemon_sections(
     max_pending_agent_runs: Option<std::num::NonZeroUsize>,
 ) -> Result<CheckedDaemonSections, Errors<DaemonConfigError>> {
     let mut errors = Accumulator::new();
-    // Recorded rather than returned early, so an operator with both an
-    // out-of-range limit and, say, a bad `ui_http.bind` learns about both at
-    // once. Building it here also keeps every "can this config even run"
-    // question in the one place that answers them before anything is created.
+    // Report bad limits alongside the other settings before creating directories.
     let agent_run_slots = errors.record_from(
         crate::server::AgentRunSlots::new(
             max_concurrent_agent_runs.unwrap_or(crate::server::DEFAULT_MAX_CONCURRENT_AGENT_RUNS),
@@ -790,9 +696,9 @@ pub fn check_daemon_sections(
     );
     let agent_vm = errors.record_many(agent_vm.map(AgentVmDaemonConfig::check).transpose());
     let ui_http_validated = errors.record_many(ui_http.map(UiHttpConfig::validate).transpose());
-    // Both of these are environment-derived defaults that can fail, so both
-    // are recorded rather than resolved at their point of use — see the
-    // fields they populate on `CheckedDaemonSections`.
+    // Defaults depend on the environment. Resolve them here so a missing base
+    // directory cannot interrupt startup after the daemon has opened the audit
+    // database or bound a listener.
     let secret_store = errors.record_from(match secret_store {
         Some(configured) => Ok(configured.clone()),
         None => default_paths::SECRET_STORE
@@ -809,10 +715,7 @@ pub fn check_daemon_sections(
             .map(RunAgentDaemonConfig::notes_repo_path_or_default)
             .transpose(),
     );
-    // The default is derived from the environment and can fail, so resolving it
-    // is itself a recorded step: a daemon whose `agent_run_log_root` is absent
-    // *and* whose environment names no base directory has two things to tell
-    // the operator, and both should arrive in one message.
+    // Validate the path whether it came from the file or from the environment.
     let agent_run_log_root = errors.record_from(
         match agent_run_log_root.map(Path::to_path_buf) {
             Some(configured) => Ok(configured),
@@ -838,16 +741,9 @@ pub fn check_daemon_sections(
         agent_run_slots
     ))?;
 
-    // Only now, with every section checked, is it right to create anything.
-    // Creating the log root and materialising the agent-VM plan are
-    // independent effects, so both run and both report: an unwritable log root
-    // must not hide an unwritable push-staging root, and vice versa.
-    // `materialize` is handed the *checked* root rather than waiting on the
-    // prepared one, which is the same path — preparation creates and proves it
-    // writable, it does not rewrite it. Either order is safe: the log root is
-    // created owner-only, so if it happens to sit under a not-yet-existing
-    // `vm_http.work_root` it leaves that parent at 0700, which is exactly what
-    // `ensure_vm_http_work_root_private` demands.
+    // Run both preparations so the operator hears about both failures. The VM plan
+    // needs only the path. Creating the log directory first is safe even under
+    // `vm_http.work_root` because every new parent is private.
     let mut errors = Accumulator::new();
     let prepared = errors.record_from(agent_run_log_root.prepare());
     let agent_vm = errors.record_many(
@@ -889,69 +785,37 @@ pub enum DaemonConfigError {
     BaseDir(#[from] BaseDirError),
 }
 
-/// An `agent_run_log_root` that has passed its text checks: non-empty and
-/// absolute.
-///
-/// Parse-don't-validate for the one config value that is threaded *through*
-/// the section validators rather than parsed by one of them. Without it,
-/// [`AgentVmDaemonPlan::materialize`] would take a bare `PathBuf` and a
-/// caller could hand it a relative path, producing an apparently-valid
-/// runtime config whose first agent-run outcome fails at upload time.
-///
-/// Being checked is *not* being prepared: [`Self::prepare`] is the separate
-/// effectful step, the same split `check_writable_root` /
-/// `prepare_writable_root` give the `vm_http` roots, so that a config can be
-/// rejected on its text without anything having been created.
+/// Absolute path to the shared agent log directory. [`Self::check`] validates the
+/// path. Call [`Self::prepare`] to create the directory and check write access.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AgentRunLogRoot(PathBuf);
 
 impl AgentRunLogRoot {
-    /// The pure half: the same two text checks the `vm_http` roots get, in
-    /// this key's own vocabulary.
+    /// Reject an empty or relative path without touching the filesystem.
     pub fn check(path: PathBuf) -> Result<Self, AgentRunLogRootError> {
         require_absolute("agent run log root", &path)?;
         Ok(Self(path))
     }
 
+    /// Borrow the checked path.
     pub fn as_path(&self) -> &Path {
         &self.0
     }
 
+    /// Take ownership of the checked path.
     pub fn into_path_buf(self) -> PathBuf {
         self.0
     }
 
-    /// The effectful half: create the directory **owner-only** if absent, then
-    /// prove the daemon can write into it.
+    /// Create missing directories with owner-only access, set the log directory to
+    /// mode `0700` even if it exists, and check that Writ can write there.
     ///
-    /// Owner-only is not decoration. Per-run subdirectories hold agent output
-    /// that `agent_run_outcome` rows point at, and a group- or world-writable
-    /// root lets another local user rename or delete them, silently
-    /// invalidating what the audit log claims is on disk. The runtime already
-    /// insists on this — `writ_agent_run`'s `ensure_private_dir` chmods the
-    /// root to 0700 before each run — so creating it any other way here would
-    /// only mean the mode changed out from under the operator later.
-    ///
-    /// The claim stops at this directory. A hostile local user who can write
-    /// an *ancestor* of the root can still replace the entry, and nothing here
-    /// prevents that — but such a user is not in writ's threat model, which
-    /// runs between the single trusted host operator and the untrusted guest
-    /// (`docs/design/architecture.md` §1). The mode is hygiene, not a boundary;
-    /// don't extend it into an ancestor-chain or ownership check.
-    ///
-    /// The mode applies to every component this creates, which is what makes
-    /// the *nested* case safe: an operator who keeps the old
-    /// `<vm_http.work_root>/agent-runs` layout has this create `work_root`
-    /// itself, and `ensure_vm_http_work_root_private` refuses a work root with
-    /// any group or world bit set. At 0700 it accepts, so the two roots can be
-    /// prepared in either order.
-    /// A root that already exists as a **symlink** is refused rather than
-    /// followed. `set_permissions` resolves the link, so chmodding one would
-    /// re-mode whatever it points at — a directory this config never named,
-    /// and one an attacker with write access to the link's parent chooses.
-    /// `ensure_vm_http_work_root_private` refuses a symlinked work root for
-    /// the same reason.
+    /// The log directory itself must not be a symlink. Choose a trusted location
+    /// because this check does not verify ownership or protect against changes to
+    /// parent directories.
     pub fn prepare(&self) -> Result<(), AgentRunLogRootError> {
+        // Changing permissions through a symlink would change its target, which
+        // could be an unrelated directory.
         match std::fs::symlink_metadata(&self.0) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 return Err(AgentRunLogRootError::Symlink {
@@ -963,6 +827,9 @@ impl AgentRunLogRoot {
             // creation attempt below, which names the same path.
             Err(_) => {}
         }
+        // New parents must be private too. For example, creating
+        // `<work_root>/agent-runs` may also create `work_root`, which the VM broker
+        // rejects if anyone else can access it.
         writ_core::private_fs::create_dir_all_0700(&self.0).map_err(|source| {
             AgentRunLogRootError::Create {
                 path: self.0.clone(),
@@ -978,11 +845,7 @@ impl AgentRunLogRoot {
     }
 }
 
-/// Faults in the top-level `agent_run_log_root` key.
-///
-/// Its own type, not an `agent_vm` one: the root is a top-level key, so a
-/// daemon with no `agent_vm` section at all still has one and can still get it
-/// wrong.
+/// An invalid log path or a failure to prepare the log directory.
 #[derive(Debug, thiserror::Error)]
 pub enum AgentRunLogRootError {
     #[error(
@@ -1033,11 +896,8 @@ pub enum AgentVmDaemonConfigError {
 }
 
 impl AgentVmDaemonConfig {
-    /// Test convenience: [`Self::check`] followed by
-    /// [`AgentVmDaemonPlan::materialize`], plus preparing
-    /// `agent_run_log_root`, with the faults of all three accumulated. The
-    /// daemon goes through [`check_daemon_sections`] instead, so that this
-    /// section creates nothing until its sibling sections have been checked.
+    /// Prepare just the VM and log directories in tests. The daemon calls
+    /// [`check_daemon_sections`] to validate all its sections first.
     #[cfg(test)]
     pub fn to_runtime_config(
         &self,
@@ -1046,11 +906,8 @@ impl AgentVmDaemonConfig {
         let mut errors = Accumulator::new();
         let plan = errors.record_many(self.check());
         let prepared = errors.record_from(agent_run_log_root.prepare());
-        // Materialise whenever there is a plan to materialise, *whatever*
-        // preparing the log root did: they are independent effects, and
-        // returning here on a bad log root would hide a bad work or staging
-        // root until the next attempt — the tiering this module exists to
-        // avoid. A failed `check` is different: there is then no plan.
+        // Even if the log directory failed, check the VM directories too so the
+        // report includes both problems.
         let runtime = match plan {
             Ok(plan) => errors.record_many(plan.materialize(agent_run_log_root.clone())),
             Err(failed) => Err(failed),
@@ -1059,21 +916,15 @@ impl AgentVmDaemonConfig {
         Ok(runtime)
     }
 
-    /// Run every check that touches nothing across both subsections, and
-    /// return the plan for the checks that do.
-    ///
-    /// The lifecycle and vm_http sections are independent, so a mistake in one
-    /// must not hide every mistake in the other; both are checked here.
-    /// Lifecycle validation touches nothing, and `vm_http`'s filesystem work is
-    /// deferred into a [`VmHttpPlan`], so a config rejected on its text leaves
-    /// no directories behind no matter which section was at fault.
+    /// Check the lifecycle and HTTP settings together, including the daemon's bind
+    /// address. The returned plan defers directory creation until
+    /// [`AgentVmDaemonPlan::materialize`].
     pub fn check(&self) -> Result<AgentVmDaemonPlan, Errors<AgentVmDaemonConfigError>> {
         let mut errors = Accumulator::new();
         let lifecycle = errors.record_many(self.lifecycle.to_runtime_config());
         let vm_http_plan = errors.record_many(self.vm_http.check());
-        // The daemon-level bind invariant reads one already-typed field, so it
-        // is checked straight off the raw config: independent of whatever else
-        // the section got wrong, and well before the plan creates anything.
+        // The bind check needs only the address. Report it even if another setting
+        // prevents us from building the runtime config.
         let _bind_addr = errors.record_from(AgentVmDaemonRuntimeConfig::check_bind_addr(
             self.vm_http.bind_addr,
         ));
@@ -1082,12 +933,8 @@ impl AgentVmDaemonConfig {
     }
 }
 
-/// An `agent_vm` section that has passed every check that touches nothing,
-/// carrying its `vm_http` subsection's still-unexecuted [`VmHttpPlan`].
-///
-/// The same split as [`VmHttpPlan`], one level up, so that it *composes*: a
-/// caller validating sibling sections can hold this while it checks them, and
-/// materialize only once the whole config is known good.
+/// Checked agent VM settings. Keep this plan while validating other sections so an
+/// error elsewhere leaves the filesystem untouched.
 #[derive(Debug)]
 pub struct AgentVmDaemonPlan {
     lifecycle: AgentVmLifecycleRuntimeConfig,
@@ -1095,11 +942,9 @@ pub struct AgentVmDaemonPlan {
 }
 
 impl AgentVmDaemonPlan {
-    /// Create the planned directories and assemble the runtime config.
-    ///
-    /// `agent_run_log_root` comes from the top level of the config rather than
-    /// this section (see [`DaemonConfig::agent_run_log_root`]); the agent-VM
-    /// runtime carries it because the VM arm is one of its two writers.
+    /// Prepare the VM broker directories and build the runtime configuration. Pass
+    /// the shared log directory from [`DaemonConfig::agent_run_log_root`]. The
+    /// caller is responsible for preparing that directory separately.
     pub fn materialize(
         self,
         agent_run_log_root: AgentRunLogRoot,
@@ -1111,9 +956,8 @@ impl AgentVmDaemonPlan {
 }
 
 impl AgentVmLifecycleConfig {
-    /// Validate the `lifecycle` section, reporting every independent problem
-    /// in one pass. See [`AgentVmHttpConfig::to_runtime_config`] for the
-    /// shape; the same rules apply here.
+    /// Check the lifecycle settings and build the configuration used to manage
+    /// sessions. The error report groups independent problems together.
     pub fn to_runtime_config(
         &self,
     ) -> Result<AgentVmLifecycleRuntimeConfig, Errors<AgentVmDaemonConfigError>> {
@@ -1169,23 +1013,13 @@ impl AgentVmLifecycleConfig {
     }
 }
 
-/// A `vm_http` section that has passed every check that can be made without
-/// touching the filesystem, together with the directories that still have to
-/// be created before the broker can run.
-///
-/// This is the interpreter pattern applied to config validation: [`AgentVmHttpConfig::check`]
-/// computes an inert description of what needs to exist, and
-/// [`VmHttpPlan::materialize`] carries it out. Separating them is what lets a
-/// caller validating *several* sections check all of them before any one of
-/// them creates anything — otherwise a fault in a sibling section would still
-/// leave this one's directories behind.
+/// Checked HTTP settings and the directories the broker will need. Call
+/// [`Self::materialize`] after any other configuration checks have passed.
 #[derive(Debug)]
 pub struct VmHttpPlan {
     runtime: VmHttpRuntimeConfig,
     work_root: PathBuf,
-    /// In creation order. The work root is prepared before any of these, so a
-    /// root beneath it is never created by `create_dir_all` at the process
-    /// umask.
+    /// Directories to prepare once the work root is private.
     roots: Vec<RootPlan>,
 }
 
@@ -1197,33 +1031,18 @@ struct RootPlan {
 }
 
 impl VmHttpPlan {
-    /// Create the planned directories and prove the broker can write to them,
-    /// accumulating failures across all of them.
+    /// Prepare the private work directory first. If it passes, create the remaining
+    /// directories and report all failures to write to them together. Directories
+    /// already created may remain after an error.
     pub fn materialize(self) -> Result<VmHttpRuntimeConfig, Errors<AgentVmHttpConfigError>> {
         let mut errors = Accumulator::new();
-        // `prepare_git_work_root` refuses to clone into a work root whose mode
-        // has group/world bits set, but `prepare_writable_root` below creates
-        // the staging/log subdirs with `create_dir_all`, which propagates the
-        // process umask to the freshly-created `work_root` parent (typically
-        // 0755). Ensure work_root itself is 0700 before that runs so the
-        // out-of-the-box defaults — where the user never names `work_root`
-        // explicitly — survive the first clone request.
+        // Creating a subdirectory first could leave a new work root at the process
+        // default mode, often `0755`. Git clones require a private root.
         let work_root_ready = errors.record(ensure_vm_http_work_root_private(&self.work_root));
-        // Every root waits on the work root, including one the operator named
-        // explicitly. Whether a named root is *really* a descendant cannot be
-        // decided reliably here: it need not exist yet, so it cannot be
-        // canonicalised, and a lexical `starts_with` is case-sensitive and blind
-        // to symlinks and `..`. Getting that wrong in the permissive direction
-        // mutates the filesystem on behalf of a config that has already been
-        // rejected — a rejected work root is often one that merely *exists* with
-        // loose permissions, and `create_dir_all` of a child inside it succeeds
-        // happily. So take the conservative branch uniformly.
-        //
-        // The cost is one extra round-trip in the narrow case where the work
-        // root and some other root are both broken: the operator learns the
-        // second root is unwritable only after fixing the work root. Every
-        // *textual* fault in those roots was already reported by `check`, which
-        // does not gate on anything.
+        // Even an explicit path could lie under the work root via a symlink, a
+        // case-insensitive name or `..`. It may not exist yet, so we cannot
+        // canonicalise it. If the work root failed, skip every directory to avoid
+        // writing inside a rejected root.
         for root in self.roots {
             let _ = work_root_ready
                 .and_then(|()| errors.record(prepare_writable_root(root.kind, root.path)));
@@ -1233,34 +1052,28 @@ impl VmHttpPlan {
 }
 
 impl AgentVmHttpConfig {
-    /// Resolve [`Self::work_root`] against the documented default.
+    /// Return the configured work directory or derive the default from the
+    /// environment.
     pub fn work_root_or_default(&self) -> Result<PathBuf, AgentVmHttpConfigError> {
         Ok(default_paths::VM_HTTP_WORK_ROOT.or_resolve(self.work_root.clone())?)
     }
 
-    /// Validate the whole `vm_http` section and build its runtime config,
-    /// reporting **every** independent problem rather than stopping at the
-    /// first.
-    ///
-    /// Equivalent to [`Self::check`] followed by [`VmHttpPlan::materialize`];
-    /// callers validating several sections should use those two directly, so
-    /// that no section creates anything until all of them have been checked.
+    /// Check the `vm_http` section and prepare its directories. If you have other
+    /// settings to validate, call [`Self::check`] first and wait until all sections
+    /// pass before calling [`VmHttpPlan::materialize`].
     pub fn to_runtime_config(&self) -> Result<VmHttpRuntimeConfig, Errors<AgentVmHttpConfigError>> {
         self.check()?.materialize()
     }
 
-    /// Run every check that touches nothing, and return the plan for the
-    /// checks that do.
+    /// Check the HTTP settings without creating directories. If a prewarmed Nix
+    /// cache exists, verify that the broker can read it.
     ///
-    /// The shape is uniform: each check is `record`ed into an accumulator,
-    /// which stores failures instead of short-circuiting, and a check whose
-    /// own inputs failed is *skipped* rather than reported — the operator
-    /// should see a root cause once, not a cascade of its consequences.
+    /// Report independent errors together. For example, an invalid work directory
+    /// does not hide an invalid staging path supplied explicitly.
     pub fn check(&self) -> Result<VmHttpPlan, Errors<AgentVmHttpConfigError>> {
         let mut errors = Accumulator::new();
 
-        // --- Pure checks. Independent of each other and of the filesystem, so
-        // every one of them runs on every call.
+        // Run independent checks first so one typo cannot hide another.
         let broker_port_range = errors.record_from(BrokerPortRange::new(
             self.broker_port_min,
             self.broker_port_max,
@@ -1295,14 +1108,9 @@ impl AgentVmHttpConfig {
             self.nix_cache_max_metadata_bytes,
             self.nix_cache_max_nar_bytes,
         ));
-        // The work root is shape-checked before `ensure_vm_http_work_root_private`
-        // may run: that function creates the directory, and on a relative path it
-        // would create one relative to the daemon's cwd.
-        // Resolving the default is itself a recorded step, because the default
-        // is derived from the environment and can fail — an infallible `serde`
-        // default would have to invent a path. Two steps rather than one so
-        // the owned buffer outlives the borrowed `work_root` every derived
-        // root below is built from.
+        // Resolve the default here so a missing base directory joins the error
+        // report. Reject relative paths before creating anything under the daemon's
+        // working directory.
         let resolved_work_root = errors.record(self.work_root_or_default());
         let work_root = resolved_work_root
             .as_ref()
@@ -1650,15 +1458,8 @@ fn validate_existing_work_root(
     Ok(())
 }
 
-/// One of the two writable directories the broker keeps beneath its `vm_http`
-/// work root. Both are validated identically — non-empty, absolute, creatable,
-/// writable — and differ only in which error variants name them and in the
-/// probe filename, so the *kind* is data and the checks are written once.
-///
-/// The agent-run log root is validated the same way but is *not* one of these:
-/// it hangs off the top level of the config, not `vm_http`, because both
-/// `RunAgent` arms write under it. It shares the effectful half
-/// ([`create_and_probe`]) and reports through [`AgentRunLogRootError`].
+/// Directory the HTTP broker needs to create and write to. Use its kind to choose a
+/// probe filename and name the relevant setting in errors.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum WritableRoot {
     GitPushStaging,
@@ -1675,7 +1476,7 @@ impl WritableRoot {
         }
     }
 
-    /// How the root is named in a shape error.
+    /// Name the configuration setting when reporting an invalid path.
     fn field(self) -> &'static str {
         match self {
             Self::GitPushStaging => "git push staging root",
@@ -1709,12 +1510,9 @@ enum RootPreparationFault {
     Probe(std::io::Error),
 }
 
-/// Prove this process can actually write into `path`, rather than discovering
-/// otherwise at request time. The directory must already exist — creation is
-/// the caller's, because the roots differ in what permissions they demand.
-///
-/// `probe_prefix` distinguishes the probe file per root so two roots
-/// configured to the same directory cannot collide on `create_new`.
+/// Check write access in an existing directory with a temporary file. Use a
+/// distinct `probe_prefix` for each setting in case two point to the same
+/// directory.
 fn probe_writable(path: &Path, probe_prefix: &str) -> Result<(), std::io::Error> {
     let probe = path.join(format!(
         "{}-{}-{}",
@@ -1737,13 +1535,8 @@ fn probe_writable(path: &Path, probe_prefix: &str) -> Result<(), std::io::Error>
     std::fs::remove_file(&probe)
 }
 
-/// The pure half of validating a writable root: does the *configured text*
-/// name a usable directory?
-///
-/// Split from [`prepare_writable_root`] so a config can be rejected on its
-/// text alone without any directory having been created — a typo should leave
-/// no debris, and the whole point of checking every field in one pass is that
-/// the checks must be safe to run even when a sibling field is broken.
+/// Check that the path is absolute. Defer directory creation and the write check to
+/// [`prepare_writable_root`].
 fn check_writable_root(
     kind: WritableRoot,
     path: PathBuf,
@@ -1752,9 +1545,8 @@ fn check_writable_root(
     Ok(path)
 }
 
-/// The effectful half: create the directory if absent, then prove the broker
-/// can actually write into it, rather than discovering otherwise at request
-/// time. Expects a path that has already passed [`check_writable_root`].
+/// Create the directory if needed, then check write access. Pass a path that has
+/// passed [`check_writable_root`].
 fn prepare_writable_root(
     kind: WritableRoot,
     path: PathBuf,
@@ -1766,39 +1558,21 @@ fn prepare_writable_root(
     Ok(path)
 }
 
-/// Validate a configured flake mirror cache directory: a non-empty absolute
-/// path. The owner-only directory is created lazily on first insert by
-/// [`MirrorCache`], so this only fails fast on a misconfigured path rather than
-/// creating or probing anything.
+/// Require an absolute path. [`MirrorCache`] creates the private directory when it
+/// stores the first mirror.
 fn validate_flake_mirror_cache_dir(path: PathBuf) -> Result<PathBuf, AgentVmHttpConfigError> {
     require_absolute("flake mirror cache dir", &path)?;
     Ok(path)
 }
 
-/// Validate a configured nix pre-warm cache directory: a non-empty absolute
-/// path that, *if it exists*, the broker can both list and open children of.
-/// Unlike the flake-input cache, the broker only *reads* this dir (an egress
-/// builder populates it out of band), so this never creates or writes it — a
-/// still-absent path is tolerated (set the path before populating).
-///
-/// The broker uses an existing dir two ways, each needing a different bit, so it
-/// must have **both**:
-///   - it LISTS the dir — `local_cache_has_narinfo` gates the synthetic
-///     `nix-cache-info` on whether any local dir holds a narinfo — which needs
-///     **read** (`r`);
-///   - it OPENS children by name — serving `<prewarm>/<hash>.narinfo` — which
-///     needs **search** (`x`).
-///
-/// A dir missing either bit silently breaks a pre-warm-only, no-egress guest: no
-/// search bit fails every narinfo open closed (502); no read bit makes the
-/// cache-info preflight proxy the (unreachable) upstream, so Nix rejects the
-/// substituter before requesting any local path. Both must fail fast here rather
-/// than at request time, when the local-first path would treat them as
-/// authoritative and never fall through to the flake-input cache or upstream.
-/// (The broker runs as the invoking user, not root, so the bits are enforced.)
+/// Allow a missing cache directory so the operator can configure it before filling
+/// it. If present, the broker must be able to list the directory and open entries
+/// by name. This check only reads the filesystem.
 fn validate_nix_prewarm_cache_dir(path: PathBuf) -> Result<PathBuf, AgentVmHttpConfigError> {
     require_absolute("nix pre-warm cache dir", &path)?;
-    // Listability (read): `read_dir` opens the dir for enumeration.
+    // The broker lists metadata to decide whether to serve `nix-cache-info`
+    // locally. Without read access it might try to reach an unavailable upstream
+    // before the guest even asks for a package.
     match std::fs::read_dir(&path) {
         // Absent: tolerated, so the path can be set before the builder fills it.
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(path),
@@ -1808,9 +1582,9 @@ fn validate_nix_prewarm_cache_dir(path: PathBuf) -> Result<PathBuf, AgentVmHttpC
         }
         Ok(_) => {}
     }
-    // Searchability (execute): `lstat` of a child name resolves through the dir,
-    // needing only its search bit. `NotFound` (the probe child is simply absent)
-    // confirms search works; `EACCES` denies it.
+    // Looking up a named child tests search permission. A missing child is fine
+    // because the lookup still reached the directory. Without this permission the
+    // broker could list metadata but fail to serve it.
     let probe = path.join(".writ-prewarm-cache-search-probe");
     match std::fs::symlink_metadata(&probe) {
         Ok(_) => Ok(path),
@@ -1819,10 +1593,8 @@ fn validate_nix_prewarm_cache_dir(path: PathBuf) -> Result<PathBuf, AgentVmHttpC
     }
 }
 
-/// Validate a configured flake materialize scratch directory: a non-empty
-/// absolute path. `materialize_flake_tree` creates it owner-only (0700) on
-/// first use and refuses a relative path (it runs git from `cwd=/`), so this
-/// only fails fast on a misconfigured path rather than creating anything.
+/// Require an absolute scratch directory because Git starts in `/`. The broker
+/// creates it with owner-only access at first use.
 fn validate_flake_materialize_scratch_dir(
     path: PathBuf,
 ) -> Result<PathBuf, AgentVmHttpConfigError> {
@@ -1936,9 +1708,7 @@ pub fn default_vm_http_work_root() -> Result<PathBuf, BaseDirError> {
     default_paths::VM_HTTP_WORK_ROOT.resolve()
 }
 
-/// `addr/prefix` in either family, faulted against `field`. Shape faults
-/// (host bits, prefix range) are reported under the field too, rather than
-/// as a bare [`AgentVmConfigError`], so the operator learns which key.
+/// Parse an IPv4 or IPv6 network and name the offending setting if parsing fails.
 fn parse_cidr_config<T: std::str::FromStr<Err = CidrParseError>>(
     field: &'static str,
     raw: &str,
@@ -1952,8 +1722,7 @@ fn parse_cidr_config<T: std::str::FromStr<Err = CidrParseError>>(
 }
 
 impl DaemonConfig {
-    /// Resolve [`Self::secret_store`] against the documented default: the file
-    /// backend at [`default_secret_store_path`].
+    /// Return the configured store or use files at [`default_secret_store_path`].
     pub fn secret_store_or_default(&self) -> Result<SecretStoreConfig, BaseDirError> {
         match self.secret_store.clone() {
             Some(configured) => Ok(configured),
@@ -1966,17 +1735,13 @@ impl DaemonConfig {
     }
 }
 
-/// Default base directory for the file secret store. Matches the
-/// `$XDG_DATA_HOME/writ/` location called out in `docs/design/broker.md`.
+/// Default directory for secrets stored in files.
 pub fn default_secret_store_path() -> Result<PathBuf, BaseDirError> {
     default_paths::SECRET_STORE.resolve()
 }
 
-/// Default root for per-run agent stdout/stderr logs. A sibling of the audit
-/// DB's directory rather than a child of the agent-VM work root: the streams
-/// outlive the run that produced them and are pointed at by audit rows, so
-/// they belong with writ's durable state and not with a subsystem's scratch
-/// space.
+/// Default location for saved agent output. Audit records refer to these logs even
+/// after the VM and its temporary files are gone.
 pub fn default_agent_run_log_root() -> Result<PathBuf, BaseDirError> {
     default_paths::AGENT_RUN_LOG_ROOT.resolve()
 }

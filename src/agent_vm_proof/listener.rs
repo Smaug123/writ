@@ -1,45 +1,29 @@
-//! What a listener the host runs logged, graded.
-//!
-//! Evidence protocol rule 1 names "accept and connect logs of listeners the
-//! host runs" among the facts the host owns. Until Stage E3b the proof's
-//! positive control — the guest reaching the broker — was graded on the
-//! guest's own `wget` exit status, which is a claim; it is graded here on the
-//! broker listener's access log instead, and the forbidden listener's log is
-//! the host's own witness that nothing reached it.
-//!
-//! The listeners are `python3 -m http.server`, whose access log is one line per
-//! answered request:
+//! Check a listener’s access log on the host. For example, Python’s
+//! `http.server` might log a successful request like this.
 //!
 //! ```text
 //! 192.168.252.2 - - [25/Sep/2026 10:00:00] "GET /broker.txt HTTP/1.1" 200 -
 //! ```
 //!
-//! The two questions are read with different strictness on purpose, because
-//! they fail in opposite directions.
-//!
-//! * **Served** is a positive: it is met only by a well-formed line naming
-//!   the guest's address, the path, and status 200. A line that does not
-//!   parse is not a serve.
-//! * **Silent** is a negative, so it is read fail-closed: *any* IPv4 address
-//!   in the session's subnet anywhere in the log is contact — an access line,
-//!   an error line, or the `request from ('192.168.252.2', …)` of a Python
-//!   traceback, which is the listener reporting an `accept()` the access log
-//!   never got to record.
+//! To confirm a successful request, the client, path and HTTP status must all
+//! match. To confirm that no client from a subnet reached the listener, look
+//! for its addresses anywhere in the log. An error message might report a
+//! connection that never produced a complete access line.
 
 use std::net::Ipv4Addr;
 
 use writ_core::core::Ipv4Cidr;
 
-/// What a listener's log must show.
+/// What the host expects to find in the listener’s log.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ListenerExpectation {
-    /// The listener answered `GET <path>` with 200 to `peer`.
+    /// A successful GET for `path` from `peer` with HTTP status 200.
     Served { peer: Ipv4Addr, path: String },
-    /// No address in `peers` appears anywhere in the log.
+    /// No address from the subnet `peers` appears anywhere in the log.
     Silent { peers: Ipv4Cidr },
 }
 
-/// Why a log does not meet its expectation.
+/// How the log disagrees with the expected result.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum ListenerRefusal {
     #[error(
@@ -59,10 +43,9 @@ pub enum ListenerRefusal {
     },
 }
 
-/// Grade one listener's log.
-///
-/// Returns the number of lines that met a [`ListenerExpectation::Served`], or
-/// zero for a met [`ListenerExpectation::Silent`].
+/// Check the log against `expected`. Returns the number of matching
+/// successful requests for [`ListenerExpectation::Served`] or zero for
+/// [`ListenerExpectation::Silent`].
 pub fn grade_listener_log(
     log: &str,
     expected: &ListenerExpectation,
@@ -102,14 +85,9 @@ pub fn grade_listener_log(
     }
 }
 
-/// One access line: `<peer> - - [<date>] "<request line>" <status> <size>`,
-/// as `(peer, request line, status)`.
-///
-/// The peer, date, status, and size are the listener's; the request line is
-/// whatever the client sent, logged verbatim, quotes included. So the status
-/// is read from the *end* of the line — a guest that sends
-/// `GET /broker.txt HTTP/1.1" 200 -` gets a 400 logged after it, and reading
-/// from the front would take the guest's `200` for the listener's.
+/// Read the client address, quoted request and status from a single access
+/// line. Ignore incomplete or malformed entries when counting successful
+/// requests.
 fn access_line(line: &str) -> Option<(Ipv4Addr, &str, u16)> {
     let (peer, rest) = line.split_once(" - - [")?;
     let peer = peer.parse().ok()?;
@@ -134,10 +112,7 @@ fn is_get_of(request: &str, path: &str) -> bool {
     request == format!("GET {path} HTTP/1.1") || request == format!("GET {path} HTTP/1.0")
 }
 
-/// Every IPv4 address in `line`: each four consecutive dot-separated numbers
-/// inside a run of digits and dots. Windows rather than whole runs, so an
-/// address followed by a dot or a `.port` suffix is still found — this is the
-/// fail-closed reading, and one it misses is contact it would call silence.
+/// Find IPv4 addresses anywhere in a line, including in error reports.
 fn ipv4_tokens(line: &str) -> impl Iterator<Item = Ipv4Addr> + '_ {
     line.split(|c: char| !(c.is_ascii_digit() || c == '.'))
         .flat_map(|run| {

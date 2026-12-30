@@ -234,8 +234,8 @@ fn run_agent_session_id_is_named_session_id_on_the_wire() {
     assert_eq!(back, msg);
 }
 
-/// A wire payload that omits `session_id` decodes as `None` —
-/// preserves backward compatibility with the slice-A1 wire shape.
+/// A request without `session_id` still decodes. The daemon checks later whether
+/// the run requires an existing session.
 #[test]
 fn run_agent_accepts_payload_without_session_id() {
     let value = serde_json::json!({
@@ -282,11 +282,7 @@ fn run_agent_roundtrips_with_workspace_field() {
     assert_eq!(back, msg);
 }
 
-/// A wire payload that omits `workspace` decodes as `None` —
-/// preserves backward compatibility with the pre-VM1 wire shape
-/// for `WorkspaceRead` callers (`bailiff plan submit` and `bailiff
-/// plan review`), and is the spelling `skip_serializing_if =
-/// "Option::is_none"` produces on encode.
+/// A host run can omit `workspace`. The decoder must preserve that absence.
 #[test]
 fn run_agent_accepts_payload_without_workspace_field() {
     let value = serde_json::json!({
@@ -303,13 +299,8 @@ fn run_agent_accepts_payload_without_workspace_field() {
     }
 }
 
-/// When the caller supplies `agent_kind` and `agent_model`, both
-/// fields appear on the wire under those exact names and
-/// round-trip byte-equal. The pair lets VM-mode `RunAgent` callers
-/// pick the model the broker pins onto the
-/// VM's `/v1/agent-runs/<id>/config` response — the host path
-/// ignores both fields, but the wire shape carries them
-/// regardless so a single decoder serves both modes.
+/// The guest needs both the requested agent and the model. Keep their wire names
+/// and values intact through a round trip.
 #[test]
 fn run_agent_roundtrips_with_agent_kind_and_model() {
     let msg = ClientMessage::RunAgent {
@@ -341,10 +332,8 @@ fn run_agent_roundtrips_with_agent_kind_and_model() {
     assert_eq!(back, msg);
 }
 
-/// A wire payload that omits `agent_kind` / `agent_model` decodes
-/// with both fields as `None` — preserves backward compatibility
-/// with the pre-VM2b wire shape (a host-path `WorkspaceRead`
-/// caller, e.g. `bailiff plan submit`, never supplies them).
+/// A host client such as `bailiff plan submit` can omit the agent kind and model.
+/// The decoder must leave both unset.
 #[test]
 fn run_agent_accepts_payload_without_agent_kind_or_model() {
     let value = serde_json::json!({
@@ -368,9 +357,8 @@ fn run_agent_accepts_payload_without_agent_kind_or_model() {
     }
 }
 
-/// `deny_unknown_fields` at the enum level catches a typo'd inner
-/// field name (e.g. `capability_set` from an earlier draft of the
-/// design doc) before it silently turns into "no capabilities".
+/// Reject a misspelling such as `capability_set` so the caller sees the error
+/// before a run starts with the wrong capabilities.
 #[test]
 fn run_agent_rejects_legacy_capability_set_field() {
     let value = serde_json::json!({
@@ -460,12 +448,38 @@ fn reject_staged_push_roundtrips() {
 
 #[test]
 fn approve_staged_push_roundtrips() {
-    let msg = ClientMessage::ApproveStagedPush {
+    let request_id = sample_request_id();
+    let code = ReviewCode::new(request_id, &[sample_object_id('c')]);
+    for (review, wire) in [
+        (
+            Review::Reviewed(code.clone()),
+            serde_json::json!({ "reviewed": code }),
+        ),
+        (Review::Skipped, serde_json::json!("skipped")),
+    ] {
+        let msg = ClientMessage::ApproveStagedPush {
+            request_id,
+            operator: "alice".into(),
+            review,
+        };
+        let json = serde_json::to_value(&msg).unwrap();
+        assert_eq!(json["review"], wire);
+        assert_eq!(serde_json::from_value::<ClientMessage>(json).unwrap(), msg);
+    }
+}
+
+/// A client must always say whether the operator reviewed the push. We never
+/// assume it.
+#[test]
+fn approving_without_mentioning_a_review_is_refused() {
+    let mut json = serde_json::to_value(ClientMessage::ApproveStagedPush {
         request_id: sample_request_id(),
         operator: "alice".into(),
-    };
-    let json = serde_json::to_string(&msg).unwrap();
-    assert_eq!(serde_json::from_str::<ClientMessage>(&json).unwrap(), msg);
+        review: Review::Skipped,
+    })
+    .unwrap();
+    json.as_object_mut().unwrap().remove("review").unwrap();
+    serde_json::from_value::<ClientMessage>(json).unwrap_err();
 }
 
 #[test]
@@ -528,8 +542,7 @@ fn reconcile_outcome_rejects_unknown_fields() {
     );
 }
 
-/// Swapping the outcome `kind` must yield a different variant on
-/// the other end — the discriminator is load-bearing.
+/// The `kind` field determines how to interpret the operator's answer.
 #[test]
 fn reconcile_outcome_discriminator_chooses_variant() {
     let applied = serde_json::json!({
@@ -876,6 +889,7 @@ fn staged_push_type_tags() {
     let approve: serde_json::Value = serde_json::to_value(ClientMessage::ApproveStagedPush {
         request_id: sample_request_id(),
         operator: "alice".into(),
+        review: Review::Skipped,
     })
     .unwrap();
     assert_eq!(approve["type"], "approve_staged_push");
@@ -1460,6 +1474,7 @@ fn client_message_variant_name(msg: &ClientMessage) -> &'static str {
         ClientMessage::ListAgentVms { .. } => "ListAgentVms",
         ClientMessage::ListStagedPushes { .. } => "ListStagedPushes",
         ClientMessage::ShowStagedPush { .. } => "ShowStagedPush",
+        ClientMessage::ShowStagedPushChanges { .. } => "ShowStagedPushChanges",
         ClientMessage::RejectStagedPush { .. } => "RejectStagedPush",
         ClientMessage::ApproveStagedPush { .. } => "ApproveStagedPush",
         ClientMessage::ReconcileStagedPush { .. } => "ReconcileStagedPush",
@@ -1471,7 +1486,7 @@ fn client_message_variant_name(msg: &ClientMessage) -> &'static str {
 /// Every variant of `ClientMessage` must appear in this list exactly once;
 /// [`sample_client_messages_cover_every_variant`] checks it against
 /// [`client_message_variant_name`]'s exhaustive `match`.
-const CLIENT_MESSAGE_VARIANT_COUNT: usize = 15;
+const CLIENT_MESSAGE_VARIANT_COUNT: usize = 16;
 
 /// One sample of every `ClientMessage` variant, for properties that must hold
 /// for each of them.
@@ -1525,6 +1540,9 @@ fn sample_client_messages() -> Vec<ClientMessage> {
         ClientMessage::ShowStagedPush {
             request_id: "12345678-1234-1234-1234-123456789012".parse().unwrap(),
         },
+        ClientMessage::ShowStagedPushChanges {
+            request_id: "12345678-1234-1234-1234-123456789012".parse().unwrap(),
+        },
         ClientMessage::RejectStagedPush {
             request_id: "12345678-1234-1234-1234-123456789012".parse().unwrap(),
             operator: "alice".into(),
@@ -1545,6 +1563,7 @@ fn sample_client_messages() -> Vec<ClientMessage> {
         ClientMessage::ApproveStagedPush {
             request_id: "12345678-1234-1234-1234-123456789012".parse().unwrap(),
             operator: "alice".into(),
+            review: Review::Skipped,
         },
         ClientMessage::ReconcileStagedPush {
             request_id: "12345678-1234-1234-1234-123456789012".parse().unwrap(),
@@ -1655,4 +1674,21 @@ fn every_provenance_verdict_roundtrips_under_a_distinct_tag() {
         .map(String::from)
         .collect::<std::collections::BTreeSet<_>>(),
     );
+}
+
+proptest! {
+    /// A patch arrives exactly as it was sent, even if it isn't valid UTF-8.
+    #[test]
+    fn staged_push_changes_keep_every_byte(log in prop::collection::vec(any::<u8>(), 0..64)) {
+        let request_id = "12345678-1234-1234-1234-123456789012".parse().unwrap();
+        let already_published = vec![sample_object_id('c')];
+        let msg = ServerMessage::StagedPushChanges {
+            request_id,
+            log,
+            code: ReviewCode::new(request_id, &already_published),
+            already_published,
+        };
+        let json = serde_json::to_string(&msg).unwrap();
+        prop_assert_eq!(serde_json::from_str::<ServerMessage>(&json).unwrap(), msg);
+    }
 }

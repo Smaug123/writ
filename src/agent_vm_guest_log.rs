@@ -1,72 +1,20 @@
-//! The host's read side of a locked guest's one-way record channel.
+//! Read the two messages that a locked guest writes at different points in
+//! startup.
 //!
-//! A locked workload is released with `container kill --signal USR1`, and the
-//! host may send that signal only once it has observed the guest initializer
-//! report a finished handoff. This module is that observation: it reads
-//! `container logs` under a byte cap and a deadline and says what the log
-//! reports. Stage E2 of `docs/plans/2026-09-01-ipv4-only-locked-v1.md`.
+//! Before the host releases the workload, [`GuestLogChannel`] waits for the
+//! initializer’s `security-ready` record. The initializer is the only writer
+//! at this point. The host requires one complete record with the expected ABI
+//! version. A failure, an unreadable log or a second record leaves the
+//! workload waiting for release or stopped.
 //!
-//! # Why a log and not an `exec`
+//! After release, [`GuestBootstrapChannel`] waits for the workspace setup
+//! result. The running workload can print any message at this point. Use this
+//! report for diagnostics only. A successful report must never grant
+//! authority.
 //!
-//! The guest is compromised from the moment the agent command starts, and
-//! layer 2 promises that the host creates no fresh privileged process inside
-//! a locked container after that point (`docs/design/ipv4-only-network-confinement.md`,
-//! "Enforcement layer 2"). `container logs` reads a stream the host already
-//! owns; `container exec` would be a new process with whatever authority the
-//! runtime grants it. The channel is therefore one-way: the guest writes a
-//! line, the host reads it, and the host's reply is a signal, not a command.
-//!
-//! # What the host will act on
-//!
-//! One line that is exactly a rendered [`GuestInitRecord`], naming the ABI
-//! this host implements. Everything else is refused:
-//!
-//! - A line carrying the record prefix that does not parse is
-//!   [`GuestLogScanError::Malformed`] rather than a line to skip. The prefix
-//!   is the initializer's, so a line wearing it that this host cannot read is
-//!   a disagreement about the handoff contract.
-//! - Two records are [`GuestLogScanError::Repeated`]. A correct initializer
-//!   emits one and then parks in `sigwait` or exits, so a second means
-//!   something else is writing to the channel.
-//! - An ABI this host does not implement is
-//!   [`SecurityReadyError::AbiVersion`], though Stage D already refused an
-//!   image whose *label* named one. The label is what the image claims; this
-//!   is what the running initializer announced. They compile from one file in
-//!   `crates/writ-guest-init`, which is what makes a disagreement between
-//!   them worth refusing rather than reconciling.
-//! - A log the host could not read whole — a flood past the cap, a wedged
-//!   `container logs`, a tool that exits non-zero — is
-//!   [`SecurityReadyError::Unread`]. A truncated log could be missing the
-//!   record that would have refused, so a partial read is not acted on.
-//!
-//! Each of these leaves the workload unreleased, and Stage E1's phases record
-//! how far the start got.
-//!
-//! # Bounds, and what they assume
-//!
-//! Neither reader follows the log; each reads it whole, under its own bounds,
-//! until it finds a record or runs out of time.
-//!
-//! [`GuestLogChannel`] reads the pre-release window, which has one writer —
-//! PID 1, before any repository-controlled code exists — so its bounds are
-//! sized for one short record and refuse a chatty log rather than
-//! accommodating it. [`GuestBootstrapChannel`] reads what the released
-//! workload reports, which is a different thing in every respect that
-//! matters: a log the workload is writing to, over the minutes a Nix warm can
-//! take, for an outcome that ends a wait and reaches an operator and carries
-//! no authority. Two types, so neither can perform the other's wait and
-//! neither set of bounds can be spent on the other's read.
-//!
-//! A record must *begin* its line, because accepting one embedded in a longer
-//! line would let a line's framing be chosen by whoever wrote it. That rests
-//! on `container logs` handing back the guest's stdio lines as the guest
-//! wrote them, which was measured rather than assumed: on Apple `container`
-//! 1.4.1 (macOS 25G72), a container whose command `printf`s one line yields
-//! exactly those bytes and a bare `\n` — no timestamp, no prefix, no carriage
-//! return — and the kernel's messages are on `--boot`, a stream the record
-//! never appears in. A runtime that did decorate lines would make a correct
-//! guest read as silent here and the start time out, which is the safe
-//! direction.
+//! Both readers use `container logs` so the host can check progress without
+//! starting another process inside the guest. Each reader has its own prefix,
+//! size limit and deadline.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -80,57 +28,28 @@ use crate::agent_vm_lifecycle::ProcessInvocation;
 use crate::agent_vm_locked_lifecycle::GuestFacts;
 use crate::agent_vm_probe::{BoundedProbe, ProbeRunFailure, run_bounded_probe};
 
-/// The most bytes of pre-release log the host will read.
-///
-/// Not a budget to spend: the window holds one record, so this is the point
-/// past which a pre-release log is anomalous and reading further is the wrong
-/// move. The headroom over a single record is for a runtime that decorates
-/// each line.
+/// Maximum log size the host accepts before release. It needs the entire log
+/// to check that only one record was written.
 pub const GUEST_LOG_MAX_BYTES: usize = 8 * 1024;
 
-/// How long one `container logs` invocation may take before it is killed.
-///
-/// Bounds the *tool*, not the wait: a wedged `container logs` must not consume
-/// the whole release deadline in one tick.
+/// Time allowed for one invocation of `container logs`.
 pub const GUEST_LOG_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long the host waits between reads.
-///
-/// Flat, with no backoff: the wait is short, the read is cheap, and the cost
-/// of noticing the record late is a guest parked in `sigwait` for longer than
-/// it needed to be.
+/// Delay between checks for the initializer’s record.
 pub const GUEST_LOG_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
-/// How long the host waits for the guest to publish its record before giving
-/// up and tearing the session down.
-///
-/// Sized for the VM boot that precedes the handoff, not for the handoff,
-/// which is a handful of `chown`s, sysctl writes and capability calls.
+/// Maximum wait for the initializer to report that the guest is ready for
+/// release.
 pub const GUEST_SECURITY_READY_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// The most bytes of post-release log the host will read.
-///
-/// Wider than the pre-release cap because the writer is different: everything
-/// the workspace bootstrap and the released command print to PID 1's stdout
-/// lands here, where the pre-release window holds one record from one trusted
-/// writer. The number is the cap the sentinel path already applies to a single
-/// guest read, so moving the outcome onto this channel does not widen what a
-/// hostile guest can make the host buffer. Exceeding it still refuses rather
-/// than reads a prefix.
+/// Maximum log size during workspace setup. After release the log may contain
+/// output from Nix as well as the record itself.
 pub const GUEST_BOOTSTRAP_LOG_MAX_BYTES: usize = 1024 * 1024;
 
-/// How long the host waits between reads of the post-release channel.
-///
-/// Flat, and slower than the pre-release interval: a workspace bootstrap that
-/// warms a devShell takes minutes, so noticing its outcome a second late costs
-/// nothing, while re-reading a megabyte-capped log four times a second for
-/// twenty minutes costs a host-side spawn each time.
+/// Delay between checks for the workspace setup result.
 pub const GUEST_BOOTSTRAP_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
-/// How long the host waits for the guest to report its bootstrap outcome.
-///
-/// The same twenty minutes the sentinel path allows, and for the same reason:
-/// the wait spans a Nix warm of a devShell that has not been substituted yet.
+/// Maximum wait for workspace setup, including preparing the Nix environment.
 pub const GUEST_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 
 // --- the pure scan ----------------------------------------------------------
@@ -143,19 +62,14 @@ pub enum GuestHandoffReport {
     /// `security-ready`: the handoff completed, every capability is gone, and
     /// the release wait is armed.
     Ready(GuestFacts),
-    /// `handoff-failed`: a step failed and the workload was never started.
-    /// Names the step's index in the handoff plan and the initializer's own
-    /// bounded reason.
+    /// The initializer reported a failure before releasing the workload.
     Failed {
         step_index: usize,
         message: BoundedMessage,
     },
 }
 
-/// Why a log does not say one thing.
-///
-/// Generic over the parse error because the channel carries two vocabularies
-/// with two parsers, while the *shape* of the refusal is the same for both.
+/// A matching line was invalid or more than one record appeared.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum GuestLogScanError<E: std::error::Error> {
     /// A line carries the record prefix but is not a record this host reads.
@@ -166,18 +80,8 @@ pub enum GuestLogScanError<E: std::error::Error> {
     Repeated { count: usize },
 }
 
-/// The at-most-one record carrying `prefix`, parsed by `parse`.
-///
-/// Shared by both vocabularies, and the whole of what they have in common.
-/// One trailing carriage return per line is dropped first: whether the
-/// container's stdout is a pipe or a terminal is the runtime's business rather
-/// than a fact about the record, and a stripped `\r` cannot turn one record
-/// into another. A record must *begin* its line — see the module docs for the
-/// measurement behind that.
-///
-/// Lines are parsed as they are found, so the first thing wrong with a log in
-/// reading order is the thing reported: a malformed line before a second
-/// record is a malformed line, not a count.
+/// Parse lines beginning with `prefix`. Ignore unrelated lines, tolerate a
+/// trailing carriage return and reject duplicate or malformed records.
 fn sole_record<T, E: std::error::Error>(
     text: &str,
     prefix: &str,
@@ -203,13 +107,9 @@ fn sole_record<T, E: std::error::Error>(
     Ok(found)
 }
 
-/// Read a chunk of `container logs` output as the initializer's report.
-///
-/// Lines without [`RECORD_PREFIX`] are not the initializer's and are skipped;
-/// lines with it are records or errors, never noise. One trailing carriage
-/// return per line is dropped first: whether the container's stdout is a pipe
-/// or a terminal is the runtime's business rather than a fact about the
-/// record, and a stripped `\r` cannot turn one record into another.
+/// Read the initializer’s record from `container logs`. Lines must start with
+/// the record prefix. Unrelated lines are ignored. An invalid record or more
+/// than one matching record is an error.
 pub fn scan_guest_log(
     text: &str,
 ) -> Result<GuestHandoffReport, GuestLogScanError<RecordParseError>> {
@@ -231,42 +131,24 @@ pub fn scan_guest_log(
 
 // --- the post-release vocabulary --------------------------------------------
 
-/// The prefix a workspace-bootstrap record carries.
-///
-/// Deliberately **not** [`RECORD_PREFIX`]. The two vocabularies share a
-/// channel and nothing else: the initializer's record is published before any
-/// repository-controlled code exists and gates the release, while a bootstrap
-/// record is printed *after* release by code running as the same UID as PID 1,
-/// which can print whatever it likes.
-///
-/// Separate prefixes make that separation structural rather than a rule
-/// someone remembers. A workload printing a `security-ready` line is not
-/// making a claim the bootstrap reader will look at, and a bootstrap record
-/// appearing in the pre-release window is not something the release gate will
-/// look at either — neither reader can see the other's vocabulary at all.
+/// Prefix for a message about workspace setup. The host uses a separate
+/// prefix for the initializer’s pre-release message so neither reader
+/// mistakes one for the other.
 pub const BOOTSTRAP_RECORD_PREFIX: &str = "writ-agent-vm-bootstrap";
 
-/// The most bytes a rendered bootstrap record may occupy.
-///
-/// The reason is bounded by `BoundedMessage`, exactly as the guest's failure
-/// file is today, so migrating to this channel does not widen what an operator
-/// can be made to read.
+/// Maximum length of a workspace setup record in bytes.
 pub const BOOTSTRAP_RECORD_MAX_BYTES: usize = 512;
 
 const BOOTSTRAP_TAG_OK: &str = "ok";
 const BOOTSTRAP_TAG_FAILED: &str = "failed";
 
-/// What the guest's bootstrap said about itself.
-///
-/// Untrusted by construction. It ends a wait, it is reported to an operator,
-/// and it carries no authority: a forged success harms only the agent that
-/// forged it.
+/// What the guest says happened during workspace setup. Treat this as an
+/// untrusted diagnostic because the running workload can write to the log.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum GuestBootstrapRecord {
-    /// The workspace bootstrap and the egress gate both passed, and the guest
-    /// command is running.
+    /// The guest reports that setup and connectivity checks passed.
     Ok,
-    /// Something before the guest command failed, with a bounded reason.
+    /// The guest reports a failure and gives a short explanation.
     Failed { message: BoundedMessage },
 }
 
@@ -338,11 +220,8 @@ pub enum GuestBootstrapReport {
     Finished(GuestBootstrapRecord),
 }
 
-/// Read a chunk of `container logs` output as the guest's bootstrap outcome.
-///
-/// Sees only [`BOOTSTRAP_RECORD_PREFIX`] lines, so an initializer record —
-/// including one a released workload printed itself — is not a bootstrap
-/// outcome and is skipped like any other output.
+/// Find the workspace setup result in the guest log. Ignore unrelated lines
+/// and reject invalid or repeated records.
 pub fn scan_bootstrap_log(
     text: &str,
 ) -> Result<GuestBootstrapReport, GuestLogScanError<BootstrapRecordParseError>> {
@@ -356,10 +235,7 @@ pub fn scan_bootstrap_log(
 
 // --- the bounded reader -----------------------------------------------------
 
-/// Why a bounded wait for a record ended with nothing to act on.
-///
-/// Generic over the parse error for the same reason [`GuestLogScanError`] is:
-/// the two vocabularies are refused differently, the wait around them is not.
+/// Why the host stopped waiting without a usable record.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum ChannelWaitError<E: std::error::Error> {
     /// The log could not be read whole. A truncated log could be missing what
@@ -374,12 +250,7 @@ pub enum ChannelWaitError<E: std::error::Error> {
     Silent { timeout: Duration },
 }
 
-/// One bounded wait on a guest's log: the command, and every bound on it.
-///
-/// Holds no state and no handle — reading is running a command — and knows
-/// nothing about either vocabulary. Each channel below is this plus a scan,
-/// which is what keeps the two waits from drifting apart while their bounds
-/// and their standing stay different.
+/// The command, polling interval and deadline for one kind of record.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ChannelWait {
     probe: BoundedProbe,
@@ -388,12 +259,8 @@ struct ChannelWait {
 }
 
 impl ChannelWait {
-    /// Plain `container logs <vm>`, with neither `-n` nor `--boot`. `-n` would
-    /// keep the *last* n lines, which is the wrong end: a guest that flooded
-    /// the log could push the record out of the window and be read as silent,
-    /// where reading it all and refusing the overrun fails closed instead.
-    /// `--boot` is the VM's boot log, a different stream that neither writer
-    /// on this channel uses.
+    // Read the complete log each time. A limit on the number of lines could
+    // hide an earlier record and prevent detection of duplicates.
     fn reading(
         container_tool: &Path,
         vm_name: &str,
@@ -415,20 +282,9 @@ impl ChannelWait {
         }
     }
 
-    /// Read the log until `scan` reports a record, or the wait runs out.
-    ///
-    /// `scan` answers `Ok(None)` for a log that has not spoken yet, so what
-    /// counts as "yet" stays with the vocabulary; everything else here is the
-    /// bound.
-    ///
-    /// `overall_timeout` bounds the whole wait: both the read and the sleep
-    /// between reads ([`Self::next_poll_sleep`]) run under whichever is
-    /// shorter, their own bound or what is left, so neither can outlast the
-    /// wait by outliving the clock check that follows it. A read the *budget*
-    /// cut short reports [`ChannelWaitError::Silent`] rather than a tool
-    /// timeout: with no time left the host cannot tell a wedged `container
-    /// logs` from a guest that had not spoken yet, so it makes the claim that
-    /// holds either way.
+    /// Poll until `scan` finds a record or the deadline expires. The deadline
+    /// includes the time spent running commands and sleeping between
+    /// attempts.
     async fn await_record<T, E: std::error::Error>(
         &self,
         what: &'static str,
@@ -442,6 +298,8 @@ impl ChannelWait {
             }
             let budget_is_the_bound = remaining <= self.probe.timeout;
             let probe = BoundedProbe {
+                // When the overall deadline cuts a read short, we only know
+                // that no record was received in time.
                 timeout: remaining.min(self.probe.timeout),
                 ..self.probe.clone()
             };
@@ -459,17 +317,7 @@ impl ChannelWait {
         }
     }
 
-    /// How long to wait before the next read, `elapsed` into the wait.
-    ///
-    /// Capped by what is left as well as by the poll interval, so the wait is
-    /// bounded by `overall_timeout` rather than by it plus one interval. A
-    /// zero result sleeps for no time and the check at the top of the loop is
-    /// the one that ends the wait.
-    ///
-    /// Separated out because it is the whole of that bound and it is pure:
-    /// a property can hold it over every combination of interval, budget and
-    /// elapsed time, where a test that drove the loop and timed it would be
-    /// measuring process spawn latency.
+    /// Wait at most one polling interval, or less if the deadline is closer.
     fn next_poll_sleep(&self, elapsed: Duration) -> Duration {
         self.poll_interval
             .min(self.overall_timeout.saturating_sub(elapsed))
@@ -482,11 +330,7 @@ impl ChannelWait {
     }
 }
 
-/// Why the host will not release this guest.
-///
-/// Every variant leaves the workload unreleased, and none is worth reading
-/// again for: a log that said two things has said them, and a guest that
-/// announced an ABI this host does not implement will announce it again.
+/// Why the host couldn’t confirm that it was safe to release the workload.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum SecurityReadyError {
     /// The log could not be read whole.
@@ -562,13 +406,9 @@ impl GuestLogChannel {
         self
     }
 
-    /// Wait for the guest to publish a `security-ready` record it is this
-    /// host's business to act on.
-    ///
-    /// The only `Ok` is a record that parses, stands alone, and names the ABI
-    /// this host implements: the precondition Stage E1's
-    /// `FinalFirewallInstalled::guest_security_locked` takes, and it takes
-    /// these [`GuestFacts`].
+    /// Wait until the initializer reports a successful handoff using the
+    /// expected ABI. Fail if the log can’t be read in full, contains
+    /// conflicting records or reports a failed handoff.
     pub async fn await_security_ready(&self) -> Result<GuestFacts, SecurityReadyError> {
         let report = self
             .0
@@ -606,15 +446,9 @@ impl GuestLogChannel {
     }
 }
 
-/// The same guest's post-release channel, under bounds of its own.
-///
-/// A separate type rather than a second method on [`GuestLogChannel`] because
-/// the two waits have nothing in common but the command they run. This one
-/// reads a log that repository-controlled code is writing to, for an outcome
-/// that carries no authority, over the minutes a Nix warm can take; that one
-/// reads a log with a single trusted writer, for the fact that gates the
-/// release, over a VM boot. Neither type can perform the other's wait, so
-/// neither set of bounds can be spent on the other's read.
+/// Read the guest’s workspace setup report after release. This wait can take
+/// longer than the initializer check because it includes preparing the Nix
+/// environment.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GuestBootstrapChannel(ChannelWait);
 
@@ -648,17 +482,12 @@ impl GuestBootstrapChannel {
         self
     }
 
-    /// Wait for the guest to report how its bootstrap went.
+    /// Wait for the guest’s account of workspace setup. Both success and
+    /// failure reports are returned as `Ok`. An `Err` means the host couldn’t
+    /// obtain a usable report.
     ///
-    /// Both outcomes are `Ok`: this is a report, not a verdict. A failure is
-    /// the guest saying what went wrong — the host's own conclusions about a
-    /// bootstrap that failed are the caller's to draw — while the errors here
-    /// are the host being unable to read the channel at all.
-    ///
-    /// Nothing that carries authority may key off the success. The workload
-    /// runs as the same UID as PID 1 by this point and can print whatever it
-    /// likes, so a forged `ok` ends this wait and reaches an operator, and
-    /// that is the whole of what it can do.
+    /// The workload can write to this log. Never grant access on the strength
+    /// of its report.
     pub async fn await_bootstrap(
         &self,
     ) -> Result<GuestBootstrapRecord, ChannelWaitError<BootstrapRecordParseError>> {

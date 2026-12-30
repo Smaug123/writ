@@ -1,19 +1,10 @@
-//! The unprivileged grader `scripts/prove-*.sh` shells to.
+//! Check the observations collected by `scripts/prove-*.sh`. The privileged
+//! helper reads the firewall counters and this program interprets them
+//! without root privileges.
 //!
-//! The proof harness is shell, and the facts it grades on are typed documents
-//! the privileged helper prints. Rather than teach shell to read them — which
-//! is the `awk` this replaces — the harness hands both readings here and is
-//! told what they mean.
-//!
-//! Deliberately **unprivileged**, and deliberately not part of the helper: the
-//! helper runs under `sudo` and its job is to read PF, while this decides what
-//! a reading means. A grader that ran as root would be a second privileged
-//! surface for no reason, and one built into the helper would let a proof's
-//! expectations be argued with the thing being measured.
-//!
-//! The harness never reads the guest's answers itself: it captures them into
-//! a directory, and `guest-report` is the one reader, holding each as a claim
-//! that can withdraw the verdict and never reach one.
+//! Only observations made by the host can establish that a check passed. A
+//! guest report can make that result inconclusive, for example when the guest
+//! reports a different outcome from the one the host observed.
 
 use std::io::Read as _;
 use std::net::Ipv4Addr;
@@ -27,7 +18,10 @@ use writ::agent_vm_proof::{DeniedFamily, DenyExpectation, grade_deny_window};
 use writ_core::core::Ipv4Cidr;
 
 #[derive(Parser)]
-#[command(name = "writ-agent-vm-proof", about = "writ agent VM proof grading")]
+#[command(
+    name = "writ-agent-vm-proof",
+    about = "Check evidence of agent VM isolation"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -35,23 +29,21 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Grade what one session anchor's interface-scoped denies of one family
-    /// counted between two readings, against what the profile under test
-    /// requires. Prints the reading on success; names what it measured, and
-    /// why that is not enough, on failure.
+    /// Compare two readings of a session’s firewall counters.
+    ///
+    /// Choose an address family and say whether the number of packets blocked
+    /// must stay the same or increase by a minimum amount.
     DenyWindow(DenyWindowArgs),
-    /// Grade what a listener the host runs logged: that it served a path to
-    /// one peer, or that no peer in a subnet reached it at all.
+    /// Check whether the host listener served one client or logged no
+    /// requests from a subnet.
     ListenerLog(ListenerLogArgs),
-    /// Print the guest's address on a network, from `container inspect` JSON
-    /// on stdin: the address the container runtime allocated, which the host
-    /// holds, rather than the one the guest says it has.
+    /// Read the guest’s IPv4 address from container inspect JSON on stdin.
     GuestAddress(GuestAddressArgs),
-    /// Print every answer the guest gave as an untrusted appendix, and apply
-    /// them as doubts to the verdict of the host-graded legs. The harness
-    /// calls this only once every host-graded leg has passed, so the verdict
-    /// it brings is `Proven`, and this exits non-zero if any answer withdraws
-    /// it.
+    /// Check the guest’s answers after all host checks have passed.
+    ///
+    /// Print each answer for diagnosis. An unexpected answer makes the result
+    /// inconclusive and causes a nonzero exit. Guest answers alone cannot
+    /// establish success.
     GuestReport(GuestReportArgs),
 }
 
@@ -60,12 +52,14 @@ struct ListenerLogArgs {
     /// The listener's access log.
     #[arg(long)]
     log: PathBuf,
-    /// The listener must have answered `GET <path>` with 200 to this peer.
+    /// Require a successful HTTP GET from this address for the path given by
+    /// --path.
     #[arg(long, requires = "path", conflicts_with = "silent_to")]
     served_to: Option<Ipv4Addr>,
+    /// Request path to match in the listener’s log.
     #[arg(long, requires = "served_to")]
     path: Option<String>,
-    /// No address in this subnet may appear anywhere in the log.
+    /// Fail if any client from this subnet appears in the log.
     #[arg(
         long,
         conflicts_with = "served_to",
@@ -76,23 +70,22 @@ struct ListenerLogArgs {
 
 #[derive(Args)]
 struct GuestAddressArgs {
-    /// The container network whose attachment to read.
+    /// Network on which to look up the guest’s address.
     #[arg(long)]
     network: String,
 }
 
 #[derive(Args)]
 struct GuestReportArgs {
-    /// The directory `guest_report` captured into: one `<slot>.txt` per
-    /// question.
+    /// Directory of guest answers, one text file per question.
     #[arg(long)]
     dir: PathBuf,
-    /// A slot whose doubt the harness has already accounted for — the broker
-    /// fetch, when the positive control was waived. It still withdraws the
-    /// verdict; naming it only makes this exit 3 rather than 1 when it is the
-    /// *only* answer that does, so the harness can tell the waiver it asked
-    /// for from a guest answer it did not expect. Not 2, which is clap's exit
-    /// for a usage error — a misspelt slot, which grades nothing.
+    /// Mark a question the test harness has already waived. Repeat for each
+    /// question.
+    ///
+    /// The result is still inconclusive. If all unexpected answers are
+    /// waived, exit with status 3. An unwaived failure gives status 1 and
+    /// invalid arguments give status 2.
     #[arg(long, value_parser = parse_slot)]
     waived: Vec<GuestSlot>,
 }
@@ -103,18 +96,19 @@ fn parse_slot(name: &str) -> Result<GuestSlot, String> {
 
 #[derive(Args)]
 struct DenyWindowArgs {
-    /// The `counters` document read before the window.
+    /// Counter report from before the test.
     #[arg(long)]
     before: PathBuf,
-    /// The `counters` document read after it.
+    /// Counter report from after the test.
     #[arg(long)]
     after: PathBuf,
+    /// Address family whose blocked packets to count.
     #[arg(long, value_enum)]
     family: Family,
-    /// The counter must have risen by at least this many packets.
+    /// Minimum number of additional packets the firewall must have blocked.
     #[arg(long, conflicts_with = "unmoved", required_unless_present = "unmoved")]
     rose_by_at_least: Option<u64>,
-    /// The counter must not have moved at all.
+    /// Require the number of blocked packets to stay the same.
     #[arg(long, conflicts_with = "rose_by_at_least")]
     unmoved: bool,
 }

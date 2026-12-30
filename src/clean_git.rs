@@ -1,13 +1,8 @@
-//! Run Git subprocesses with a hardened, host-controlled environment.
+//! Run Git commands on the host for guest clones and staged pushes.
 //!
-//! Several host-side flows (VM clone bundle creation, the upcoming VM push
-//! replay engine) shell out to `git` against untrusted inputs. Each of those
-//! flows independently needs the same defensive setup: strip the parent
-//! environment, deny system/user/repo-local config discovery, run from a
-//! known cwd, kill the process group on timeout, and observe the child's
-//! exit without a race against signal delivery. This module is the small
-//! shared core; callers wrap it with their own step-tagged error types and
-//! plan/validation layers.
+//! The broker chooses the executable and supplies the command’s environment
+//! explicitly. Callers set a timeout and choose whether to capture stdout. The
+//! process supervisor limits output and cleans up the child’s process group.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -18,28 +13,19 @@ use tokio::process::Command;
 
 use crate::process_supervisor::{self, StderrMode, StdoutMode, SupervisedOutcome, SupervisorError};
 
-/// Environment variables prepended to every clean-Git invocation.
-///
-/// Re-exported from [`writ_core::git_env`], which is the single definition for
-/// the whole workspace and documents what each variable denies. Kept as a
-/// `clean_git` name because several call sites import it from here.
+/// Git settings shared by host commands. See `writ_core::git_env` for the purpose
+/// of each variable.
 pub(crate) use writ_core::git_env::CLEAN_GIT_CONFIG_ENV;
 // Git discovers repository-local config by walking up from cwd. Running from
 // root prevents a broker-local `.git/config` from rewriting a pinned HTTPS URL.
 pub(crate) const CLEAN_GIT_CURRENT_DIR: &str = "/";
 
-/// Stdout byte cap for clean-Git commands whose output is a single short line —
-/// `cat-file -t` (a type word), `rev-parse` (one object id), or
-/// `rev-parse --is-shallow-repository` (`true`/`false`). Real output is at most
-/// ~65 bytes; 4 KiB leaves generous headroom while still bounding a
-/// malfunctioning or hostile `git` that streams unbounded stdout on one of
-/// these plumbing commands. Commands with genuinely variable-size output (a
-/// `rev-list` walk over an untrusted bundle) pass their own, larger cap.
+/// Output limit for single-line answers such as a commit ID or the type of an
+/// object. Commands such as `rev-list` need a separate limit for longer output.
 pub(crate) const SMALL_STDOUT_CAP: usize = 4 * 1024;
 
-/// A fully-specified Git invocation: resolved program, argv, env, and the
-/// names of any secret env variables the runtime should populate from a
-/// caller-supplied secret value.
+/// A Git command with its arguments, environment and names of any variables that
+/// will carry credentials when it runs.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct CleanGitInvocation {
     program: PathBuf,
@@ -54,6 +40,7 @@ pub(crate) struct CleanGitEnv {
     value: String,
 }
 
+/// Why a Git command could not start, complete or return its output.
 #[derive(Debug, thiserror::Error)]
 pub enum CleanGitError {
     #[error(
@@ -195,13 +182,8 @@ pub(crate) fn clean_git_config_env() -> Vec<CleanGitEnv> {
         .collect()
 }
 
-/// Run a Git invocation under the clean environment, discarding stdout.
-///
-/// `secret` is the value to bind to each name in `invocation.required_secret_env()`.
-/// It is an invariant violation if the invocation declares secret env vars but
-/// no secret is supplied. Supplying a secret for an invocation with no declared
-/// secret env vars is silently a no-op so callers can share a credential cache
-/// across heterogeneous invocations.
+/// Run Git and discard stdout. Supply `secret` if the command declares any secret
+/// variables. Commands without those variables ignore it.
 pub(crate) async fn run_clean_git(
     invocation: &CleanGitInvocation,
     timeout: Duration,
@@ -212,20 +194,9 @@ pub(crate) async fn run_clean_git(
         .map(|_| ())
 }
 
-/// Run a Git invocation under the clean environment and return the bytes
-/// the child wrote to stdout.
-///
-/// Same hardening as [`run_clean_git`]; the only difference is the stdout
-/// disposition. Use this when the result of the command is encoded in the
-/// child's stdout (e.g. `cat-file -t` returns the object's type), not just
-/// in the exit code.
-///
-/// `stdout_byte_cap` bounds the captured output: a child that writes more is
-/// killed (process group SIGKILLed) and the call fails with
-/// [`CleanGitError::StdoutCapExceeded`] rather than letting the host buffer
-/// unbounded bytes. Every caller must state its bound — [`SMALL_STDOUT_CAP`]
-/// for single-line plumbing commands, a larger explicit cap for commands whose
-/// output size is driven by untrusted input.
+/// Run Git and return stdout as bytes. Output beyond `stdout_byte_cap` stops the
+/// process group and returns [`CleanGitError::StdoutCapExceeded`]. Use
+/// [`SMALL_STDOUT_CAP`] for single-line answers.
 pub(crate) async fn run_clean_git_capture_stdout(
     invocation: &CleanGitInvocation,
     timeout: Duration,
@@ -311,26 +282,14 @@ async fn run_clean_git_inner(
     }
 }
 
-/// Turn captured stderr bytes into a bounded, secret-free diagnostic string.
-///
-/// The bytes are a *line-aligned* tail-capped capture from the supervisor: on
-/// truncation the partial leading line is dropped, so every retained line is
-/// complete. Truncation can therefore strand a full trailing *segment* of the
-/// secret (a complete retained line) but never a mid-line fragment. We redact
-/// the whole secret **and each of its newline-delimited segments**, so the
-/// redaction is complete without assuming the secret is single-line — for the
-/// real credential (a newline-free git token) the only segment is the token
-/// itself, so this is exactly a token redaction; for any multi-line secret a
-/// retained complete segment is still removed.
-///
-/// Redacting the token is defence in depth (git's HTTPS transport takes it via
-/// the askpass helper and does not normally echo it, but a future flow or a
-/// helper that logs a credentialed URL must never leak it). We lossily decode,
-/// redact, and trim; an empty capture becomes a stable placeholder so the error
-/// `Display` stays readable.
+/// Prepare Git’s stderr for display. Replace the supplied secret with
+/// `<redacted>`, trim whitespace and use a placeholder for empty output.
 fn sanitize_git_stderr(stderr: &[u8], secret: Option<&str>) -> String {
     let mut text = String::from_utf8_lossy(stderr).into_owned();
     if let Some(secret) = secret {
+        // The supervisor retains complete lines from the end of stderr. For a
+        // multiline secret this may leave only the last lines, so redact every
+        // nonempty line as well as the whole value.
         for fragment in std::iter::once(secret).chain(secret.split('\n')) {
             if !fragment.is_empty() {
                 text = text.replace(fragment, "<redacted>");
@@ -345,12 +304,7 @@ fn sanitize_git_stderr(stderr: &[u8], secret: Option<&str>) -> String {
     }
 }
 
-/// Resolve `git` to a canonical executable path with the Git-specific
-/// `git_program` field label, delegating to the shared supervisor resolver.
-///
-/// Kept as a `clean_git`-named wrapper because several call sites already
-/// import `clean_git::resolve_program_for_clean_env`; behaviour and error
-/// shape are unchanged.
+/// Resolve the Git executable before clearing the command’s environment.
 pub(crate) async fn resolve_program_for_clean_env(
     program: &Path,
 ) -> Result<PathBuf, CleanGitError> {

@@ -138,3 +138,31 @@ async fn wait_for_agent_run_outcome_returns_timeout_when_row_never_appears() {
         other => panic!("expected Timeout, got {other:?}"),
     }
 }
+
+/// The wait lasts until the guest reports a result or somebody closes the
+/// session.
+#[tokio::test(start_paused = true)]
+async fn wait_for_agent_run_end_returns_once_the_run_has_ended() {
+    let poll = Duration::from_secs(600);
+    for (finish, close) in [(true, false), (false, true), (true, true)] {
+        let audit = AuditLog::open_in_memory().unwrap();
+        let run_id = AgentRunId::new();
+        let outcome = seed_synthetic_outcome(&audit, run_id);
+        let session_id = audit.get_agent_run(run_id).unwrap().unwrap().session_id;
+
+        let wait = wait_for_agent_run_end(&audit, session_id, run_id, poll);
+        tokio::pin!(wait);
+        // The test uses a fake clock, so this waits for a simulated week.
+        tokio::time::timeout(Duration::from_secs(7 * 24 * 3600), &mut wait)
+            .await
+            .expect_err("the run is still going");
+
+        if finish {
+            audit.record_agent_run_outcome(&outcome).unwrap();
+        }
+        if close {
+            audit.close_session(session_id, UnixMillis::now()).unwrap();
+        }
+        wait.await.unwrap();
+    }
+}

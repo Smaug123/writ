@@ -1,12 +1,8 @@
-//! Tests for `/v1/agent-runs/{run_id}`.
+//! Check the JSON returned by `/v1/agent-runs/{run_id}`.
 //!
-//! The load-bearing one is [`the_response_carries_every_audit_field_and_no_others`]:
-//! this resource exists *because* fields were unreachable, so the defect
-//! it must prevent is a field silently going missing again. An
-//! example-per-field test only covers the fields someone thought of, so
-//! the property asserts the exact key set rather than a subset, and
-//! generates each value independently so a transposition (stdout for
-//! stderr, requested_at for completed_at) cannot pass by coincidence.
+//! Compare the complete set of keys so a missing field fails the test. Generate
+//! each value independently so a mix-up such as returning stdout for stderr is
+//! visible.
 
 use super::*;
 use crate::agent_run::AgentRunOutcome;

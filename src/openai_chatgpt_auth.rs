@@ -1,56 +1,12 @@
-//! ChatGPT-login OAuth bundle handling for the OpenAI proxy.
+//! Manage the ChatGPT login used by the OpenAI proxy. The broker reads a Codex
+//! `auth.json` bundle from its secret store and shares one
+//! [`ChatgptOauthAuthority`] across sessions.
 //!
-//! The broker holds a single ChatGPT auth bundle (the contents of a
-//! codex `auth.json`) in the secret store. On each upstream request, the
-//! [`ChatgptOauthAuthority`] consults the in-memory copy, refreshes the
-//! `access_token` against `https://auth.openai.com/oauth/token` when it
-//! is close to expiry, and yields the headers that the OpenAI Responses
-//! API expects (`Authorization: Bearer …`, `ChatGPT-Account-ID: …`, and
-//! conditionally `X-OpenAI-Fedramp: true`).
-//!
-//! Persistence model:
-//!
-//! * The bundle is the raw JSON blob written by `codex login` (a
-//!   `tokens` object plus `last_refresh`). We treat it as opaque enough
-//!   that the broker can hand back the same bytes after a successful
-//!   refresh.
-//! * On a *permanent* refresh failure (`refresh_token_expired`,
-//!   `refresh_token_reused`, or `refresh_token_invalidated`) the
-//!   authority deletes the secret-store entry and surfaces
-//!   `chatgpt_oauth_login_required` so the operator gets a clear signal.
-//! * On a *transient* refresh failure (network error, 5xx) the cache is
-//!   left intact and the request fails with
-//!   `chatgpt_oauth_refresh_transient`.
-//! * When a refresh *succeeds* upstream but the durable write back to the
-//!   secret store fails, the cache keeps the freshly rotated tokens (the
-//!   old refresh token is now spent, so reverting would strand the
-//!   session). The refreshing request surfaces the `SecretStore` error,
-//!   but the cache is flagged as ahead of durable storage and later
-//!   requests keep serving the valid cached token while retrying the
-//!   write until it lands. See [`ChatgptOauthAuthority::current_headers`]
-//!   for the full envelope.
-//! * Out-of-band changes are honored: each call re-reads the store and
-//!   reconciles the shared cache, so an operator rotating (`writ secret
-//!   put`) or revoking (delete) the credential takes effect without a
-//!   daemon restart, and every durable write is guarded so it will not
-//!   clobber or resurrect such a change. That guard is optimistic, not a
-//!   true atomic compare-and-set (the [`SecretStore`] abstraction has
-//!   none, and the keyring backend could not provide one): a change
-//!   landing in the sub-instruction window between the guard's read and
-//!   its write can still be lost, but that window does not span the
-//!   refresh network round-trip.
-//!
-//! Concurrency: a single [`tokio::sync::Mutex`] serialises all access to
-//! the cached bundle. That makes refreshes single-shot — concurrent
-//! requests queue behind the lock and observe the freshly refreshed
-//! token rather than each launching their own refresh. For this to hold
-//! across *sessions*, one [`ChatgptOauthAuthority`] is shared broker-wide
-//! (built once, stored on `BrokerState`, handed to every VM session's
-//! OpenAI proxy) rather than reconstructed per session: otherwise
-//! concurrent sessions would each refresh the same rotation-invalidated
-//! token and all but one would hit `refresh_token_reused`, and a token
-//! cached (or left pending-persist) by one session would be lost when it
-//! ends.
+//! Call [`ChatgptOauthAuthority::current_headers`] for each upstream request. It
+//! picks up a replacement or deleted login, refreshes a token close to expiry and
+//! returns the account details to send with the request. A sign-in error requires
+//! the operator to supply a new login. A temporary refresh failure leaves the
+//! existing bundle intact.
 
 use std::sync::Arc;
 
@@ -66,19 +22,12 @@ pub const CHATGPT_OAUTH_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 /// Production refresh-token endpoint.
 pub const CHATGPT_OAUTH_REFRESH_URL: &str = "https://auth.openai.com/oauth/token";
 
-/// Refresh `access_token` if it would expire within this many seconds.
-/// Matches codex's "imminently expiring" notion with a small safety
-/// margin so a request that wins the lock right before expiry doesn't
-/// race the upstream clock.
+/// Refresh the access token when it has this many seconds or less left.
 pub const CHATGPT_OAUTH_REFRESH_LEEWAY_SECONDS: i64 = 60;
 
-/// Mirror of codex's `AuthDotJson`. Field names match the on-disk JSON
-/// codex itself produces so that the same blob round-trips cleanly.
-///
-/// `Debug` is hand-rolled to redact `openai_api_key` and to delegate to
-/// `ChatgptTokens`'s own redacting `Debug`: a stray `{bundle:?}` (or a
-/// debug print of the enclosing `ChatgptOauthState::Loaded`) would
-/// otherwise spray live credentials into logs.
+/// Login data in the format Codex writes to `auth.json`. Debug output hides the API
+/// key and token strings. The serialised JSON contains the credentials and belongs
+/// in the secret store.
 #[derive(Clone, Default, Eq, PartialEq, Deserialize, Serialize)]
 pub struct ChatgptAuthBundle {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -89,8 +38,10 @@ pub struct ChatgptAuthBundle {
         skip_serializing_if = "Option::is_none"
     )]
     pub openai_api_key: Option<String>,
+    /// Credentials from a ChatGPT login. Required when using the OAuth proxy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens: Option<ChatgptTokens>,
+    /// Time of the last refresh, recorded in RFC 3339 format.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_refresh: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -112,18 +63,16 @@ impl std::fmt::Debug for ChatgptAuthBundle {
     }
 }
 
-/// Mirror of codex's `TokenData`.
-///
-/// `Debug` is hand-rolled to redact the three credential strings: a
-/// stray `{tokens:?}` would otherwise dump live tokens.
+/// Tokens from a ChatGPT login. Debug output redacts all three credential strings.
 #[derive(Clone, Eq, PartialEq, Deserialize, Serialize)]
 pub struct ChatgptTokens {
-    /// Raw JWT string. Codex parses claims out of this; we only need
-    /// `chatgpt_account_id` / `chatgpt_account_is_fedramp`, plus `exp`
-    /// for the optional account-level expiry signal.
+    /// Identity token containing the current account and FedRAMP claims.
     pub id_token: String,
+    /// Credential used for upstream requests.
     pub access_token: String,
+    /// Credential used to renew access. A successful refresh can replace it.
     pub refresh_token: String,
+    /// Fallback account ID when the identity token omits the account claim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
 }
@@ -139,15 +88,15 @@ impl std::fmt::Debug for ChatgptTokens {
     }
 }
 
-/// Parsed claims from a ChatGPT id_token. We only decode the fields we
-/// need to populate request headers; everything else is ignored.
+/// Account information read from the ChatGPT identity token.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ChatgptIdTokenInfo {
     pub chatgpt_account_id: Option<String>,
     pub chatgpt_account_is_fedramp: bool,
 }
 
-/// Headers to inject on an outgoing OpenAI Responses request.
+/// Values the proxy needs for the next OpenAI Responses request. Treat the access
+/// token as a secret.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ChatgptUpstreamHeaders {
     pub access_token: String,
@@ -155,6 +104,7 @@ pub struct ChatgptUpstreamHeaders {
     pub is_fedramp_account: bool,
 }
 
+/// Why the broker could not read the token payload.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum JwtPayloadError {
     #[error("JWT must have header.payload.signature with non-empty parts")]
@@ -165,10 +115,9 @@ pub enum JwtPayloadError {
     InvalidJson,
 }
 
-/// Decode the unsigned payload of a JWT. We deliberately do not verify
-/// the signature: the JWT was minted by ChatGPT and we trust that the
-/// secret-store contents came from a trusted operator. We only read
-/// claims to make refresh decisions and populate request headers.
+/// Decode a JWT payload into `T` without checking the signature. Use this only to
+/// read claims from a trusted login bundle. Successful decoding does not establish
+/// the caller's identity.
 pub fn decode_jwt_payload<T>(jwt: &str) -> Result<T, JwtPayloadError>
 where
     T: serde::de::DeserializeOwned,
@@ -190,8 +139,8 @@ struct ExpClaim {
     exp: Option<i64>,
 }
 
-/// Read the `exp` claim from a JWT payload. `Ok(None)` when the JWT
-/// parses but has no `exp` field; `Err(_)` when the JWT is malformed.
+/// Read the expiry as Unix seconds. Returns `None` for a missing claim and an error
+/// for an unreadable payload.
 pub fn parse_jwt_expiration(jwt: &str) -> Result<Option<i64>, JwtPayloadError> {
     let claim: ExpClaim = decode_jwt_payload(jwt)?;
     Ok(claim.exp)
@@ -211,9 +160,8 @@ struct ChatgptIdAuthClaims {
     chatgpt_account_is_fedramp: bool,
 }
 
-/// Read the ChatGPT-specific claims out of the id_token. Missing claims
-/// turn into defaults — we never fail the request just because the
-/// optional fedramp flag was absent.
+/// Extract the account ID and FedRAMP flag from the identity token. If omitted, the
+/// ID defaults to `None` and the flag to `false`.
 pub fn parse_chatgpt_id_token_info(jwt: &str) -> Result<ChatgptIdTokenInfo, JwtPayloadError> {
     let claims: ChatgptIdClaims = decode_jwt_payload(jwt)?;
     let auth = claims.auth.unwrap_or_default();
@@ -223,19 +171,20 @@ pub fn parse_chatgpt_id_token_info(jwt: &str) -> Result<ChatgptIdTokenInfo, JwtP
     })
 }
 
-/// Decision returned by [`refresh_decision`]: should the broker refresh
-/// the access_token before sending the next request?
+/// Whether to refresh an access token before the next request.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum RefreshDecision {
-    /// Token is unparsable — we cannot prove it is valid, so refresh.
-    /// On reject this folds into "permanent failure → login required".
+    /// The expiry is missing or unreadable. Request a fresh token.
     UnparsableJwt,
-    /// Token expires within the leeway window or has already expired.
+    /// The token has expired or will expire within the configured margin.
     Stale,
-    /// Token is good enough to use as-is.
+    /// More than the configured margin remains before expiry.
     Fresh,
 }
 
+/// Compare the token's expiry with `now_unix_seconds` plus `leeway_seconds`. For
+/// example, with a 60-second margin a token that expires in exactly one minute
+/// needs refreshing.
 pub fn refresh_decision(
     access_token_jwt: &str,
     now_unix_seconds: i64,
@@ -253,7 +202,7 @@ pub fn refresh_decision(
     }
 }
 
-/// Wire shape of POST `/oauth/token`. Mirrors codex's `RefreshRequest`.
+/// JSON fields sent to the token refresh endpoint.
 #[derive(Serialize)]
 pub struct ChatgptRefreshRequestBody<'a> {
     pub client_id: &'a str,
@@ -261,7 +210,8 @@ pub struct ChatgptRefreshRequestBody<'a> {
     pub refresh_token: &'a str,
 }
 
-/// Wire shape of a successful refresh response.
+/// Replacement credentials from a successful refresh. The service may omit values
+/// that did not change.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 pub struct ChatgptRefreshResponseBody {
     #[serde(default)]
@@ -272,23 +222,19 @@ pub struct ChatgptRefreshResponseBody {
     pub refresh_token: Option<String>,
 }
 
-/// Outcome categories of a refresh attempt. The wire details (HTTP
-/// status, JSON body) live in the categoriser, not here.
+/// What the proxy should do after a refresh attempt.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum RefreshOutcomeKind {
-    /// Successful refresh; new tokens have been merged into the bundle.
+    /// The service accepted the refresh.
     Success,
-    /// Permanent: refresh token is dead. Caller should delete the
-    /// secret and surface `chatgpt_oauth_login_required`.
+    /// The operator needs to sign in again.
     LoginRequired,
-    /// Transient: keep the bundle, surface
-    /// `chatgpt_oauth_refresh_transient`.
+    /// The refresh failed temporarily. Keep the saved bundle for another attempt.
     Transient,
 }
 
-/// Categorise an HTTP response from the refresh endpoint into a
-/// [`RefreshOutcomeKind`]. 401 with one of the known error codes is
-/// permanent; everything else (5xx, network) is transient.
+/// Classify a failed HTTP refresh. A 401 requires a new login. Treat every other
+/// failure status as temporary.
 pub fn classify_refresh_failure_status(status: u16) -> RefreshOutcomeKind {
     if status == 401 {
         // The body decides; this conservatively flags as permanent.
@@ -300,10 +246,8 @@ pub fn classify_refresh_failure_status(status: u16) -> RefreshOutcomeKind {
     }
 }
 
-/// Refine the classification using the response body. Codex treats
-/// `refresh_token_expired/reused/invalidated` as permanent and any
-/// other 401 body as permanent too (the user's only recourse is
-/// re-login). The status check has already filtered to 401.
+/// Classify the body of a 401 response. Even an unfamiliar error code requires a
+/// new login.
 pub fn classify_refresh_failure_body(body: &str) -> RefreshOutcomeKind {
     // We deliberately accept any 401 as permanent. Codex's classifier
     // exposes finer-grained reasons but they all map to "user must
@@ -313,8 +257,8 @@ pub fn classify_refresh_failure_body(body: &str) -> RefreshOutcomeKind {
     RefreshOutcomeKind::LoginRequired
 }
 
-/// Apply a refresh response to a bundle. Fields not returned by the
-/// upstream are preserved (codex itself rotates only on demand).
+/// Update an existing login with the returned tokens and timestamp. Preserve
+/// omitted tokens. Returns an error if the bundle has no token set to update.
 pub fn apply_refresh_response(
     bundle: &mut ChatgptAuthBundle,
     response: &ChatgptRefreshResponseBody,
@@ -336,21 +280,20 @@ pub fn apply_refresh_response(
     Ok(())
 }
 
-/// Errors visible to the proxy layer. These map 1:1 to audit error
-/// labels so the wiring code can route them without inspecting fields.
+/// Why the proxy could not obtain credentials for this request.
 #[derive(Debug, thiserror::Error)]
 pub enum ChatgptOauthError {
-    /// The secret store has no bundle. The operator never seeded one
-    /// or the previous attempt deleted it.
+    /// The proxy needs a new login, for example because the saved bundle was
+    /// deleted or the refresh service returned 401.
     #[error("ChatGPT auth bundle is missing; operator must run `writ secret put` again")]
     LoginRequired,
-    /// Network/5xx during refresh; cache untouched.
+    /// A temporary failure prevented refresh. Keep the current login.
     #[error("ChatGPT auth refresh transiently failed: {0}")]
     RefreshTransient(String),
     /// Secret store I/O failed.
     #[error("secret store I/O failed: {0}")]
     SecretStore(#[from] SecretError),
-    /// Bundle JSON malformed; treat as login-required.
+    /// The stored login could not be decoded or lacked required fields.
     #[error("ChatGPT auth bundle is malformed: {0}")]
     BundleMalformed(String),
 }
@@ -367,42 +310,35 @@ impl ChatgptOauthError {
     }
 }
 
-/// Configuration for [`ChatgptOauthAuthority`].
-///
-/// The clock and HTTP client are injected so tests can drive both
-/// (deterministic `now()` + a wiremock refresh endpoint). The secret
-/// store is *not* held by the authority; it is passed in per-call to
-/// [`ChatgptOauthAuthority::current_headers`] so the authority does
-/// not have to own an `Arc<S>` clone of the broker's store.
+/// Settings shared across all sessions using the broker's ChatGPT login. Supply the
+/// secret store separately to [`ChatgptOauthAuthority::current_headers`].
 pub struct ChatgptOauthAuthorityConfig {
+    /// Key holding the Codex login bundle.
     pub secret_key: SecretKey,
     pub refresh_url: reqwest::Url,
+    /// Client for refresh requests. It must refuse redirects to avoid forwarding
+    /// credentials to another endpoint.
     pub http_client: reqwest::Client,
     pub clock: Arc<dyn ChatgptOauthClock>,
+    /// How many seconds before expiry to request fresh credentials.
     pub leeway_seconds: i64,
 }
 
-/// Build the HTTP client used for the ChatGPT OAuth refresh POST.
-///
-/// The refresh request carries the live `refresh_token` in its JSON body.
-/// HTTP 307/308 redirects preserve the method *and* body, so a refresh
-/// endpoint (compromised or merely misconfigured) that answered the POST with
-/// such a redirect could hand that credential to an arbitrary origin. We
-/// therefore refuse to follow redirects: a 3xx comes back as a non-success
-/// status and is surfaced as a (transient) refresh failure, never chased to
-/// its `Location`. This constructor is the single place that property is
-/// enforced, so both the daemon and the tests exercise the same client.
+/// Build a refresh client that returns redirects to the caller as unsuccessful
+/// responses.
 pub(crate) fn build_refresh_http_client(
     timeout: std::time::Duration,
 ) -> Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
         .connect_timeout(timeout)
         .read_timeout(timeout)
+        // A 307 or 308 redirect would forward the original body, including the
+        // refresh token, to the new destination.
         .redirect(reqwest::redirect::Policy::none())
         .build()
 }
 
-/// Source of "now". Production uses [`SystemClock`]; tests use a fake.
+/// Clock used to compare expiry times and timestamp a successful refresh.
 pub trait ChatgptOauthClock: Send + Sync {
     fn now_unix_seconds(&self) -> i64;
     fn now_rfc3339(&self) -> String;
@@ -423,7 +359,9 @@ impl ChatgptOauthClock for SystemClock {
     }
 }
 
-/// Holds the cached bundle and serialises refreshes.
+/// Share one instance per broker. It serialises refreshes across sessions so a
+/// second request can use the replacement token without trying to refresh the same
+/// login twice.
 pub struct ChatgptOauthAuthority {
     config: ChatgptOauthAuthorityConfig,
     state: Mutex<ChatgptOauthState>,
@@ -442,24 +380,8 @@ pub struct ChatgptOauthAuthority {
 enum ChatgptOauthState {
     /// We have not yet attempted to load the bundle from the secret store.
     Cold,
-    /// A bundle is cached.
-    ///
-    /// `durable_raw` is the exact serialized bytes we last synced with the
-    /// secret store (read on adoption, or written on a successful persist).
-    /// Each call compares it against the store's current value to detect
-    /// *out-of-band* changes — an operator rotating (`writ secret put`) or
-    /// revoking (delete) the credential — and reconciles the shared cache
-    /// accordingly. Because the authority is broker-wide and long-lived,
-    /// without this check a rotation would be ignored and a deletion would
-    /// not revoke access for the daemon's lifetime.
-    ///
-    /// `needs_persist` records that the cached bundle is *ahead* of durable
-    /// storage — a refresh rotated the tokens in memory but the subsequent
-    /// `put` failed (so `durable_raw` still holds the pre-refresh bytes).
-    /// While set, every [`ChatgptOauthAuthority::current_headers`] call
-    /// retries the durable write so the gap closes as soon as the store
-    /// recovers. A bundle freshly loaded from the store is in sync, so it
-    /// starts `false`.
+    /// The active login, the last JSON read from or written to the store, and
+    /// whether a successful refresh still needs saving.
     Loaded {
         bundle: ChatgptAuthBundle,
         durable_raw: String,
@@ -487,6 +409,7 @@ impl std::fmt::Debug for ChatgptOauthState {
 }
 
 impl ChatgptOauthAuthority {
+    /// Create the shared manager. The first request loads the login from the store.
     pub fn new(config: ChatgptOauthAuthorityConfig) -> Self {
         Self {
             config,
@@ -494,34 +417,15 @@ impl ChatgptOauthAuthority {
         }
     }
 
-    /// Resolve the headers to attach to the next upstream request.
+    /// Return credentials for the next request, refreshing the login if necessary.
+    /// Each call checks for changes in the secret store, so replacing or deleting
+    /// the login takes effect without a daemon restart.
     ///
-    /// Order of operations:
-    ///   1. Acquire the state lock (refresh serialised).
-    ///   2. Read the secret store and reconcile the (broker-wide, shared)
-    ///      cache with it: adopt an out-of-band rotation, and treat a
-    ///      deleted secret as revocation (`login_required`), never
-    ///      recreating it from cache.
-    ///   3. Flush any write left pending by an earlier refresh whose `put`
-    ///      failed, so durable storage is repaired before we risk another
-    ///      refresh.
-    ///   4. Inspect the cached `access_token` JWT. If it is stale (or
-    ///      unparseable), call `/oauth/token`.
-    ///   5. Persist any successful refresh back to the secret store
-    ///      before returning the new headers.
-    ///
-    /// Persistence-failure envelope: a refresh mutates the in-memory
-    /// bundle with the freshly rotated tokens *before* it attempts the
-    /// durable `put`, and never reverts that mutation — the upstream has
-    /// already invalidated the old refresh token, so the new one is the
-    /// only usable credential and must not be discarded. If the `put`
-    /// fails, the refreshing call surfaces the error (`SecretStore`) but
-    /// the cache retains the new token and is flagged as ahead of durable
-    /// storage; subsequent calls keep serving the valid cached token and
-    /// retry the write until it lands. The only unrecoverable window is a
-    /// process restart between the failed write and a later successful
-    /// one, which loads the stale (spent) durable token and forces a
-    /// re-login.
+    /// If a refresh succeeds but saving it fails, this call returns
+    /// [`ChatgptOauthError::SecretStore`]. The broker keeps the new tokens in
+    /// memory because the previous refresh token may already be unusable. Later
+    /// calls retry the save and can use the cached credentials while they remain
+    /// valid. Restarting before a successful save may require a new login.
     pub async fn current_headers<S: SecretStore + ?Sized>(
         &self,
         secret_store: &S,
@@ -750,16 +654,9 @@ impl ChatgptOauthAuthority {
         }
     }
 
-    /// Retry a durable write that a prior [`Self::refresh`] left pending.
-    /// A no-op unless the cache is flagged as ahead of durable storage.
-    ///
-    /// A store I/O failure is swallowed (logged): the cached token is valid,
-    /// so the request proceeds and the flag stays set for the next attempt.
-    /// But if the guarded write observes an *out-of-band* change (the store
-    /// no longer holds what we synced), we adopt it immediately via
-    /// [`Self::reconcile_with_store`] rather than serving the stale cache for
-    /// this request — surfacing login-required on a deletion, or the
-    /// operator's replacement for the rest of the call.
+    /// Retry saving a refreshed login. Keep using valid cached credentials on a
+    /// write failure, but honour a replacement or deletion discovered in the store
+    /// immediately.
     fn retry_pending_persist<S: SecretStore + ?Sized>(
         &self,
         secret_store: &S,
@@ -862,19 +759,9 @@ enum PersistOutcome {
     Diverged(Option<String>),
 }
 
-/// Serialize `bundle` and write it to the secret store, but *only* if the
-/// store still holds `expected_durable` (the bytes we last synced).
-///
-/// This is optimistic-concurrency, not a true compare-and-set — the
-/// `SecretStore` trait exposes no atomic CAS (and the keyring backend could
-/// not provide one). But by re-reading immediately before the write it
-/// collapses the read→write window to two consecutive calls with no `await`
-/// between, closing the wide window a token refresh's network round-trip
-/// would otherwise leave open. If an operator rotated or revoked the secret
-/// out-of-band in the interim, the store no longer matches and we return
-/// `Diverged` rather than clobbering their change (or resurrecting a deleted
-/// secret). A serialization failure is `BundleMalformed`; a store I/O failure
-/// propagates as `SecretStore`.
+/// Write the refreshed login only if the stored JSON still matches
+/// `expected_durable`. Return the current contents on a mismatch so the caller can
+/// adopt the operator's change.
 fn persist_if_unchanged<S: SecretStore + ?Sized>(
     secret_store: &S,
     secret_key: &SecretKey,
@@ -883,6 +770,9 @@ fn persist_if_unchanged<S: SecretStore + ?Sized>(
 ) -> Result<PersistOutcome, ChatgptOauthError> {
     let observed = secret_store.get(secret_key)?;
     match &observed {
+        // Recheck after the network round trip to avoid overwriting a login changed
+        // during refresh. The store has no atomic compare-and-set, so a change
+        // between this read and the write can still be lost.
         Some(current) if current == expected_durable => {
             let serialized = serde_json::to_string(bundle).map_err(|_| {
                 ChatgptOauthError::BundleMalformed("failed to serialize refreshed bundle".into())

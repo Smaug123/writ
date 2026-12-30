@@ -1,21 +1,13 @@
-//! Bailiff-side client for writ's Unix-socket RPC.
+//! Run an agent through the local `writd` daemon.
 //!
-//! The verbs are [`WritClient::open_session`], [`WritClient::run_agent`]
-//! and [`WritClient::close_session`]: one connection and one version
-//! handshake per call.
+//! Create a [`WritClient`] with the path to the daemon's Unix socket. You can
+//! reuse it across calls. For a host run, open a session for the configured agent,
+//! pass its ID to [`WritClient::run_agent`] and close the session afterwards. For
+//! a VM run, supply a workspace, agent kind and model. The broker opens the VM
+//! session for you.
 //!
-//! Wire framing: one [`ClientMessage`] per line, one [`ServerMessage`]
-//! per line in reply, read and written through
-//! [`crate::protocol::framing`], whose per-line cap keeps a malformed
-//! broker from making bailiff allocate without bound.
-//!
-//! Errors are tagged so callers can react without string-matching: a
-//! transport failure is distinct from a writ-side [`ServerMessage::Error`],
-//! which is distinct from "writ returned a reply that wasn't
-//! [`ServerMessage::RunAgentCompleted`]" (the only legal answer to a
-//! [`ClientMessage::RunAgent`]).
-//!
-//! See `docs/plans/2026-05-14-bailiff-split.md` slice B6.
+//! See [`WritClientError`] to distinguish a rejected request from a lost
+//! connection.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -30,7 +22,8 @@ use crate::protocol::framing::{MAX_LINE_BYTES, encode_frame, read_line_bounded};
 use crate::protocol::{ClientMessage, HOST_PROTOCOL_VERSION, ServerMessage, SignedRunMetadata};
 use crate::vm_git::{AgentVmWorkspaceBootstrap, GitObjectId};
 
-/// What writ returned for a `RunAgent` request that ran to completion.
+/// The object the broker wrote for a completed run and the signed record you can
+/// use to verify it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RunAgentCompleted {
     pub output_oid: GitObjectId,
@@ -38,51 +31,36 @@ pub struct RunAgentCompleted {
     pub signature: SshSignature,
 }
 
-/// Arguments to [`WritClient::run_agent`]. Mirrors
-/// [`ClientMessage::RunAgent`] one-for-one; an explicit struct keeps
-/// the call site readable when more fields land later in the slice.
+/// Choose what to run and where to store the result. Pass this to
+/// [`WritClient::run_agent`].
 #[derive(Clone, Debug)]
 pub struct RunAgentRequest {
+    /// The prompt the broker passes to the agent.
     pub prompt: AgentPrompt,
+    /// The permissions to include in the signed record. Write access requires a
+    /// VM.
     pub capabilities: Vec<CapabilitySet>,
+    /// A short label for finding this run in the audit log.
     pub purpose: crate::agent_run::RunPurpose,
+    /// Where the broker should save the signed output in Writ's Git notes
+    /// repository.
     pub output_ref: NotesRef,
-    /// Optional audit session id binding the run. When `Some`, the
-    /// caller has already opened the session via
-    /// [`WritClient::open_session`] (or otherwise) and writ will stamp
-    /// the same id into the signed metadata; when `None`, writ mints a
-    /// fresh id for the signature alone. Bailiff's slice-C plan-submit
-    /// and plan-review workflows pre-open and pass `Some(_)`; the VM-
-    /// mode plan-implement workflow passes `None` because writ's VM
-    /// dispatch arm mints the audit session itself (it would reject a
-    /// caller-supplied id alongside a workspace bootstrap).
+    /// For a host run, you must pass the ID of an open session for the configured
+    /// agent. Leave this unset for a VM run.
     pub session_id: Option<SessionId>,
-    /// When `Some`, writd dispatches the agent into a per-run VM
-    /// provisioned per the bootstrap; when `None`, writd takes the
-    /// host-spawn path. Required for any run carrying a
-    /// `WorkspaceWrite` capability — the broker rejects that
-    /// combination if `workspace` is `None`. Bailiff's `submit_implement`
-    /// sets this; the read-side `submit_plan` / `submit_review`
-    /// workflows leave it `None`.
+    /// Supply a workspace to run the agent in a new VM. You must do this for a run
+    /// that needs `WorkspaceWrite`. Otherwise, `None` runs the agent on the host.
     pub workspace: Option<AgentVmWorkspaceBootstrap>,
-    /// Agent kind to pin onto the per-run VM. Required by writd's VM
-    /// dispatch arm when `workspace` is `Some` (the broker has no
-    /// default and rejects the request rather than guess). Ignored
-    /// on the host-spawn path.
+    /// Required for a VM run. For a host run, omit this or name the same agent as
+    /// the host configuration.
     pub agent_kind: Option<AgentKind>,
-    /// Agent model identifier the broker hands to the VM's
-    /// `/v1/agent-runs/<id>/config` response. Required alongside
-    /// `agent_kind` in VM mode; free-form string the broker does not
-    /// parse. Ignored on the host-spawn path.
+    /// Model name to pass to the guest. Required for VM runs and ignored on the
+    /// host.
     pub agent_model: Option<String>,
 }
 
-/// Tagged failure mode of [`WritClient::run_agent`]. The split between
-/// `Connect`, `Write`, `Read*`, `WritError`, and `UnexpectedMessage`
-/// lets bailiff distinguish "couldn't reach writ" from "writ said no"
-/// from "writ said something I don't understand" without parsing
-/// prose. Source paths are included on transport errors so an operator
-/// can tell which socket was tried.
+/// Why a call to `writd` failed. If the connection failed while reading a reply,
+/// the daemon may already have acted on the request.
 #[derive(Debug, Error)]
 pub enum WritClientError {
     #[error("cannot connect to writ at {}: {source}", path.display())]
@@ -91,13 +69,8 @@ pub enum WritClientError {
         #[source]
         source: io::Error,
     },
-    /// `serde_json::to_string` refused the [`ClientMessage`]. The only
-    /// path that lands here in practice is a `RunAgent` workspace whose
-    /// `destination: PathBuf` carries non-UTF-8 bytes (legal on Unix,
-    /// inexpressible in JSON); the bailiff CLI rejects this at the
-    /// `--workspace-destination` flag, but the `WritClient` API is
-    /// public and any other consumer should see a typed error rather
-    /// than a panic.
+    /// The request cannot be encoded as JSON. For example, a workspace path on
+    /// Unix can contain bytes that are invalid UTF-8.
     #[error("encoding request to writ as JSON failed: {source}")]
     Serialize {
         #[source]
@@ -120,72 +93,47 @@ pub enum WritClientError {
         #[source]
         source: serde_json::Error,
     },
-    /// Writ accepted the request shape but refused the run. The
-    /// message is whatever writ put in [`ServerMessage::Error`].
+    /// The broker rejected the request.
     #[error("writ refused the request: {message}")]
     WritError { message: String },
-    /// Writ rejected the request because the caller-supplied
-    /// `session_id` doesn't correspond to any session writ knows about.
-    /// Distinct from [`Self::WritError`] so callers can drive retries
-    /// (e.g. reopen the session) off the variant instead of parsing
-    /// prose.
+    /// The broker has no record of this session ID.
     #[error("writ does not know session {session_id}")]
     UnknownSession { session_id: SessionId },
-    /// Writ rejected the request because the caller-supplied
-    /// `session_id` refers to a session that's already closed. The
-    /// caller almost certainly raced an earlier close; surface the id
-    /// so the cleanup path can react without parsing prose.
+    /// The session has already closed. Open another session for a new run.
     #[error("writ session {session_id} is already closed")]
     ClosedSession { session_id: SessionId },
-    /// The connection's version handshake failed, so **nothing was
-    /// dispatched**. Distinct from [`Self::WritError`] because the request was
-    /// never seen: a caller retrying this without changing anything will fail
-    /// identically, and the fix is operational (one of the two binaries is from
-    /// a different build) rather than anything about the request.
+    /// The broker did not accept the protocol version. The client sent no
+    /// application request. Check that the client and daemon versions match.
     #[error("writ and writd disagree about the host protocol: {message}")]
     ProtocolRefused { message: String },
-    /// Writ returned a structured reply that isn't a legal answer to
-    /// `RunAgent`. The only legal answer is
-    /// [`ServerMessage::RunAgentCompleted`] (success) or
-    /// [`ServerMessage::Error`] (which becomes [`Self::WritError`]).
-    /// Anything else is a protocol bug.
+    /// The broker sent a reply that does not answer this request.
     #[error("writ replied with an unexpected message: {summary}")]
     UnexpectedMessage { summary: String },
 }
 
-/// Async client over a Unix socket to writ. A fresh instance owns one
-/// connection; `run_agent` consumes the connection so each RPC is a
-/// fresh socket. This matches the writ CLI's one-shot pattern and
-/// keeps writ's per-connection read loop honest about EOF cleanup.
+/// A reusable client for `writd`. Each call opens its own Unix socket connection.
 pub struct WritClient {
     socket_path: PathBuf,
 }
 
 impl WritClient {
-    /// Construct a client that will dial `socket_path` per RPC. No IO
-    /// happens at construction time; the path is resolved on the
-    /// first RPC.
+    /// Use this socket for future calls. Creating the client does not contact the
+    /// daemon.
     pub fn new(socket_path: impl Into<PathBuf>) -> Self {
         Self {
             socket_path: socket_path.into(),
         }
     }
 
-    /// Path the client will dial. Kept as an accessor so callers can
-    /// surface the same path that any subsequent error message will
-    /// reference.
+    /// The socket path this client uses.
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
     }
 
-    /// Send a `RunAgent` request and wait for `RunAgentCompleted`.
+    /// Wait for the broker to finish the run and store the result.
     ///
-    /// Synchronous from the caller's perspective: returns when writ
-    /// has spawned the agent, the agent has run to completion, writ
-    /// has written the envelope blob, and writ's reply has been
-    /// parsed off the wire. Cancellation cancels the read but not
-    /// writ's side effects — by the time writ has accepted the
-    /// request, it has committed to either replying or erroring.
+    /// Dropping the future stops you waiting for a reply. The broker can still
+    /// finish a run it has accepted.
     pub async fn run_agent(
         &self,
         req: RunAgentRequest,
@@ -225,12 +173,9 @@ impl WritClient {
         }
     }
 
-    /// Open a writ session and return its broker-assigned id. Used by
-    /// bailiff's slice-C plan workflows to wrap a single `RunAgent`
-    /// call in an authority/audit window; per the 2026-05-16 session
-    /// model each agent run opens its own session, so callers should
-    /// close this id once their `RunAgent` returns rather than
-    /// threading it into later workflow stages.
+    /// Open a session and return its ID. Supply an agent kind so the broker can
+    /// select a GitHub App. Use the label and model to identify the session in the
+    /// audit log.
     pub async fn open_session(
         &self,
         label: Option<String>,
@@ -253,10 +198,8 @@ impl WritClient {
         }
     }
 
-    /// Close a previously-opened session. Returns `Ok(())` on
-    /// `SessionClosed`; surfaces broker `Error` and unexpected replies
-    /// the same way [`Self::run_agent`] does so callers can react
-    /// without parsing prose.
+    /// Stop the session accepting new requests. Closing a session leaves the audit
+    /// records and previously issued tokens intact.
     pub async fn close_session(&self, session_id: SessionId) -> Result<(), WritClientError> {
         let reply = self
             .roundtrip(ClientMessage::CloseSession { session_id })
@@ -270,17 +213,7 @@ impl WritClient {
         }
     }
 
-    /// Dial, complete the version handshake, write one framed
-    /// [`ClientMessage`], read one framed [`ServerMessage`]. Shared by every
-    /// RPC on this client so the framing contract (one connection per call,
-    /// newline-delimited JSON, bounded reads) lives in one place.
-    ///
-    /// The handshake is a full round trip *before* `msg` is written, and
-    /// deliberately not pipelined behind it. A daemon too old to know `Hello`
-    /// answers [`ServerMessage::Error`] and carries on reading — so a pipelined
-    /// request would be dispatched by the very daemon that just failed the
-    /// handshake, which is the failure the handshake exists to prevent. One
-    /// extra round trip on a Unix socket is not a price worth haggling over.
+    /// Check the protocol version, send one request and read one reply.
     async fn roundtrip(&self, msg: ClientMessage) -> Result<ServerMessage, WritClientError> {
         let stream =
             UnixStream::connect(&self.socket_path)
@@ -292,16 +225,16 @@ impl WritClient {
         let (reader, mut writer) = stream.into_split();
         let mut reader = BufReader::new(reader);
 
+        // Wait for acceptance before sending the request. A daemon that doesn't
+        // recognise Hello can report an error and keep reading the socket.
+        // Sending both messages together would let it act on the request.
         let hello = ClientMessage::Hello {
             protocol_version: HOST_PROTOCOL_VERSION,
         };
         match write_then_read(&mut writer, &mut reader, &hello).await? {
             ServerMessage::HelloAccepted { protocol_version }
                 if protocol_version == HOST_PROTOCOL_VERSION => {}
-            // Both skews land here. A *new* daemon that refuses us, and an
-            // *old* one that could not parse `Hello` at all, both answer
-            // `Error` — which is why the refusal is that variant and not a new
-            // one this client would itself fail to read.
+            // Older daemons also return Error when they can't parse Hello.
             ServerMessage::Error { message } => {
                 return Err(WritClientError::ProtocolRefused { message });
             }

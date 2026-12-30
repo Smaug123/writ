@@ -1,15 +1,6 @@
-//! Shared test fixtures for flake provisioning.
-//!
-//! Two things every provisioning test needs and neither layer owns: a real bare
-//! git mirror of a repository with a committed flake (the `(repo, rev)` entry a
-//! clone would have retained), and a *fake* `nix` whose behaviour the test
-//! chooses. The fake is what makes the audited paths testable without nix on
-//! PATH: the endpoint's success and failure outcomes are then exercised in
-//! every CI run rather than only where a nix daemon exists. The real-`nix`
-//! tests still exist alongside them (skipped when nix is absent).
-//!
-//! Used by the host core ([`crate::flake_provision`]), the mirror orchestrator
-//! ([`crate::flake_provision_from_mirror`]), and the VM-HTTP endpoint tests.
+//! Test flake provisioning with a real Git mirror and a configurable stand-in for
+//! Nix. Tests can check both successful and failed audit entries on hosts without
+//! a Nix daemon.
 
 use crate::test_support::required_tool;
 use std::path::{Path, PathBuf};
@@ -18,12 +9,10 @@ use std::process::Stdio;
 use crate::vm_git_mirror_cache::GitCommitSha;
 use writ_core::git_env::apply_clean_git_config;
 
-/// A `flake.lock` declaring no inputs — the only network-free provisionable
-/// fixture, since the classifier (correctly) refuses local `path`/`file://`
-/// inputs. `nix flake archive` still copies the flake's own source path.
+/// An empty input graph lets Nix archive the flake without network access.
 pub(crate) const NO_INPUT_LOCK: &str = r#"{"nodes":{"root":{}},"root":"root","version":7}"#;
 
-/// A `flake.lock` the classifier refuses: an `ssh` input requires credentials.
+/// A lock the broker rejects because the SSH input requires credentials.
 pub(crate) const SSH_INPUT_LOCK: &str = r#"{
     "version": 7,
     "root": "root",
@@ -40,21 +29,8 @@ pub(crate) const SSH_INPUT_LOCK: &str = r#"{
     }
 }"#;
 
-/// Render a failed fixture `git` invocation with everything needed to
-/// diagnose it from a CI log alone.
-///
-/// This exists because it once wasn't there. A nix-sandbox CI run failed
-/// with `git ["clone", "-q", "--mirror", ...] failed` and nothing else:
-/// the helpers ran git with `stderr(Stdio::null())`, so the one place
-/// git explains itself was discarded before anyone could read it. An
-/// intermittent failure that cannot be diagnosed after the fact is one
-/// that has to be reproduced to be understood, and a rare one may never
-/// be. Exit status, stderr, and the working directory are cheap to keep
-/// and are the whole diagnosis.
-///
-/// `stdout` is included too: `git` writes some errors there, and a
-/// fixture command that succeeds prints nothing, so this costs no noise
-/// on the happy path.
+/// Format a failed Git command for CI logs. Include the directory, exit status
+/// and both output streams since Git can report errors on either stream.
 pub(crate) fn git_failure(args: &[&str], cwd: &Path, out: &std::process::Output) -> String {
     format!(
         "git {args:?} in {} failed: {}\n--- stderr ---\n{}\n--- stdout ---\n{}",
@@ -65,36 +41,13 @@ pub(crate) fn git_failure(args: &[&str], cwd: &Path, out: &std::process::Output)
     )
 }
 
-/// A fixture `git` command: the hardened config recipe, which is also what
-/// keeps git from spawning a *detached background process* over the fixture
-/// repository.
-///
-/// `writ_core::git_env` imposes the auto-maintenance knobs on every git command
-/// writd runs against a repository it owns, and names them in one place, so the
-/// fixtures get the suppression from the shared recipe. (Naming the settings
-/// here again is what `tests/shared_hardening_helpers.rs` exists to prevent,
-/// which is why this paragraph does not.)
-///
-/// The failure it prevents, measured: `git commit` runs `git maintenance run --auto
-/// --quiet --detach`, which keeps writing to `objects/` after `git commit` has
-/// exited and returned to the caller. A fixture that commits and then
-/// immediately clones is racing a writer it never asked for, and lost that race
-/// in CI:
-///
-/// ```text
-/// fatal: failed to copy file to '…/mirror.git/objects/pack/
-///        .tmp-23252-pack-ca4771….idx': No such file or directory
-/// ```
-///
-/// `clone_local` copies the source object store by walking it, so it
-/// enumerated `objects/pack/`, saw maintenance's transient
-/// `.tmp-<pid>-pack-*` file, and by the time it opened that file
-/// maintenance had renamed it away. (git reports the errno against the
-/// *destination* path, which is why the message reads as though the
-/// destination directory were missing.) The pid in the name belongs to
-/// neither the test nor its clone: it is the detached child.
+/// Prepare a Git command using the same configuration as the broker.
 fn fixture_git_command(program: &Path, args: &[&str], cwd: &Path) -> std::process::Command {
     let mut command = std::process::Command::new(program);
+    // A detached maintenance process could keep changing the pack directory after
+    // `git commit` returns. A local clone might then find a temporary index that
+    // disappears before Git copies it. The shared configuration prevents Git from
+    // starting that background work.
     apply_clean_git_config(&mut command)
         .args(args)
         .current_dir(cwd)
@@ -102,6 +55,7 @@ fn fixture_git_command(program: &Path, args: &[&str], cwd: &Path) -> std::proces
     command
 }
 
+/// Run Git with a fixed test author and committer. Fail the test if Git fails.
 pub(crate) fn git(program: &Path, args: &[&str], cwd: &Path) {
     let out = writ_core::process_spawn::output(
         fixture_git_command(program, args, cwd)
@@ -117,6 +71,7 @@ pub(crate) fn git(program: &Path, args: &[&str], cwd: &Path) {
     assert!(out.status.success(), "{}", git_failure(args, cwd, &out));
 }
 
+/// Return trimmed UTF-8 stdout from a successful Git command.
 pub(crate) fn git_stdout(program: &Path, args: &[&str], cwd: &Path) -> String {
     let out = writ_core::process_spawn::output(
         fixture_git_command(program, args, cwd)
@@ -129,9 +84,8 @@ pub(crate) fn git_stdout(program: &Path, args: &[&str], cwd: &Path) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
 
-/// Build a bare mirror of a repository whose committed `flake.lock` is `lock`.
-/// Returns `(bare_mirror_dir, rev)` — exactly what the clone handler retains
-/// under a [`MirrorCacheKey`](crate::vm_git_mirror_cache::MirrorCacheKey).
+/// Commit `lock` as `flake.lock` and return the bare mirror and commit ID that
+/// the clone service would retain.
 pub(crate) fn flake_mirror_with_lock(
     git_program: &Path,
     root: &Path,
@@ -184,10 +138,9 @@ fn write_fake_nix(root: &Path, script: &str) -> PathBuf {
     program
 }
 
-/// A fake `nix` that "archives": it finds the `--to file://…` staging URL the
-/// plan passes and writes one narinfo plus its NAR there, then exits 0. Enough
-/// for the real scan, budget check, and cache merge to run — so the success
-/// path, and the audit outcome it produces, are exercised without nix.
+/// Create a fake `nix` that writes one metadata file and one NAR to the staging
+/// directory passed with `--to`. The broker can then scan, size and publish the
+/// files.
 pub(crate) fn fake_nix_archiving(root: &Path) -> PathBuf {
     write_fake_nix(
         root,
@@ -208,8 +161,7 @@ printf 'StorePath: /nix/store/00000000000000000000000000000000-fixture\nURL: nar
     )
 }
 
-/// A fake `nix` that exits with `code` without writing anything — the audited
-/// failure path (`nix flake archive exited with …`).
+/// Create a fake `nix` that exits with `code` and leaves the archive untouched.
 pub(crate) fn fake_nix_failing(root: &Path, code: u8) -> PathBuf {
     write_fake_nix(root, &format!("#!/bin/sh\nexit {code}\n"))
 }
@@ -218,21 +170,8 @@ pub(crate) fn fake_nix_failing(root: &Path, code: u8) -> PathBuf {
 mod tests {
     use super::*;
 
-    /// A fixture commit spawns no detached background maintenance.
-    ///
-    /// This is the flake's cause, pinned. `git commit` normally runs
-    /// `git maintenance run --auto --quiet --detach`, which outlives the
-    /// commit and keeps writing to `objects/`; the very next fixture step
-    /// clones that repository, and `clone_local` walks the object store
-    /// while it is being written. In CI that walk reached maintenance's
-    /// transient `.tmp-<pid>-pack-*.idx` after it had been renamed away,
-    /// and died with ENOENT.
-    ///
-    /// Asserted through `GIT_TRACE`, because what has to be proved is a
-    /// *negative about process spawning* — that nothing was launched.
-    /// The absence of a background writer cannot be observed by
-    /// inspecting the repository afterwards: not losing the race is
-    /// exactly what already happened almost every time.
+    /// Check the Git trace for detached maintenance. A repository inspection
+    /// after the commit could miss a background process that already finished.
     #[test]
     fn a_fixture_commit_leaves_no_background_writer_behind() {
         let git_program = required_tool("git");
@@ -274,14 +213,8 @@ mod tests {
         );
     }
 
-    /// A failing fixture `git` reports git's own explanation.
-    ///
-    /// The regression this pins is a silent one: a helper that ran git with
-    /// `stderr(Stdio::null())` and asserted `"git {args:?} failed"` would
-    /// give a CI failure the command and nothing about
-    /// why it failed. Asserting on a *real* failing invocation rather
-    /// than a synthesised `Output` is the point — it is the plumbing
-    /// (that stderr is captured at all) that broke, not the formatting.
+    /// Run a real failing command so this test checks both that we capture Git's
+    /// diagnostic and that we include it in the failure message.
     #[test]
     fn a_failed_fixture_git_reports_gits_own_stderr() {
         let git_program = required_tool("git");

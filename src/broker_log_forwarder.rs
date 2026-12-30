@@ -1,22 +1,11 @@
-//! Host-side tail of the broker VM's mirrored log file.
+//! Forward a broker VM’s JSON log into the host daemon’s log. For example, if
+//! the broker can’t contact GitHub during startup, the operator can see the
+//! failure in the daemon log even if the broker never reports readiness.
 //!
-//! The broker (`writd broker`) runs inside a guest whose stderr is only
-//! reachable via `container logs`; to make its diagnostics visible to the host
-//! daemon the broker mirrors its JSON tracing to a file on the shared session
-//! mount (see [`crate::telemetry::init_with_file`]). This module tails that
-//! file from the host and re-emits each line into the daemon's own tracing, so
-//! a broker-side failure (e.g. a rejected nix-cache narinfo) surfaces in the
-//! logs the operator is already watching — no `container logs` required.
-//!
-//! The forwarder starts *before* the broker's ready-wait (so a readiness
-//! timeout still forwards the broker's egress-probe warnings) and is drained
-//! one final time on stop (so the lines written just before teardown, which are
-//! usually the failure itself, are not lost).
-//!
-//! Correctness rests on the file being **append-only and monotonic** (the
-//! broker truncates on open, then only appends up to a byte cap): the tailer
-//! keeps a byte offset that only advances, and reassembles complete lines
-//! across arbitrary read boundaries.
+//! Start a [`BrokerLogForwarder`] before waiting for the broker. The broker
+//! appends to the shared file, and the forwarder reads complete lines as they
+//! arrive. Call [`BrokerLogForwarder::drain_and_stop`] before removing the
+//! session directory.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::OpenOptionsExt as _;
@@ -29,28 +18,21 @@ use tokio::task::JoinHandle;
 
 use crate::core::SessionId;
 
-/// Longest broker line re-emitted verbatim into a host event; longer lines are
-/// truncated so a single pathological line can't bloat a host log record.
+/// Maximum length of a broker message included in a host log event.
 const MAX_FORWARDED_LINE_BYTES: usize = 16 * 1024;
 /// Appended to a forwarded line that was truncated at [`MAX_FORWARDED_LINE_BYTES`].
 const TRUNCATION_MARKER: &str = "…[writ: broker log line truncated]";
-/// Bytes read from the broker log per read syscall batch. The log path is on a
-/// mount the broker VM can write, so this bounds host memory even if a
-/// misbehaving/compromised broker writes far past its own [`crate::telemetry`]
-/// cap; a backlog is drained across several bounded reads.
+// The broker can write more than its own log limit. Bound each read on the
+// host as well.
 const MAX_READ_CHUNK_BYTES: u64 = 1024 * 1024;
-/// Upper bound on bytes a single [`drain_into`] call will read. Covers a full
-/// (8 MiB-capped) broker log in one go, but stops a broker that *keeps*
-/// appending from making one drain run forever — critical because teardown
-/// awaits the final drain, so an unbounded drain would let a wedged/hostile
-/// broker VM block its own `writ agent-vm stop`. Overflow is picked up by the
-/// next poll (or dropped, for a final drain).
+// Stop reading after this many bytes even if the broker keeps appending.
+// Otherwise the final read could prevent shutdown. A regular poll picks up
+// any backlog next time.
 const MAX_DRAIN_BYTES_PER_CALL: u64 = 16 * 1024 * 1024;
 
-/// A running tail of one broker VM's log file. Drop-safe: dropping aborts the
-/// tail task (a plain `JoinHandle` drop would *detach* it, leaking a poll loop),
-/// so a dropped daemon can't strand forwarders. Prefer [`Self::drain_and_stop`]
-/// on teardown to capture the final lines before stopping.
+/// Forward one session’s log. Dropping this value aborts the task
+/// immediately. Use [`Self::drain_and_stop`] to include messages written
+/// since the last poll.
 pub struct BrokerLogForwarder {
     stop: Arc<Notify>,
     handle: Option<JoinHandle<()>>,
@@ -65,8 +47,8 @@ impl Drop for BrokerLogForwarder {
 }
 
 impl BrokerLogForwarder {
-    /// Start tailing `path` and forwarding lines under `session_id`, polling
-    /// every `poll_interval`. The file need not exist yet.
+    /// Poll `path` every `poll_interval` and label forwarded entries with
+    /// `session_id`. The broker can create the file after the first poll.
     pub fn spawn(path: PathBuf, session_id: SessionId, poll_interval: Duration) -> Self {
         let stop = Arc::new(Notify::new());
         let stop_task = Arc::clone(&stop);
@@ -94,9 +76,8 @@ impl BrokerLogForwarder {
         }
     }
 
-    /// Signal the tail to stop, let it do one last (bounded) drain, and await it.
-    /// Used on both the success-teardown and failure paths. Taking the handle
-    /// here means the `Drop` abort afterwards is a no-op on the finished task.
+    /// Stop polling after one final bounded read and wait for the task to
+    /// finish.
     pub async fn drain_and_stop(mut self) {
         self.stop.notify_one();
         if let Some(handle) = self.handle.take() {
@@ -105,15 +86,8 @@ impl BrokerLogForwarder {
     }
 }
 
-/// Open the broker log for reading, refusing to follow symlinks or read
-/// anything but a regular file.
-///
-/// The log path lives on a mount the broker VM can write, so it is untrusted
-/// input (see [`crate::broker_vm::BROKER_VM_SESSION_DIR`], mounted read-write).
-/// `O_NOFOLLOW` fails the open if the final component is a symlink (so the host
-/// can't be steered into reading a host file), and `O_NONBLOCK` keeps the open
-/// from blocking on a FIFO; the `is_file` check then rejects FIFOs/devices. A
-/// missing file (the broker may not have created it yet) is a plain `None`.
+/// Open a regular file without following a symlink. Ignore an absent,
+/// unreadable or unsuitable file.
 fn open_regular_no_follow(path: &Path) -> Option<std::fs::File> {
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -126,11 +100,8 @@ fn open_regular_no_follow(path: &Path) -> Option<std::fs::File> {
     Some(file)
 }
 
-/// Read from `offset` to the current end of `path` and emit every complete line
-/// the new bytes complete, advancing `offset`. A missing/unreadable/non-regular
-/// path emits nothing. Reads are chunked at [`MAX_READ_CHUNK_BYTES`] and the
-/// full backlog is drained (looping) so a bounded per-read never loses the tail,
-/// while host memory stays bounded regardless of the file's size.
+/// Read a bounded batch starting at `offset`, forwarding complete lines and
+/// saving an unfinished line for the next poll.
 fn drain_into(
     path: &Path,
     offset: &mut u64,
@@ -180,9 +151,8 @@ fn drain_into(
     }
 }
 
-/// Re-emit one broker line into the host's tracing, preserving its level and
-/// tagging it so it is distinguishable from (and greppable against) native host
-/// events.
+/// Record one message with the session ID and the severity reported by the
+/// broker.
 fn forward_line(session_id: SessionId, raw: &[u8]) {
     let full = String::from_utf8_lossy(raw);
     let level = classify_broker_line(&full);
@@ -237,16 +207,8 @@ fn truncate_for_forward(line: &str) -> String {
     format!("{}{TRUNCATION_MARKER}", &line[..end])
 }
 
-/// Reassembles a byte stream delivered in arbitrary chunks into complete,
-/// newline-terminated lines. Bytes after the final `\n` are held as a partial
-/// until their newline arrives. Pure; the unit of correctness the tail loop is
-/// built on.
-///
-/// The partial is capped at [`MAX_LINE_BYTES`]: a broker line longer than that
-/// (or one whose newline never arrives) has its overflow discarded, so a
-/// guest-writable log with a giant unterminated line can't make the host retain
-/// an unbounded buffer despite the per-read cap. The capped line is still
-/// emitted on its newline and further truncated at forward time.
+/// Keep a partial line between reads. A read can end inside a UTF-8
+/// character, so assemble the bytes before decoding them.
 #[derive(Default)]
 struct LineReassembler {
     partial: Vec<u8>,

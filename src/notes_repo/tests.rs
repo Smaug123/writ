@@ -1,4 +1,5 @@
-//! Tests for the shared bare-repo notes wrapper (ref writes, fetch, atomic update). Split out of `notes_repo.rs` (an inline `#[cfg(test)]` module); tests unchanged.
+//! Check how the shared bare repository reads, updates, synchronises and compacts
+//! Git notes.
 
 use super::compaction::{CompactionTrigger, LooseObjectCount, PackCount};
 use super::*;
@@ -764,13 +765,9 @@ fn read_note_at_seed_returns_none_when_other_seed_was_written() {
     assert!(res.is_none(), "expected None for seed-B, got: {res:?}");
 }
 
-/// Read-path side-effect regression: probing for an absent note
-/// must not materialise the seed blob in the object database.
-/// The previous implementation called `git hash-object -w`, which
-/// silently wrote a dangling seed blob on every read — polluting
-/// the repo and breaking the helper on read-only mirrors. Pin
-/// the no-write property by counting loose objects across the
-/// probe.
+/// Looking up a missing note should work on a read-only mirror. Count loose
+/// objects before and after the lookup to catch an accidental write of the seed
+/// blob.
 #[test]
 fn read_note_at_seed_does_not_write_seed_blob_to_object_database() {
     fn count_loose_objects(repo_path: &Path) -> usize {
@@ -1179,13 +1176,9 @@ fn run_git_kills_a_lingering_helper_in_the_process_group() {
 // the supervisor now owns the spawn, so it owns the observation — not what is
 // claimed or when a retry is allowed.
 
-/// A child that really ran is not retried, even when it dies by SIGKILL having
-/// written nothing to the captured streams — the case that makes replaying a
-/// mutating `git notes add` dangerous.
-///
-/// This exercises the *real* probe, so it pins production behaviour rather than
-/// the loop mechanics: the fake git records an attempt (a stand-in for committing
-/// a ref), then SIGKILLs itself.
+/// Git may update a ref and then die without printing anything. Have the child
+/// record an attempt and kill itself with SIGKILL. The retry check must recognise
+/// that the child ran, since repeating a write could change the repository twice.
 #[test]
 fn a_child_that_ran_is_not_retried_even_when_sigkilled() {
     use std::os::unix::fs::PermissionsExt;
@@ -1229,13 +1222,9 @@ fn a_child_that_ran_is_not_retried_even_when_sigkilled() {
     );
 }
 
-/// The retry loop re-runs the invocation when the probe proves the child never
-/// existed, and returns the successful attempt's output.
-///
-/// A genuinely born-dead child cannot be forged on demand — the kernel decides —
-/// so the probe is supplied here, which is what `supervised_git_probed` takes it
-/// as an argument for. The child still has to die by SIGKILL for the predicate to
-/// fire, so this drives both halves of the conjunction.
+/// Simulate a child that the probe reports never started. Make the child exit by
+/// SIGKILL as well, since both conditions are required for a retry. The caller
+/// must receive the successful retry's output.
 #[test]
 fn a_child_proven_never_to_have_existed_is_retried() {
     use std::cell::Cell;
@@ -1450,18 +1439,9 @@ fn compaction_packs_the_loose_objects_note_writes_leave_behind() {
     }
 }
 
-/// **The pack axis fires against real git, and consolidates.**
-///
-/// This is the whole point of the second dimension. Bailiff's notes repo grows
-/// chiefly by whole *packs* — one per `fetch_from_remote` — so under the
-/// loose-only policy it took roughly 2200 note writes to trip a threshold while
-/// accumulating a pack per fetch the entire time. The loose-object axis is held
-/// at `u64::MAX` here, so nothing but the pack count can have triggered this.
-///
-/// Measured rather than assumed: on git 2.54, writ's exact `GC_ARGV` collapses
-/// four packs into one. If a future git stopped consolidating, the `packs_after`
-/// assertion is what would say so — and `made_progress` would then hold the
-/// retry gate closed rather than repacking on every request forever.
+/// Fetching notes can accumulate whole packs while adding few loose objects. Set
+/// the loose-object threshold to `u64::MAX` so only the pack count can trigger
+/// compaction. Check that Git actually reduces that count.
 #[test]
 fn a_repo_over_the_pack_threshold_is_compacted_and_its_packs_consolidated() {
     let tmp = TempDir::new().unwrap();
@@ -1530,14 +1510,8 @@ fn a_repo_over_the_pack_threshold_is_compacted_and_its_packs_consolidated() {
     }
 }
 
-/// **A `.keep` pack does not count towards the limit, against a real repo.**
-///
-/// The pure rule is property-tested; this is the end-to-end half, because the
-/// claim is about what writ *measures* and the measurement reads a real
-/// directory. Counting kept packs would mean a repo holding enough of them
-/// compacts on every request for ever — `gc` cannot consolidate what it may not
-/// touch, so the count never falls, `made_progress` closes the retry gate, and
-/// an hour later it tries again.
+/// Git leaves packs with a `.keep` file alone. Counting them towards the limit
+/// would trigger compaction repeatedly without reducing the count.
 #[test]
 fn a_kept_pack_is_not_counted_towards_the_pack_threshold() {
     let tmp = TempDir::new().unwrap();
@@ -1584,15 +1558,9 @@ fn a_kept_pack_is_not_counted_towards_the_pack_threshold() {
     );
 }
 
-/// **A half-written pack does not count, against a real repo.**
-///
-/// Measured on git 2.54: a `.pack` with no `.idx` is reported under `garbage:`
-/// and excluded from `packs:`, so `gc.autoPackLimit` never sees it. Reachable
-/// here rather than hypothetical — writ kills a `gc` at
-/// `COMPACTION_GIT_TIMEOUT`, and an interrupted repack is how such a file
-/// appears. Counting it would let the repo sit permanently over the threshold on
-/// something no `gc` will consolidate: compact, fail to progress, back off an
-/// hour, repeat.
+/// An interrupted repack can leave a `.pack` file without its `.idx`. Git
+/// excludes such files from the pack count, so the broker must also ignore them
+/// when deciding whether to compact.
 #[test]
 fn a_pack_without_an_index_is_not_counted_towards_the_pack_threshold() {
     let tmp = TempDir::new().unwrap();
@@ -1630,17 +1598,10 @@ fn a_pack_without_an_index_is_not_counted_towards_the_pack_threshold() {
     );
 }
 
-/// The pack scan refuses a directory past its entry cap rather than guessing.
-///
-/// Every git invocation in this module is bounded, so an in-process `read_dir`
-/// loop that was not would be a hole in the one discipline the module is built
-/// around. A saturated count would be worse than an error: it would read as
-/// "far over the pack threshold" and provoke a full `gc` on a directory that
-/// plainly needs an operator, whereas the error closes the retry gate and leaves
-/// the repo as compaction found it.
-///
-/// Driven at a cap of two rather than the production quarter-million, because a
-/// cap whose only test is "we never reach it" is a cap nothing has exercised.
+/// Stop scanning and report an error if the directory exceeds the entry limit.
+/// Treating an incomplete scan as a large pack count could trigger a full repack
+/// without knowing what is in the directory. Set the limit to two to exercise it
+/// in a small fixture.
 #[test]
 fn the_pack_scan_refuses_a_directory_past_its_entry_cap() {
     let tmp = TempDir::new().unwrap();
@@ -1815,13 +1776,8 @@ fn notes_stay_readable_after_a_gc_prunes_the_unreachable_seed_blob() {
     );
 }
 
-/// A `git` that reports plenty of loose objects and whose `gc` behaves as told,
-/// recording each `gc` attempt as one line in `attempts`.
-///
-/// Compaction's motivating failure — a `gc` killed at the invocation deadline —
-/// cannot be provoked in a test without waiting out that deadline, and it is not
-/// the interesting part anyway: the gate turns on *any* failure. So the failure
-/// is faked and the thing actually asserted is how many times writ tries.
+/// Simulate enough loose objects to trigger compaction. Record one line in
+/// `attempts` for each `gc` so tests can check how often the broker retries.
 fn counting_git_env(bin: &Path, attempts: &Path, gc: FakeGc) -> InheritedEnv {
     fs::create_dir_all(bin).unwrap();
     // A gc that works shrinks the repo; one that is ineffective leaves the count
@@ -1978,17 +1934,8 @@ fn a_successful_compaction_leaves_the_gate_open_for_the_next_one() {
     }
 }
 
-/// The repack is bounded by the deadline *it* is given, not by whatever bound
-/// the surrounding module uses for ordinary commands.
-///
-/// This is the mechanism half of "compaction gets its own deadline". The policy
-/// half — that the deadline it gets is the longer one — is the test below; that
-/// one is a statement about which constant, and this one is a statement that the
-/// constant reaches the child at all. Neither alone is the guarantee.
-///
-/// Note what this makes possible: `counting_git_env`'s docstring records that a
-/// `gc` killed at the invocation deadline "cannot be provoked in a test without
-/// waiting out that deadline". Once the bound is a parameter, it can.
+/// Check that the compaction deadline reaches the Git process. A short deadline
+/// lets this test exercise a stalled repack quickly.
 #[test]
 fn the_repack_is_killed_at_the_deadline_compaction_was_given() {
     let tmp = TempDir::new().unwrap();
@@ -2025,16 +1972,8 @@ fn the_repack_is_killed_at_the_deadline_compaction_was_given() {
     );
 }
 
-/// Compaction's deadline is strictly longer than an ordinary notes command's.
-///
-/// This is the decision itself, as a compile-time-adjacent fact rather than a
-/// comment. A plain `gc` rewrites all packs, so its legitimate cost grows with
-/// total history, while every other command here is O(one operation) — bounding
-/// them alike is what made a large enough repo permanently uncompactable.
-///
-/// Asserted as an inequality rather than against a literal: the guarantee is the
-/// ordering, and pinning the number would make every future tuning of it look
-/// like a behaviour change.
+/// Repacking can rewrite the repository's entire history. Give it longer than an
+/// ordinary notes command, even as the exact deadlines change.
 #[test]
 fn compaction_gets_a_longer_deadline_than_an_ordinary_notes_command() {
     assert!(
@@ -2294,18 +2233,9 @@ fn the_compaction_argv_carries_no_pruning_aggression_or_lock_override() {
     }
 }
 
-/// A retry gate left behind by a *different process* is honoured.
-///
-/// This is the whole reason the gate is a file rather than an `Instant`. It was
-/// process-local first, which was right for `writd` and useless for bailiff: a
-/// one-shot CLI is born with an empty gate on every invocation, so a repo whose
-/// `gc` kept failing paid the full deadline on every `plan submit`, under a held
-/// lock, instead of once an hour.
-///
-/// Writing the file directly is exactly what "another process closed the gate"
-/// looks like from here, and asserting the attempt *count* rather than the
-/// outcome is what stops an implementation that returns `Deferred` while still
-/// shelling out to `gc` from passing.
+/// A failed compaction should delay retries even if the next request comes from a
+/// different CLI process. Write the deadline file as another process would, then
+/// verify that the broker never invoked `gc`.
 #[test]
 fn a_retry_gate_written_by_another_process_defers_compaction() {
     let tmp = TempDir::new().unwrap();
@@ -2335,14 +2265,9 @@ fn a_retry_gate_written_by_another_process_defers_compaction() {
     );
 }
 
-/// A gate further out than the backoff could ever put it is treated as expired.
-///
-/// Durability costs the monotonic clock: `Instant` could not be written to a
-/// file, so the deadline is wall-clock, and wall clocks move. Without this, a
-/// backwards jump — or a garbled write — would strand compaction closed for
-/// however long the clock was wrong, which is unbounded. The backoff is the only
-/// deadline the code can legitimately produce, so anything beyond it did not
-/// come from here.
+/// If the system clock moves backwards, a saved retry deadline can appear
+/// impossibly far away. Ignore deadlines beyond the maximum backoff so a clock
+/// change cannot prevent compaction indefinitely.
 #[test]
 fn a_gate_beyond_the_backoff_is_treated_as_expired() {
     let tmp = TempDir::new().unwrap();

@@ -1,14 +1,5 @@
-//! The host socket's version handshake: one rule for the whole connection.
-//!
-//! [`admit`] is a pure function of `(handshake state, message)`, so the rule can
-//! be stated and tested without a socket, and `handle_connection` is left
-//! holding only the state. The alternative — checking a version per message
-//! variant — would have to be re-decided by every future capability, and the
-//! thing being protected is the *connection*: nothing may be dispatched on it
-//! until the peer has said what it speaks.
-//!
-//! See [`HOST_PROTOCOL_VERSION`] for why the check exists and what it does and
-//! does not buy.
+//! Check the host protocol version once, before handling requests. [`admit`]
+//! decides what to do with each message without reading or writing a socket.
 
 use crate::protocol::framing::write_frame;
 use crate::protocol::{ClientMessage, HOST_PROTOCOL_VERSION, ServerMessage};
@@ -16,43 +7,30 @@ use crate::protocol::{ClientMessage, HOST_PROTOCOL_VERSION, ServerMessage};
 /// Where a connection is in its handshake.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub(super) enum Handshake {
-    /// Nothing has been dispatched on this connection, and nothing will be
-    /// until a matching [`ClientMessage::Hello`] arrives.
+    /// The client must send [`ClientMessage::Hello`] before any requests can be
+    /// handled.
     #[default]
     AwaitingHello,
-    /// The peer declared [`HOST_PROTOCOL_VERSION`]; requests may flow.
+    /// The client and broker agree on [`HOST_PROTOCOL_VERSION`].
     Negotiated,
 }
 
-/// What a connection should do with its next message.
-///
-/// A DU rather than a `Result<(), ServerMessage>` because there are three
-/// outcomes, not two, and the caller acts differently on each: only
-/// [`Self::Dispatch`] reaches [`dispatch_message`](super::dispatch_message), and
-/// only [`Self::Refused`] closes the connection.
+/// How the socket loop should handle this message.
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum Admission {
-    /// The handshake succeeded. Write this reply and move to
-    /// [`Handshake::Negotiated`]; nothing was dispatched.
+    /// Write the handshake reply and switch to [`Handshake::Negotiated`].
     Accepted(ServerMessage),
     /// Hand the message to the dispatcher.
     Dispatch,
-    /// Write this reply and close the connection. **Nothing was dispatched** —
-    /// which is the whole point, since the failure this prevents is a daemon
-    /// that acts on a request whose answer the caller cannot read.
+    /// Write the refusal and close the connection without handling the request.
     Refused(ServerMessage),
 }
 
-/// Decide what to do with `message`, given where the connection's handshake has
-/// got to.
-///
-/// Every refusal is a [`ServerMessage::Error`], never a new variant, and that is
-/// load-bearing rather than lazy: `ServerMessage` is `#[serde(tag = "type")]`,
-/// so an unknown tag is a deserialization error at the peer. A refusal the
-/// refused peer cannot parse is not a refusal — it is the original bug wearing a
-/// different name. `Error` is the one variant every shipped version has
-/// understood, so it is the only thing safe to refuse *with*.
+/// Accept a matching greeting, dispatch a request after the handshake, or send
+/// [`ServerMessage::Error`] and close the connection.
 pub(super) fn admit(handshake: Handshake, message: &ClientMessage) -> Admission {
+    // Older clients understand Error. A new reply type for refusals could leave the
+    // very clients we need to warn unable to parse the reply.
     match (handshake, message) {
         (
             Handshake::AwaitingHello,
@@ -102,20 +80,11 @@ pub(super) fn admit(handshake: Handshake, message: &ClientMessage) -> Admission 
 const UPGRADE_HINT: &str = "writ and writd are one build: restart writd after upgrading, and check that the \
      `writ` on your PATH comes from the same build.";
 
-/// Perform the **broker side** of the handshake on a freshly-accepted
-/// connection: read one line, and answer it per `admit`. Returns whether the
-/// connection may now carry requests.
+/// Answer the client's first line using the broker's version check. A test broker
+/// can call this once before returning scripted replies.
 ///
-/// `pub` for the stub brokers that stand in for writd in tests (bailiff has
-/// two, `writ_client` a third). They exist to script canned replies, and the
-/// moment the daemon grew a handshake every one of them became a *second*
-/// implementation of it — which is the shape that drifts. Routing them through
-/// this means a stub cannot accept a version the daemon would refuse, and a
-/// future bump reaches all four call sites at once.
-///
-/// It reads exactly one line and writes exactly one, so a caller that scripts
-/// replies keeps its own lockstep with the client's *requests* rather than
-/// having to know a handshake happened at all.
+/// Returns `true` when the handshake succeeded. On refusal, writes the error and
+/// returns `false`. An immediate end of input also returns `false`.
 pub async fn answer_host_handshake<R, W>(reader: &mut R, writer: &mut W) -> std::io::Result<bool>
 where
     R: tokio::io::AsyncBufRead + Unpin,

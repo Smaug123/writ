@@ -1,9 +1,8 @@
-//! CLI helpers extracted from the `writ` binary so the binary stays
-//! focused on clap-derive types and dispatch. Pure helpers and output
-//! writers live here so they can be unit-tested without the binary's
-//! socket/argv machinery in the way.
+//! Parse `writ` command arguments, choose a VM image and format the results of
+//! broker requests.
 
 pub mod identity;
+pub mod interactive;
 pub mod output;
 pub mod parse;
 pub mod workspace;

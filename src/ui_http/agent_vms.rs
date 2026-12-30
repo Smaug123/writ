@@ -1,11 +1,5 @@
-//! `/v1/agent-vms` list and detail handlers.
-//!
-//! Both routes join the agent VM daemon's runtime view with the audit
-//! `session` row and the `current_run_id` derived from the most recent
-//! `agent_run`. The daemon is optional at broker boot, so when it is
-//! absent the list endpoint returns an empty array and the detail
-//! endpoint returns `unknown_session` — neither leaks the missing
-//! sub-system to the client.
+//! List active VM sessions or look up one session by ID. Without a VM daemon, the
+//! list is empty and a lookup returns `unknown_session`.
 
 use crate::agent_run::AgentRunId;
 use crate::agent_vm_lifecycle::AgentVmSessionStateStatus;
@@ -16,20 +10,20 @@ use serde::Serialize;
 
 use super::{UiHttpErrorTag, UiHttpResponse, UiHttpService};
 
+/// VM sessions, newest first. Entries without a recorded opening time come last.
 #[derive(Serialize)]
 pub struct AgentVmListResponse {
     pub agent_vms: Vec<AgentVmRow>,
 }
 
+/// A single session with the same JSON fields as an entry in the VM list.
 #[derive(Serialize)]
 pub struct AgentVmDetailResponse {
     #[serde(flatten)]
     pub row: AgentVmRow,
 }
 
-/// One row of `/v1/agent-vms`: the VM daemon's session info joined with
-/// the audit session row (label, agent kind/model, open/close times) and
-/// the latest agent-run identifier on that session, if any.
+/// Runtime details for a VM session, together with any matching audit record.
 #[derive(Serialize)]
 pub struct AgentVmRow {
     pub session_id: SessionId,
@@ -44,6 +38,7 @@ pub struct AgentVmRow {
     pub agent_model: Option<String>,
     pub opened_at: Option<UnixMillis>,
     pub closed_at: Option<UnixMillis>,
+    /// The most recently requested run for this session, even if it has finished.
     pub current_run_id: Option<AgentRunId>,
 }
 
@@ -57,10 +52,8 @@ pub(super) async fn list(service: &UiHttpService) -> UiHttpResponse {
         Err(err) => return UiHttpResponse::error_internal(err.to_string()),
     };
 
-    // One batched join for the whole listing. Per-VM lookups meant two
-    // SQLite round trips *and two mutex acquisitions* per VM per
-    // request, which is the one place in this endpoint that grows with
-    // the fleet.
+    // Read the audit records together so we don't take the database lock
+    // twice per VM on every refresh.
     let ids: Vec<SessionId> = infos.iter().map(|info| info.session_id).collect();
     let joined = match service.audit().sessions_with_latest_run(&ids) {
         Ok(joined) => joined,

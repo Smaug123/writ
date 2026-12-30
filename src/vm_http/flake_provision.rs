@@ -1,19 +1,10 @@
-//! Flake-input provisioning: serves the per-session VM-facing
-//! `POST /v1/nix/flake/provision` endpoint.
+//! Cache a flake's locked inputs for a guest running `nix develop`.
 //!
-//! The guest sends only `(repo, rev)` coordinates — never flake content. The
-//! broker re-derives the checkout from its own retained bare mirror (the
-//! `(repo, rev)` cache the clone handler populates), runs `nix flake archive`
-//! against the committed, locked inputs, and merges them into the shared
-//! content-addressed cache the nix-cache endpoint already serves local-first.
-//! The guest then realises those inputs through the substituter it already
-//! trusts, so `nix develop` evaluates the locked flake without contacting
-//! github — preserving the no-egress trust model.
-//!
-//! The heavy lifting (mirror lookup, materialise, `nix flake archive`) lives in
-//! [`crate::flake_provision_from_mirror`]; this module owns the HTTP shell —
-//! request parsing, session preflight, grant re-check — and drives the admitted
-//! run through the [`broker_effect`] guard, which owns the audit pair.
+//! For `POST /v1/nix/flake/provision` the guest supplies a repository and commit.
+//! The broker checks the session's access and reads the flake from its own mirror
+//! of that commit. [`crate::flake_provision_from_mirror`] runs Nix on the host.
+//! The guest can then fetch the inputs from the broker's Nix cache without
+//! connecting to GitHub.
 
 use std::sync::Arc;
 
@@ -42,10 +33,7 @@ use super::broker_effect::{
 };
 use super::{VmHttpDispatch, VmHttpRequest, VmHttpResponse, VmHttpSession, VmHttpStatus};
 
-/// The host paths, bounds, and caches a session needs to provision flake
-/// inputs from a retained mirror. The `mirror_cache` is the same `(repo, rev)`
-/// store the clone handler retains into; the provisioning config's cache dir is
-/// the same shared CA cache the nix-cache endpoint serves local-first.
+/// The Git mirrors to read and the Nix archive settings to use for this session.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VmHttpFlakeProvisionConfig {
     provision: MirrorFlakeProvisionConfig,
@@ -53,6 +41,8 @@ pub struct VmHttpFlakeProvisionConfig {
 }
 
 impl VmHttpFlakeProvisionConfig {
+    /// Supply the same mirror cache as the Git clone handler and the same binary
+    /// cache directory as the Nix cache service.
     pub fn new(provision: MirrorFlakeProvisionConfig, mirror_cache: MirrorCache) -> Self {
         Self {
             provision,
@@ -61,12 +51,15 @@ impl VmHttpFlakeProvisionConfig {
     }
 }
 
+/// Handles guest requests to cache the inputs of a previously cloned flake.
 pub struct VmHttpFlakeProvisionService<S: SecretStore> {
     broker_state: Arc<BrokerState<S>>,
     config: VmHttpFlakeProvisionConfig,
 }
 
 impl<S: SecretStore> VmHttpFlakeProvisionService<S> {
+    /// Check requests against the supplied broker state and use `config` for host
+    /// operations.
     pub fn new(broker_state: Arc<BrokerState<S>>, config: VmHttpFlakeProvisionConfig) -> Self {
         Self {
             broker_state,
@@ -84,10 +77,12 @@ impl<S: SecretStore> Clone for VmHttpFlakeProvisionService<S> {
     }
 }
 
+/// Does this target name the flake provisioning endpoint?
 pub(super) fn is_flake_provision_target(target: &str) -> bool {
     target == VM_FLAKE_PROVISION_PATH
 }
 
+/// Handle a provisioning request for an authenticated guest.
 pub(super) async fn route_flake_provision_request<S: SecretStore + Send + Sync>(
     session: &VmHttpSession,
     request: &VmHttpRequest,
@@ -100,11 +95,8 @@ pub(super) async fn route_flake_provision_request<S: SecretStore + Send + Sync>(
     handle_flake_provision_dispatch(session, &body, service).await
 }
 
-/// Drive a provisioning request through the `broker_effect` guard: everything
-/// that can refuse *without attempting an effect* runs first
-/// ([`FlakeProvisionEffect::admit`]), and only an admitted run reaches the
-/// driver, which begins the request row, runs `nix flake archive`, and completes
-/// the outcome row.
+/// Check the session, mirror and lock locally. Record the request before asking
+/// Nix to fetch anything.
 async fn handle_flake_provision_dispatch<S: SecretStore + Send + Sync>(
     session: &VmHttpSession,
     body: &[u8],
@@ -120,9 +112,7 @@ async fn handle_flake_provision_dispatch<S: SecretStore + Send + Sync>(
     }
 }
 
-/// Test-only wrapper returning the buffered response directly — a provisioning
-/// response never streams — so the example-based tests read the
-/// [`VmHttpResponse`] unchanged.
+/// Extract the buffered response for tests. This endpoint never streams.
 #[cfg(test)]
 async fn handle_flake_provision_request<S: SecretStore + Send + Sync>(
     session: &VmHttpSession,
@@ -134,23 +124,14 @@ async fn handle_flake_provision_request<S: SecretStore + Send + Sync>(
         .into_buffered()
 }
 
-/// The outcome of pre-flighting a request: either an admitted effect for the
-/// driver, or a response given *without* beginning an audit row.
+/// Whether a request needs a fetch or can be answered locally.
 enum FlakeProvisionAdmission {
     Admitted(FlakeProvisionEffect),
-    /// A client error, a cache miss, or a repository whose committed lock the
-    /// classifier refuses. None of these attempted an effect, so none is
-    /// audited — the reject-before-begin path.
+    /// A refusal or cache miss. There was no fetch to record.
     Answered(VmHttpResponse),
 }
 
-/// An admitted provisioning run modelled as a [`BrokeredEffect`]. The driver
-/// owns the audit sequencing, so the `nix flake archive` run cannot reach the
-/// host without its `(request, outcome)` pair being recorded.
-///
-/// It borrows nothing: admission bakes the plan, the materialised checkout, and
-/// the derived request-row fields into the effect, so neither the service nor
-/// its `SecretStore` parameter appears here.
+/// The checkout to archive and the fields the broker needs to audit the request.
 struct FlakeProvisionEffect {
     request_id: RequestId,
     session_id: SessionId,
@@ -401,13 +382,9 @@ fn authorize_repo<S: SecretStore + Send + Sync>(
     }
 }
 
-/// Map a provision failure onto a VM-safe response. A repository whose
-/// committed lock cannot be auto-provisioned (missing lock, or an input the
-/// classifier refuses) is reported as [`VmFlakeProvisionErrorCode::Unprovisionable`]
-/// with a message drawn from the lock itself — repo content, not host state.
-/// Every other failure (git, nix, I/O, audit) is a host-side
-/// [`VmFlakeProvisionErrorCode::ProvisionFailed`] whose detail is logged but
-/// never returned, so the response cannot leak host paths.
+/// Explain a missing or unsupported lock to the guest using details from the
+/// repository. Keep other diagnostics in the host log because they may include
+/// host paths.
 fn provision_error_response(err: &MirrorFlakeProvisionError) -> VmHttpResponse {
     match err {
         MirrorFlakeProvisionError::Provision(provision_err) => {

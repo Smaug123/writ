@@ -1,10 +1,8 @@
-//! Daemon-owned agent VM lifecycle orchestration.
+//! How `writd` starts and stops agent VMs and cleans up after a restart.
 //!
-//! This module is the bridge between the Unix-socket broker protocol, the
-//! managed Apple-container lifecycle runner, and the per-session VM HTTP
-//! runtime. It keeps the authority-bearing ordering local: bind the VM HTTP
-//! listener, install PF for the selected port through managed start, then
-//! spawn the HTTP task only after the VM lifecycle reports success.
+//! For a host broker, the daemon binds a socket to reserve a port. It asks
+//! the firewall helper to allow that port during VM startup. The daemon must
+//! have a listening broker before it signals the guest to begin work.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::Ipv4Addr;
@@ -70,37 +68,29 @@ use guest_command::{
 };
 
 mod run_outcome;
+pub(crate) use run_outcome::wait_for_agent_run_end;
 pub use run_outcome::{WaitForAgentRunOutcomeError, wait_for_agent_run_outcome};
 
-/// The `AgentVmDaemon` method impl (session start/stop/reconcile orchestration)
-/// lives here; the struct and its supporting types stay in this module. Split
-/// out to keep `agent_vm_daemon.rs` readable.
 mod daemon_impl;
 
 pub const AGENT_VM_NIX_CACHE_URL_ENV: &str = "WRIT_NIX_CACHE_URL";
-/// The strict, pre-warm-only substituter URL. Injected only when the broker has
-/// a `nix_prewarm_cache_dir` configured: its presence is what switches the
-/// guest's devShell warm onto the local-only `/v1/nix/prewarm` view. Absent (no
-/// pre-warming in this deployment), the warm keeps the session-default proxied
-/// substituter, exactly as before. Same env-var name the guest reads as
-/// [`crate::vm_git::VM_NIX_PREWARM_URL_ENV`] — this is the host-facing alias.
+/// Set this URL when the broker has a local pre-warm cache. The guest then
+/// prepares its Nix development shell using only the broker’s
+/// `/v1/nix/prewarm` endpoint. Otherwise it uses the session’s usual cache
+/// proxy.
 pub use crate::vm_git::VM_NIX_PREWARM_URL_ENV as AGENT_VM_NIX_PREWARM_URL_ENV;
-/// The guest's home directory.
-///
-/// Set only for the locked profile, whose workload is not root; see
-/// [`Ipv6IsolationMode::runs_as_the_locked_identity`]. Every other mode takes
-/// the image's own value.
+/// The locked profile gives the unprivileged workload its own writable home.
+/// Other profiles use the image’s `HOME`.
 pub const AGENT_VM_HOME_ENV: &str = "HOME";
 pub const AGENT_VM_NIX_BASIC_LOGIN_ENV: &str = "WRIT_NIX_BASIC_LOGIN";
 pub const AGENT_VM_NIX_NETRC_ENV: &str = "WRIT_NIX_NETRC";
 pub const AGENT_VM_NIX_NETRC_PATH: &str = "/run/writ-agent-vm/netrc";
 pub const AGENT_VM_NIX_TRUSTED_PUBLIC_KEYS_ENV: &str = "WRIT_NIX_TRUSTED_PUBLIC_KEYS";
 pub const AGENT_VM_NIX_CONF_DIR_ENV: &str = "NIX_CONF_DIR";
-/// The boot-time egress gate's expected IPv6 posture, set from the lifecycle
-/// `ipv6_mode`: `1` (the guest must hold no global-scope IPv6 address) only for
-/// `Ipv4OnlyNoGuestIpv6`, `0` for `DualStackRequired` (which provisions a ULA
-/// deliberately). The IPv4-egress and broker checks are mode-independent and
-/// always run; only the no-IPv6 assertion is gated on this.
+/// Set to `1` for either IPv4-only profile. The guest must then have no
+/// global-scope IPv6 address at boot. Dual-stack sessions set this to `0`.
+/// Every profile still checks that the guest can reach the broker and cannot
+/// reach the public internet over IPv4.
 pub const AGENT_VM_EGRESS_GATE_REQUIRE_NO_IPV6_ENV: &str = "WRIT_EGRESS_GATE_REQUIRE_NO_IPV6";
 pub const AGENT_VM_NIX_CONF_DIR: &str = "/run/writ-agent-vm/nix-conf";
 const AGENT_VM_WORKSPACE_BROKER_READY_PATH: &str = "/run/writ-agent-vm/broker-ready";
@@ -116,27 +106,15 @@ const BROKER_VM_READY_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const AGENT_VM_WORKSPACE_BOOTSTRAP_SLOW_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const AGENT_VM_WORKSPACE_BOOTSTRAP_QUICK_POLLS: u32 = 10;
 const AGENT_VM_WORKSPACE_BOOTSTRAP_FAILURE_MESSAGE_LIMIT: usize = 16 * 1024;
-/// Hard cap on the bytes captured from a single guest `container exec` during
-/// the workspace-bootstrap wait. The inspect script's payload is a
-/// guest-controlled failure file (read from inside a VM we treat as
-/// compromised); without a cap a hostile guest could stream unbounded output
-/// and exhaust host memory. This is the authority-side backstop: it does not
-/// rely on the guest cooperating, and exceeding it is treated as abuse that
-/// fails the bootstrap.
+// Limit each `container exec` response on the host. A guest controls the
+// failure file and could otherwise exhaust host memory. Exceeding this limit
+// fails startup.
 const AGENT_VM_CONTAINER_EXEC_OUTPUT_LIMIT: usize = 1024 * 1024;
-/// How many trailing bytes of the guest's `bootstrap-failed` file the inspect
-/// script cooperatively `tail`s. The guest writes the *whole* failure stream
-/// (see `guest_command`'s `GUEST_WORKSPACE_BOOTSTRAP_TAIL`), which for a large
-/// Nix warm can far exceed the capture cap. Because the actionable Nix error
-/// prints last, tailing guest-side delivers it within the cap, so
-/// [`normalise_workspace_bootstrap_failure_message`] still receives the tail it
-/// is designed to keep — a plain `cat` of a multi-MiB failure would instead
-/// trip the head-truncation cap and discard the diagnosis. Larger than the
-/// message limit so `normalise` still marks the result truncated, and (asserted
-/// below) strictly under the capture cap so a well-behaved guest never trips
-/// [`AgentVmDaemonError::WorkspaceBootstrapOutputTooLarge`]. This is an
-/// ergonomics aid, not a security bound: a hostile guest that ignores it is
-/// still caught by the authority-side cap.
+// Nix can print megabytes of progress before the line that explains a
+// failure. Ask the guest for the end of the file so that line survives the
+// host’s capture limit. Request more than the message limit so we can tell
+// when to mark the message as truncated. The host enforces its own limit even
+// if the guest ignores this request.
 const AGENT_VM_WORKSPACE_BOOTSTRAP_FAILURE_TAIL_CAPTURE: usize =
     4 * AGENT_VM_WORKSPACE_BOOTSTRAP_FAILURE_MESSAGE_LIMIT;
 const _: () = assert!(
@@ -144,136 +122,101 @@ const _: () = assert!(
     "the cooperative failure tail must stay below the exec capture cap so a \
      well-behaved guest never trips WorkspaceBootstrapOutputTooLarge",
 );
-/// Prepended to a truncated failure message. The marker leads (rather than
-/// trails) because the truncation keeps the *tail* of the output: Nix prints the
-/// line that actually explains the failure last, after a long run of
-/// `copying path ...` substitution progress.
+// We keep the end of a long failure message, so mark the missing part at the
+// beginning.
 const AGENT_VM_WORKSPACE_BOOTSTRAP_FAILURE_TRUNCATION_MARKER: &str = "[truncated]\n";
 const AGENT_VM_WORKSPACE_BOOTSTRAP_PREWARM_SAMPLE_LIMIT: usize = 5;
 
+/// Settings for the VM, the HTTP broker and the directory where the daemon
+/// saves agent logs.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AgentVmDaemonRuntimeConfig {
     lifecycle: AgentVmLifecycleRuntimeConfig,
     vm_http: VmHttpRuntimeConfig,
-    /// Where per-run stdout/stderr logs go. Configured at the top level of the
-    /// daemon config, not in `vm_http` (see
-    /// [`DaemonConfig::agent_run_log_root`](crate::config::DaemonConfig::agent_run_log_root));
-    /// the agent-VM runtime holds it because the VM arm is what writes there.
+    /// Directory for each run’s standard output and error logs. Set in the
+    /// top-level daemon configuration.
     agent_run_log_root: crate::config::AgentRunLogRoot,
 }
 
-/// Host facts the broker-VM (`broker_placement = vm`) arm needs that are *not*
-/// fields of the parsed config: the raw host config text `broker_config_json`
-/// derives the broker config from, and the host's **effective** audit DB path
-/// (after the `--audit-db` override / config / default are resolved) the broker
-/// reopens through the mounted audit directory. Bundled so they are present as a
-/// unit — both or neither — and only for the vm arm.
+/// The broker VM needs both the raw host configuration and the audit database
+/// path that `writd` actually opened, including any `--audit-db` override.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct BrokerVmHostFacts {
     host_config_json: String,
     host_audit_db: PathBuf,
 }
 
+/// How the daemon allocates subnets, launches guests and finds sessions to
+/// clean up.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AgentVmLifecycleRuntimeConfig {
     pool: AgentNetworkPool,
     subnet_index_min: u16,
     subnet_index_max: u16,
     state_store: AgentVmSessionStateStore,
-    /// What the operator configured, not what a session runs under. A closed
-    /// profile still has to be representable here, because `writd` must start
-    /// under one: the sessions already running need stopping and reconciling.
-    /// [`ConfiguredIpv6Profile::admit`] is what turns it into an active mode,
-    /// and it is the only thing that does.
+    /// The operator’s choice. Even if this host cannot start new sessions
+    /// under that profile, `writd` must be able to stop and clean up existing
+    /// ones.
     ipv6_profile: ConfiguredIpv6Profile,
     broker_placement: BrokerPlacement,
     image: ContainerImage,
-    /// Image for the dedicated broker VM, required only when
-    /// `broker_placement == Vm` (the `new` constructor enforces this). `None`
-    /// for the host-broker path, which runs no second VM.
+    /// Required when a separate VM runs the broker.
     broker_image: Option<ContainerImage>,
-    /// Host facts the vm arm needs (raw config text, effective audit DB path),
-    /// attached post-construction by [`Self::with_broker_vm_host_facts`] because
-    /// they are runtime facts (the file's raw text; the resolved audit path), not
-    /// parsed config fields. Retained only for `broker_placement == Vm`; `None`
-    /// for host placement and until the builder runs.
+    /// Set by [`Self::with_broker_vm_host_facts`] for a separate broker VM.
     broker_vm_host_facts: Option<BrokerVmHostFacts>,
     resources: AgentVmResources,
     tools: AgentVmToolPaths,
 }
 
-/// A live VM session and, for agent runs, its claim on the concurrency bound.
-///
-/// The slot is *inside* the map value rather than in a second map keyed by
-/// session id, so removing the session releases the slot by construction. Two
-/// maps that must be kept in step would be one more place to forget, and a
-/// forgotten release leaks a permit permanently — the bound would shrink by one
-/// every time, until nothing could run at all.
+/// A running HTTP session and the agent run slot it holds. Removing the
+/// session releases the slot.
 struct RunningAgentVm {
     session: RunningVmHttpSession,
-    /// `None` for sessions that are not agent runs (the broker VM), and for
-    /// sessions reattached at boot: writd counts new starts, not a state that
-    /// already exists, so a restart with more live sessions than the limit comes
-    /// up over-subscribed and drains back under as they end.
+    /// Only new agent runs consume slots. A reattached session can therefore
+    /// put the daemon over its limit until sessions end.
     _slot: Option<crate::server::AgentRunSlot>,
 }
 
+/// Manage agent VMs on this host. Each daemon needs exclusive use of its
+/// session state directory.
 pub struct AgentVmDaemon {
     config: AgentVmDaemonRuntimeConfig,
     running: Mutex<HashMap<SessionId, RunningAgentVm>>,
-    /// Serialises the load-state → choose-subnet → write-`Starting`-record
-    /// window so concurrent starts cannot pick the same subnet index. Held
-    /// only across that fast window; the slow VM boot in
-    /// [`complete_agent_vm_session_start`] runs unlocked so unrelated sessions
-    /// can boot in parallel.
+    // Hold this while choosing a free subnet and recording the claim. Release
+    // it before booting so sessions with different subnets can start in
+    // parallel.
     subnet_allocation_lock: Mutex<()>,
-    /// Serialises admission gathering.
-    ///
-    /// Deciding the locked profile is five host probes, and they ask a
-    /// question about the *host* — every concurrent start would run them to
-    /// learn the same thing. Without this, the number of subprocesses writd
-    /// runs to refuse a start is the number of clients that can connect times
-    /// five. The agent-run route bounds that with its queue place; the raw
-    /// start route has no such bound before the decision, and the subnet lock
-    /// it does take comes after.
-    ///
-    /// The cost is that concurrent askers queue rather than share: the Nth
-    /// waits out N gatherings. That is the trade taken deliberately — handing
-    /// a waiter the answer gathered before it asked would admit a session on
-    /// evidence that predates the request, and this gate is the wrong place
-    /// to introduce staleness. Each gathering is bounded by its probes' own
-    /// deadlines, and every other profile takes this lock without holding it
-    /// across anything.
+    // Run one set of host probes at a time. A direct session start has no
+    // queue limit, so otherwise every connecting client could launch five
+    // subprocesses at once. Each request waits for fresh evidence collected
+    // after it arrived. Each probe has its own deadline.
     admission_lock: Mutex<()>,
-    /// Per-session lifecycle locks keyed by [`SessionId`]. Start and stop of
-    /// the *same* session serialise here; unrelated sessions don't. Entries
-    /// are evicted once no other task holds a handle.
+    // Keep start and stop in order for the same session. Drop the entry when
+    // the last user releases the lock.
     session_locks: Mutex<HashMap<SessionId, Arc<Mutex<()>>>>,
     /// Agent runs that have been accepted — their ids returned to a caller —
     /// but have not yet started.
     accepted_agent_runs: Arc<AcceptedAgentRunRegistry>,
-    /// Host-observed broker reachability per running session, published by the
-    /// network-health monitor and read by [`Self::list_sessions`]. Transient
-    /// runtime state — deliberately not persisted to the lifecycle record.
+    /// The latest broker reachability check for each running session. These
+    /// observations expire when the daemon exits.
     network_health: Arc<std::sync::Mutex<HashMap<SessionId, NetworkHealth>>>,
-    /// The single daemon-lifetime network-health monitor, spawned lazily on the
-    /// first session start (it needs an [`AuditLog`] handle, which arrives with
-    /// the start request, not at construction).
+    // Start one monitor when the first request supplies an audit log handle.
     health_monitor: std::sync::Mutex<Option<NetworkHealthMonitorHandle>>,
-    /// Live `broker_placement = vm` sessions, each mapped to the forwarder
-    /// tailing its broker VM's mirrored log file. The vm arm keeps no in-process
-    /// broker (so nothing in `running`), but the session is still runtime-attached
-    /// to this daemon; this map lets [`Self::list_sessions`] report it as attached
-    /// rather than orphaned, and lets teardown drain+stop the log tail.
+    // A dedicated broker VM has no entry in `running`. Keeping its log
+    // forwarder here lets us report the session as attached and drain the log
+    // when the session ends.
     vm_broker_attached: Mutex<HashMap<SessionId, BrokerLogForwarder>>,
 }
 
+/// The session ID and broker URL for a guest that completed setup.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AgentVmStarted {
     session_id: SessionId,
     broker_url: String,
 }
 
+/// The IDs and broker URL for a started agent run. Use the run ID to look up
+/// its eventual result.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AgentRunStarted {
     session_id: SessionId,
@@ -281,25 +224,18 @@ pub struct AgentRunStarted {
     broker_url: String,
 }
 
-/// An agent run writd has named but not yet started.
+/// A run waiting for a slot. You can give the caller both IDs immediately, so
+/// they can stop the run while it waits.
 ///
-/// The value that makes the two halves of a start separable:
-/// [`AgentVmDaemon::accept_agent_run_session`] produces one without awaiting
-/// anything, and [`AgentVmDaemon::complete_agent_run_session`] consumes it. In
-/// between, a caller can be told what its run is called.
-///
-/// Opaque by construction. It carries a queue place and a stop registration
-/// whose invariants only the daemon can keep, so the fields stay private and
-/// the only thing a holder can do with it — beyond reading the two ids — is
-/// hand it back.
+/// Pass this value to [`AgentVmDaemon::complete_agent_run_session`] to start
+/// the run. Dropping it cancels the reservation and frees its place in the
+/// queue. The daemon has yet to open an audit session or boot a VM.
 #[derive(Debug)]
 pub struct AcceptedAgentRun {
     session_id: SessionId,
     run_id: AgentRunId,
-    /// What this run's session may start as, decided before the run had a
-    /// name. Carried rather than asked again: deciding it reads six facts off
-    /// the host, and a second reading could disagree with the one the caller
-    /// was answered on.
+    // Use the decision made when we accepted this run. Repeating the host
+    // checks could give a different answer after we replied to the caller.
     admitted: AdmittedProfile,
     label: Option<String>,
     agent_kind: AgentKind,
@@ -316,32 +252,19 @@ pub struct AcceptedAgentRun {
 }
 
 impl AcceptedAgentRun {
-    /// The audit session this run will open when it starts, and the name
-    /// `stop_session` already answers to.
+    /// Use this ID to stop the run, even while it waits in the queue.
     pub fn session_id(&self) -> SessionId {
         self.session_id
     }
 
-    /// The stable handle the VM prompt/log contract uses. No `agent_run` row
-    /// bears it yet — that is written when the run starts.
+    /// Use this ID to look up the prompt and logs once the run starts.
     pub fn run_id(&self) -> AgentRunId {
         self.run_id
     }
 }
 
-/// Which runs have been accepted and not yet started or stopped.
-///
-/// Each entry is one sender whose *only* use is being dropped: removing it both
-/// answers "is this run still going to start?" and wakes the start that is
-/// waiting for a slot. One fact in one place, so the two cannot disagree.
-///
-/// A `std::sync::Mutex` rather than a `tokio` one, so that
-/// [`AgentVmDaemon::accept_agent_run_session`] can stay a non-`async` fn — the
-/// point of accepting is that a caller gets its ids without writd awaiting
-/// anything. The lock is only ever held across a `HashMap` insert, remove or
-/// `len`, none of which can unwind, so it cannot in fact be poisoned; the
-/// accessors take the inner value on a poison result rather than adding an
-/// error case for a state that cannot arise.
+/// Runs that are still waiting to start. Removing an entry drops the sender,
+/// which wakes any task waiting for that run’s slot.
 #[derive(Debug, Default)]
 struct AcceptedAgentRunRegistry(
     std::sync::Mutex<HashMap<SessionId, tokio::sync::oneshot::Sender<std::convert::Infallible>>>,
@@ -357,32 +280,21 @@ impl AcceptedAgentRunRegistry {
         self.0.lock().unwrap_or_else(|poison| poison.into_inner())
     }
 
-    /// Take a run's registration, whether to start it or to stop it.
-    ///
-    /// One primitive for both, because they are the same act: whoever removes
-    /// the entry decides this run's fate, and the loser finds nothing. Callers
-    /// racing for that decision must hold the run's session lock, which is what
-    /// makes it a race with a winner rather than two half-effects.
+    /// Remove a pending run. Start and stop both call this under the session
+    /// lock. The first caller to remove the entry decides whether the run
+    /// starts.
     fn take(&self, session_id: SessionId) -> bool {
         self.entries().remove(&session_id).is_some()
     }
 }
 
-/// One run's entry in [`AcceptedAgentRunRegistry`], removed when this is
-/// dropped — completed, cancelled, or abandoned by a caller that simply let its
-/// [`AcceptedAgentRun`] go.
-///
-/// The registration is tied to the value rather than to a call, so accepting a
-/// run imposes no obligation on whoever accepted it. Session ids are fresh
-/// UUIDs no later request reuses, so a late removal can never take an entry
-/// belonging to a different run.
+/// Dropping a pending run also removes it from the registry. Each request has
+/// a fresh session ID, so a delayed removal can only affect its own run.
 #[derive(Debug)]
 struct AcceptedAgentRunRegistration {
     session_id: SessionId,
     registry: Arc<AcceptedAgentRunRegistry>,
-    /// Resolves when this run's entry is taken by someone else, i.e. when
-    /// `stop_session` cancels it. `Infallible`, so cancellation is the only
-    /// thing that can happen to it.
+    /// Wakes when `stop_session` removes this run from the registry.
     stopped: tokio::sync::oneshot::Receiver<std::convert::Infallible>,
 }
 
@@ -392,17 +304,12 @@ impl Drop for AcceptedAgentRunRegistration {
     }
 }
 
-/// The opaque caller-supplied tags recorded on an `agent_run` row.
-///
-/// Bundled rather than passed as two positional `Option`s because they
-/// are the same *kind* of thing — strings writ stores and never
-/// interprets — and because the two RPCs that start a run supply
-/// different subsets of them: `RunAgent` always has a purpose and never
-/// a correlation id, `StartAgentRun` the reverse. A struct makes each
-/// call site say which it is giving and which it is not.
+/// Tags that Writ stores unchanged on the audit record for a run.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct AgentRunTags {
+    /// ID supplied by `StartAgentRun` to match the run to a caller’s request.
     pub correlation_id: Option<crate::agent_run::CorrelationId>,
+    /// Reason for the run, supplied by `RunAgent`.
     pub purpose: Option<crate::agent_run::RunPurpose>,
 }
 
@@ -446,30 +353,15 @@ pub enum AgentVmDaemonError {
          clone + nix-cache + proxies only, with no agent-run route. Use broker_placement = host."
     )]
     AgentRunUnsupportedForVmBroker,
-    /// No new session may start under the configured `ipv6_mode` on this
-    /// host. Sessions already running are untouched, and `writd` itself still
-    /// starts, so they can be stopped and reconciled — neither needs the
-    /// evidence, because a persisted record carries its own mode.
-    ///
-    /// The wording lives on [`LockedV1Refused`], because the runner comes
-    /// through the same door and refuses with the same sentence.
+    /// This host cannot start a new session under the configured IPv6
+    /// profile. Existing sessions keep their recorded mode and can still be
+    /// stopped.
     #[error("no new session may start under the configured IPv6 profile: {0}")]
     Ipv6ProfileRefused(#[from] LockedV1Refused),
-    /// `broker_placement = vm` has no IPv6 confinement, so no new session under
-    /// it can be started.
-    ///
-    /// Host PF is what confines IPv6 for host placement, and it may not see
-    /// frames switched directly between two guests on the shared vmnet — so
-    /// under VM placement a guest that reacquires IPv6 can reach the broker VM,
-    /// and another session's guest, over a path nothing inspects. Closing it
-    /// needs the broker VM to install its own internal-interface firewall,
-    /// which does not exist yet.
-    ///
-    /// Refused at the start rather than degraded: an operator who has selected
-    /// this placement is told it cannot be served, instead of being given a
-    /// session whose confinement is weaker than the one the placement above it
-    /// advertises. Sessions already running are untouched; only new ones are
-    /// refused, so nothing in flight is stranded.
+    /// A dedicated broker VM cannot yet isolate IPv6 traffic between guests.
+    /// The host firewall may miss traffic that the shared network switches
+    /// directly between them. Choose `broker_placement = host` for new
+    /// sessions. Existing sessions are unaffected.
     #[error(
         "broker_placement = vm cannot confine IPv6 between guests: host PF does not see frames \
          switched directly between guests on the shared vmnet, and the broker VM does not yet \
@@ -477,23 +369,15 @@ pub enum AgentVmDaemonError {
          Use broker_placement = host."
     )]
     Ipv6ConfinementUnavailableForVmBroker,
-    /// The run was stopped while it was still queued.
-    ///
-    /// Reachable only because `StartAgentRun` returns a session id before the
-    /// start completes: the operator can name — and so stop — a run that has not
-    /// booted anything yet. Says "nothing was recorded" rather than reporting a
-    /// failed start, because that is the truth: the run never got as far as
-    /// opening its audit session.
+    /// The operator stopped this run while it was queued. The daemon never
+    /// opened an audit session or booted a VM.
     #[error(
         "agent run session {session_id} was stopped while it was still waiting for a slot, so it \
          never started: no VM was booted and nothing was recorded under it. This is the requested \
          outcome of a `writ agent-vm stop` that arrived before the run did."
     )]
     AgentRunStoppedBeforeStart { session_id: SessionId },
-    /// Refused before queueing — see [`AgentRunQueueFull`] for what it means
-    /// and why it is not a failure of the run.
-    ///
-    /// [`AgentRunQueueFull`]: crate::server::AgentRunQueueFull
+    /// The daemon had no room to queue the request.
     #[error(transparent)]
     AgentRunQueueFull(#[from] crate::server::AgentRunQueueFull),
     #[error(
@@ -561,21 +445,17 @@ pub enum AgentVmDaemonError {
     WorkspaceBootstrapOutputTooLarge { step: &'static str, limit: usize },
     #[error("agent VM workspace bootstrap failed: {message}")]
     WorkspaceBootstrapFailed { message: String },
-    /// The locked start did not reach a released workload. The session's
-    /// record says how far it got, and
-    /// [`LockedStartError::workload_may_be_running`] says whether the guest
-    /// was let go before the failure — either way the caller tears the
-    /// session down.
+    /// A locked session failed to start. Always tear it down.
+    /// [`LockedStartError::workload_may_be_running`] indicates whether the
+    /// guest could have started work before the error.
     #[error("agent VM locked start failed: {source}")]
     LockedStartFailed {
         #[source]
         source: Box<LockedStartError>,
     },
-    /// The released guest's bootstrap channel could not be read at all — a
-    /// flood past the cap, a wedged `container logs`, or a log carrying more
-    /// than one record. Distinct from a guest that *reported* a failure,
-    /// which is [`Self::WorkspaceBootstrapFailed`] whichever channel carried
-    /// it.
+    /// The daemon could not read a single bounded bootstrap record from the
+    /// guest log. A guest that reports a failure returns
+    /// [`Self::WorkspaceBootstrapFailed`] instead.
     #[error("agent VM locked bootstrap channel could not be read: {0}")]
     LockedBootstrapUnread(String),
     #[error("agent VM workspace bootstrap timed out after {timeout:?}")]
@@ -604,12 +484,8 @@ pub enum AgentVmDaemonError {
     BrokerMaterialRemove(#[from] BrokerMaterialRemoveError),
 }
 
-/// Removing a stopped session's per-session broker material dir (copied secrets
-/// included) failed. Surfaced — not swallowed — so the caller keeps the persisted
-/// state record: that record is the only reconciliation obligation, and dropping
-/// it would strand the copied secrets on disk with nothing left to drive a retry.
-/// The daemon owns the material-path policy, so this is a daemon-layer error
-/// rather than an [`AgentVmSessionManagerError`].
+/// The daemon could not remove the broker’s files, which may include copies
+/// of secrets. Keep the session record so the next boot retries removal.
 #[derive(Debug, thiserror::Error)]
 #[error("removing broker VM material dir {path} failed: {source}")]
 pub struct BrokerMaterialRemoveError {
@@ -617,20 +493,17 @@ pub struct BrokerMaterialRemoveError {
     source: std::io::Error,
 }
 
-/// Report from [`AgentVmDaemon::reconcile_persisted_sessions`].
-///
-/// On boot, every persisted session is a cleanup obligation: the previous
-/// `writd` process owned the broker bearer token, the VM HTTP listener
-/// socket, and the runtime handle, none of which survive a crash. The guest
-/// inside such a VM cannot authenticate against the new broker, so we tear
-/// down the VM, firewall, and network and close out the audit row rather
-/// than try to resume the session.
+/// Which saved sessions the daemon cleaned up at boot and which still need
+/// attention. A restarted daemon cannot resume a host broker’s session
+/// because the previous process held its socket and token.
 #[derive(Debug, Default, Eq, PartialEq)]
 pub struct AgentVmReconcileReport {
     cleaned: Vec<SessionId>,
     failed: Vec<AgentVmReconcileFailure>,
 }
 
+/// A session the daemon could not clean up at boot, with the step that failed
+/// and the underlying error.
 #[derive(Debug)]
 pub struct AgentVmReconcileFailure {
     session_id: SessionId,
@@ -638,25 +511,19 @@ pub struct AgentVmReconcileFailure {
     error: AgentVmReconcileStageError,
 }
 
-/// Which step of the per-session reconcile sequence reported the failure.
-///
-/// Ordering is `Cleanup` → `AuditClose` → `MaterialRemove` → `StateRemove`. A
-/// failure short-circuits the remaining stages so the state record is preserved
-/// for retry on the next boot.
+/// The step that failed while cleaning up a saved session. The daemon tries
+/// to close the audit session before teardown. If both fail, this report
+/// lists the teardown failure and the daemon logs the audit error.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum AgentVmReconcileStage {
-    /// Tear down the VM, firewall anchors, and network via the persisted
-    /// state record. Idempotent against partially-cleaned infrastructure.
+    /// Stop the VM and remove its firewall rules and network, including
+    /// anything left by an earlier cleanup attempt.
     Cleanup,
-    /// Close the audit-DB session row. Idempotent against already-closed
-    /// rows: the `UPDATE` only matches `closed_at IS NULL`.
+    /// Close the audit session to revoke the broker’s authority. A session
+    /// that is already closed counts as success.
     AuditClose,
-    /// Remove the per-session broker material dir (copied secrets included)
-    /// now that teardown has confirmed the broker VM — which mounts it
-    /// read-only — is gone. Ordered before `StateRemove` so a removal failure
-    /// keeps the state record, leaving the reconciliation obligation for the
-    /// next boot rather than stranding the copied secrets on disk. A no-op
-    /// (absence-based) for host placement, whose material dir never existed.
+    /// Remove the broker VM’s files, including copies of secrets, once the VM
+    /// is gone. Keep the session record until removal succeeds.
     MaterialRemove,
     /// Remove the persisted state record so the subnet index and per-session
     /// names are released for reuse.
@@ -684,6 +551,8 @@ pub enum AgentVmReconcileError {
 }
 
 impl AgentVmDaemonRuntimeConfig {
+    /// Combine the session settings with a broker that listens on `0.0.0.0`.
+    /// Any other bind address is an error.
     pub fn new(
         lifecycle: AgentVmLifecycleRuntimeConfig,
         vm_http: VmHttpRuntimeConfig,
@@ -697,15 +566,9 @@ impl AgentVmDaemonRuntimeConfig {
         })
     }
 
-    /// The daemon-level invariant [`Self::new`] enforces, over the one field it
-    /// actually reads.
-    ///
-    /// Exposed separately, and taking the bare address rather than a built
-    /// `VmHttpRuntimeConfig`, so config validation can check it as what it is:
-    /// an independent field. Demanding the whole runtime config would make this
-    /// failure hide behind any *other* fault in the section, and would push it
-    /// after the point where the section's directories get created. `new` still
-    /// calls it, so there is one definition rather than two.
+    /// Require `0.0.0.0` for the VM HTTP listener. Use this to check the
+    /// address before creating directories or building the rest of the
+    /// configuration.
     pub fn check_bind_addr(bind_addr: Ipv4Addr) -> Result<(), AgentVmDaemonRuntimeConfigError> {
         if !bind_addr.is_unspecified() {
             return Err(AgentVmDaemonRuntimeConfigError::NonWildcardVmHttpBindAddr(
@@ -715,9 +578,8 @@ impl AgentVmDaemonRuntimeConfig {
         Ok(())
     }
 
-    /// Attach the vm-arm host facts to the lifecycle config (see
-    /// [`AgentVmLifecycleRuntimeConfig::with_broker_vm_host_facts`]). A no-op for
-    /// host placement, so writd can call it unconditionally.
+    /// Supply the host configuration and audit database path for a dedicated
+    /// broker VM. A host broker ignores both arguments.
     pub fn with_broker_vm_host_facts(
         mut self,
         host_config_json: &str,
@@ -743,6 +605,12 @@ impl AgentVmDaemonRuntimeConfig {
 }
 
 impl AgentVmLifecycleRuntimeConfig {
+    /// Choose an inclusive range of subnet indices within `pool`. Reject an
+    /// empty range or an endpoint outside the pool.
+    ///
+    /// A dedicated broker VM requires its own image and an IPv4-only profile.
+    /// A host broker ignores `broker_image`. The daemon checks whether it can
+    /// actually start a session when the request arrives.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         pool: AgentNetworkPool,
@@ -800,13 +668,9 @@ impl AgentVmLifecycleRuntimeConfig {
         })
     }
 
-    /// Attach the host facts the vm broker arm needs (the raw host config text the
-    /// broker config is derived from, and the effective audit DB path). A no-op
-    /// for host placement — these are meaningless without a broker VM — so the
-    /// caller (writd) can supply them unconditionally and the Some-iff-`Vm`
-    /// invariant holds regardless. Supplied post-construction because neither is a
-    /// parsed config field: the raw text is what writd read off disk, and the
-    /// audit path is resolved from `--audit-db` / config / default.
+    /// Supply the configuration text that `writd` read and the audit database
+    /// path it resolved after applying any `--audit-db` override. A host
+    /// broker ignores both arguments.
     pub fn with_broker_vm_host_facts(
         mut self,
         host_config_json: &str,
@@ -822,9 +686,7 @@ impl AgentVmLifecycleRuntimeConfig {
         self
     }
 
-    /// Where the broker runs for this runtime. See [`BrokerPlacement`]. The
-    /// session-start path branches on this to decide whether to spin the broker
-    /// up in-process on the host (`Host`) or in a dedicated VM (`Vm`).
+    /// Where the session is configured to run its broker.
     pub fn broker_placement(&self) -> BrokerPlacement {
         self.broker_placement
     }
@@ -835,18 +697,16 @@ impl AgentVmLifecycleRuntimeConfig {
         self.broker_image.as_ref()
     }
 
-    /// The raw host config text the vm arm derives the broker config from; `Some`
-    /// only for `broker_placement == Vm` once [`Self::with_broker_vm_host_facts`]
-    /// has run.
+    /// The original configuration text, if supplied for a dedicated broker
+    /// VM.
     pub fn host_config_json(&self) -> Option<&str> {
         self.broker_vm_host_facts
             .as_ref()
             .map(|facts| facts.host_config_json.as_str())
     }
 
-    /// The host's effective audit DB path the vm arm mounts into the broker VM;
-    /// `Some` only for `broker_placement == Vm` once
-    /// [`Self::with_broker_vm_host_facts`] has run.
+    /// The resolved host audit database path, if supplied for a dedicated
+    /// broker VM.
     pub fn host_audit_db(&self) -> Option<&Path> {
         self.broker_vm_host_facts
             .as_ref()

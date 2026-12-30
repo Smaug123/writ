@@ -1,10 +1,6 @@
-//! Properties of [`super::cross_check`].
-//!
-//! The interesting question about a cross-check is not whether it catches the
-//! mismatch someone thought to write a test for — it is whether every field it
-//! claims to compare is actually compared, and whether it stays quiet when
-//! nothing is wrong. Both are properties over the whole space of runs, so both
-//! are tested that way.
+//! Generate matching audit records and signed metadata, then change one field at a
+//! time. [`super::cross_check`] should report exactly the differences introduced
+//! by each test.
 
 use super::*;
 use crate::agent_run::{
@@ -12,12 +8,8 @@ use crate::agent_run::{
 };
 use proptest::prelude::*;
 
-/// The five fields `cross_check` compares, as data.
-///
-/// Naming them lets one property say "perturb exactly this field and expect
-/// exactly its finding", which is what pins that no field is silently
-/// unchecked. A field added to the comparison without being added here shows
-/// up as a gap in this list rather than as a passing test suite.
+/// Fields that occur in both records. Each must produce its own finding when
+/// changed.
 #[derive(Clone, Copy, Debug)]
 enum ComparedField {
     Session,

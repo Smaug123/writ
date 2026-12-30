@@ -1,38 +1,21 @@
-//! The `writd broker` subcommand: a broker that serves a *single* agent-VM HTTP
-//! session on a *fixed* port, for the `broker_placement = vm` arm (see
-//! `docs/vmnet-accept-bug-and-broker-vm-plan.md`).
+//! Serve one agent’s HTTP requests from a broker VM with `writd broker`.
 //!
-//! The host launcher owns the audit session and hands this process its runtime
-//! material out-of-band: the daemon config, a [`BrokerSessionSpec`] (which
-//! session, which agent subnet, which fixed `bind_addr:broker_port`), and a
-//! bearer-token file. This process validates all of that, binds the *named*
-//! port (vs. the host daemon's OS-chosen ephemeral port), serves the session,
-//! and signals readiness by atomically creating the ready file named in the
-//! session spec only once the listener is accepting.
+//! The host opens the audit session and supplies the configuration, [session
+//! settings](BrokerSessionSpec) and a bearer token file. The broker uses the
+//! existing session and a mounted file store for secrets. It needs only the
+//! `vm_http` settings from the agent VM configuration.
 //!
-//! Differences from the host daemon (`writd` with no subcommand) are deliberate
-//! and load-bearing:
-//! - Secret store must be `file` (a host-mounted directory that must already
-//!   exist); a `keyring` store has no meaning inside the broker VM.
-//! - Only the `vm_http` slice of the agent-VM config is consumed — the lifecycle
-//!   config (subnet pool, container tooling) is the *host's* concern and is not
-//!   validated here.
-//! - The session must already be open in the shared audit DB; this process
-//!   never opens or closes sessions.
-//! - The broker serves the clone/nix-cache/proxy surface only: no agent-run
-//!   dispatch route and no git-push staging route.
+//! The broker serves repository clones, Nix cache requests and proxy traffic.
+//! The host manages the VM and the audit session. Running an agent and
+//! staging a Git push aren’t available through this broker.
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-// `tokio::time::Instant`, not `std::time::Instant`: the egress gate's deadline
-// arithmetic is then measured on the same clock as the `tokio::time::sleep`
-// between attempts. Under a real runtime the two are identical; under
-// `#[tokio::test(start_paused = true)]` both follow the virtual clock, so the
-// gate's tests can assert about causality instead of racing wall-clock against
-// a loaded machine's scheduler.
+// Use the same clock for deadlines and retry delays so tests can advance them
+// together.
 use tokio::time::Instant;
 
 use crate::audit::{AuditError, AuditLog};
@@ -51,37 +34,29 @@ use crate::vm_http::{
     bind_vm_http_listener, prepare_vm_http_session_on_listener,
 };
 
-/// How long graceful shutdown is allowed to run before the session is dropped
-/// (which aborts the runtime task). Bounds teardown so a stuck in-flight handler
-/// cannot wedge the broker open past a SIGTERM.
+/// How long to let active requests finish after a shutdown signal.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
-// The broker proves it can actually reach its GitHub API egress dependency
-// before it publishes readiness, so the agent never connects (and mints) until
-// the per-session egress NAT is forwarding. A freshly-created egress network can
-// take a few seconds to warm up; a single early mint that races that warmup
-// black-holes its SYN and times out at the connect layer (libcurl-from-inside
-// works seconds later — the failure is purely temporal). Gating readiness on a
-// real egress probe removes the race; failing loud after the deadline keeps the
-// broker's "I can mint" guarantee honest rather than serving a broker that can't.
+// A new network can take a few seconds to forward traffic. Test access to
+// GitHub before the host lets the agent send its first request.
 const EGRESS_PROBE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const EGRESS_PROBE_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const EGRESS_PROBE_INTERVAL: Duration = Duration::from_secs(2);
 const EGRESS_PROBE_DEADLINE: Duration = Duration::from_secs(90);
 
-/// Inputs for [`run_broker`]. The `writd broker` bin parses the argv paths and,
-/// crucially, reads + parses the session spec itself (so telemetry can be
-/// installed from the spec's log-file field before `run_broker` runs); interior
-/// code therefore receives the typed [`BrokerSessionSpec`], not a path. The
-/// spec also carries the ready-file target, so neither is a CLI argument — the
-/// `writd broker` argv is frozen to `--config --session-spec --bearer-token-file`.
+/// The files and session settings for [`run_broker`]. The command reads the
+/// session settings first so it can open the named log file before startup.
 #[derive(Debug, Clone)]
 pub struct BrokerArgs {
+    /// The daemon configuration as seen inside the broker VM.
     pub config: PathBuf,
+    /// The open session and the fixed address and port to serve.
     pub session_spec: BrokerSessionSpec,
+    /// The guest file containing this session’s bearer token.
     pub bearer_token_file: PathBuf,
 }
 
+/// Why a broker failed to start, serve a session or shut down.
 #[derive(Debug, thiserror::Error)]
 pub enum BrokerRunError {
     #[error("cannot read config {path}: {source}")]
@@ -106,15 +81,12 @@ pub enum BrokerRunError {
         #[source]
         source: SecretError,
     },
-    /// A config key was left to its default and the broker VM's environment
-    /// names no base directory to derive it from.
+    /// A default configuration path couldn’t be resolved inside the VM.
     #[error(transparent)]
     BaseDir(#[from] BaseDirError),
     #[error("broker mode requires an `agent_vm` config section to source the vm_http runtime")]
     AgentVmConfigMissing,
-    /// Carries the whole report, not one failure: the broker VM's stderr is
-    /// often all the operator sees of a version-skewed or malformed config, so
-    /// it should name every problem at once.
+    /// All problems found in the broker’s HTTP configuration.
     #[error("invalid vm_http config: {0}")]
     VmHttpConfig(#[from] Errors<AgentVmHttpConfigError>),
     #[error(transparent)]
@@ -170,10 +142,8 @@ pub enum BrokerRunError {
     },
 }
 
-/// Open the secret store, enforcing the broker-mode invariant that it is a
-/// `file` store that *already exists* — `FileSecretStore::open` (not
-/// `create_or_open`) means a missing or mis-mounted host directory fails loudly
-/// at startup instead of silently materialising an empty store.
+/// Open the existing, host-mounted directory of secrets. The VM can’t use the
+/// host keyring.
 fn open_file_secret_store(
     secret_store: &SecretStoreConfig,
 ) -> Result<Box<dyn SecretStore>, BrokerRunError> {
@@ -187,14 +157,8 @@ fn open_file_secret_store(
     }
 }
 
-/// The session named by the spec must already be open in the shared audit DB:
-/// the host launcher owns the session lifecycle, and this process never opens or
-/// closes sessions. Refuse to serve an unknown or already-closed session.
-///
-/// Returns the session's selected `agent_kind` (the daemon records it at open
-/// time): a broker VM serves exactly one session, so this picks the single
-/// GitHub App — and thus the single API root — this broker can ever mint
-/// against, which is what the egress readiness gate probes.
+/// Check that the session named by the host is still open in the shared audit
+/// database.
 fn verify_session_open(
     audit: &AuditLog,
     session_id: SessionId,
@@ -211,10 +175,7 @@ fn verify_session_open(
     }
 }
 
-/// The spec carries the fixed listener port (a runtime fact the host chose);
-/// the config carries the allowed range (a policy guardrail). The port must be a
-/// valid broker port (non-zero, non-privileged) *and* inside the configured
-/// range, so a typo can't make the broker listen somewhere PF won't allow.
+/// Check the port supplied for this session against the configured range.
 fn validate_broker_port(port: u16, range: BrokerPortRange) -> Result<BrokerPort, BrokerRunError> {
     let broker_port =
         BrokerPort::new(port).map_err(|source| BrokerRunError::BrokerPort { source })?;
@@ -228,11 +189,8 @@ fn validate_broker_port(port: u16, range: BrokerPortRange) -> Result<BrokerPort,
     Ok(broker_port)
 }
 
-/// Atomically publish the ready file: write a sibling temp file then rename it
-/// into place, so a reader either sees the complete file or no file at all. The
-/// content is a [`BrokerReadyDoc`] carrying this broker's protocol version and
-/// bound port, so the host can gate a stale image (see
-/// [`crate::broker_protocol`]) rather than time out opaquely.
+/// Publish the ready document atomically so a host polling the path can’t
+/// read a partial file.
 fn write_ready_file_atomic(path: &Path, broker_port: BrokerPort) -> Result<(), BrokerRunError> {
     let ready_err = |source: std::io::Error| BrokerRunError::ReadyFile {
         path: path.display().to_string(),
@@ -261,20 +219,15 @@ fn write_ready_file_atomic(path: &Path, broker_port: BrokerPort) -> Result<(), B
     })
 }
 
-/// The fixed-listener session plus the egress dependencies the broker must be
-/// able to reach before it publishes readiness. Returned by [`prepare_broker`]
-/// so [`run_broker`] can gate readiness on egress without re-reading the config.
+/// A bound listener and the destinations to check before accepting requests.
 struct PreparedBroker {
     session: PreparedVmHttpSession<Box<dyn SecretStore>>,
-    /// The GitHub API root of the session's own App (by its `agent_kind`) to
-    /// probe for egress — at most one entry; empty if the session's agent_kind
-    /// resolves to no configured App.
+    /// GitHub API URLs that must respond before the broker reports readiness.
     egress_probe_urls: Vec<String>,
 }
 
-/// Validate all inputs and assemble the (not-yet-serving) vm_http session on its
-/// fixed listener. Splitting this from [`serve_broker`] keeps every fail-fast
-/// check testable without spawning a server or waiting on a signal.
+/// Validate the inputs and bind the listener without starting to serve
+/// requests.
 async fn prepare_broker(args: &BrokerArgs) -> Result<PreparedBroker, BrokerRunError> {
     let config_json =
         std::fs::read_to_string(&args.config).map_err(|source| BrokerRunError::ConfigRead {
@@ -340,6 +293,7 @@ async fn prepare_broker(args: &BrokerArgs) -> Result<PreparedBroker, BrokerRunEr
         staging_store: None,
         notes_repo: None,
         signing_key: None,
+        commit_publisher: None,
         run_agent_spawn: None,
         agent_run_slots: Default::default(),
         promote_runtime,
@@ -367,10 +321,8 @@ async fn prepare_broker(args: &BrokerArgs) -> Result<PreparedBroker, BrokerRunEr
     })
 }
 
-/// Block until every configured egress dependency answers an HTTP request, or
-/// fail once `deadline` elapses. Wiring only: it builds the reqwest client and
-/// delegates the retry/deadline logic to [`wait_for_egress_with`], which is what
-/// the tests drive with a fake probe.
+/// Wait for every configured destination to respond, or report which checks
+/// failed before the deadline.
 async fn wait_for_egress(
     urls: &[String],
     deadline: Duration,
@@ -405,11 +357,8 @@ async fn wait_for_egress(
     .await
 }
 
-/// The retry/deadline core of the egress gate, generic over the probe so it is
-/// testable without a real network. `probe(url, attempt_timeout)` returns the
-/// upstream status on success or an error string (the source chain) on a
-/// transport failure; it must honor `attempt_timeout` so the deadline stays a
-/// hard bound. Each attempt is logged so the warmup duration is visible.
+/// Retry connectivity checks within one deadline. Tests supply the probe so
+/// they can control failures and timing.
 async fn wait_for_egress_with<F, Fut>(
     urls: &[String],
     deadline: Duration,
@@ -470,11 +419,8 @@ where
     Ok(())
 }
 
-/// Start accepting traffic, publish readiness, and serve until `shutdown`
-/// resolves, then drain within [`SHUTDOWN_GRACE`].
-///
-/// `shutdown` is injected so tests can drive teardown deterministically;
-/// [`run_broker`] passes the real SIGTERM/SIGINT future.
+/// Start serving, publish the ready file and wait for a shutdown request.
+/// Give active requests a bounded time to finish.
 async fn serve_broker(
     prepared: PreparedVmHttpSession<Box<dyn SecretStore>>,
     ready_file: Option<&Path>,
@@ -521,14 +467,13 @@ async fn shutdown_signal() {
     }
 }
 
-/// Entry point for `writd broker`: validate, bind the fixed port, serve the
-/// single session until SIGTERM/SIGINT, then drain within the grace period.
+/// Serve one existing session on its configured port. The broker publishes
+/// the ready file after checking connectivity and starting the listener.
+/// SIGTERM or SIGINT starts a graceful shutdown.
 pub async fn run_broker(args: BrokerArgs) -> Result<(), BrokerRunError> {
     let prepared = prepare_broker(&args).await?;
-    // Gate readiness on real egress: don't publish the ready file (which the host
-    // watches before booting the agent) until the broker can actually reach
-    // GitHub. This closes the startup race where the agent's first mint outran
-    // the per-session egress NAT warmup and black-holed its connect.
+    // The host waits for the ready file before starting the agent. A
+    // successful bind alone doesn’t tell us whether outbound traffic works.
     wait_for_egress(
         &prepared.egress_probe_urls,
         EGRESS_PROBE_DEADLINE,

@@ -1,39 +1,26 @@
-//! Newline-delimited JSON framing for the host Unix socket: one message per
-//! line in each direction, nothing else. Both ends of the wire read and
-//! write frames through this module, so the line cap and the CR/EOF rules
-//! cannot drift between the broker and its clients.
+//! Read and write one JSON message per line on the host Unix socket.
 
 use std::io;
 
 use serde::Serialize;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt};
 
-/// Maximum bytes either end will buffer for a single newline-terminated
-/// frame, exclusive of the terminator.
-///
-/// The largest honest frame is a `RunAgent` carrying a 1 MiB
-/// [`AgentPrompt`](crate::agent_run::AgentPrompt) (the cap pinned by
-/// [`MAX_AGENT_PROMPT_BYTES`](crate::agent_run::MAX_AGENT_PROMPT_BYTES));
-/// every other message is at most a few KiB. `serde_json` escapes ASCII
-/// control bytes as `\u00XX`, expanding worst-case input 6:1, so that frame
-/// is up to 6 MiB before envelope overhead — the same `6 * MAX + small`
-/// convention `vm_http` uses. Replies are far smaller, but both ends share
-/// one ceiling so the contract stays symmetric. Without a cap a peer that
-/// never sends a newline would grow the buffer until the process OOMs.
+/// Maximum bytes to read before the newline in a request or reply. This includes
+/// any carriage return. The allowance covers a fully escaped agent prompt and 64
+/// KiB for the rest of the message.
 pub const MAX_LINE_BYTES: usize = 6 * crate::agent_run::MAX_AGENT_PROMPT_BYTES + 64 * 1024;
 
-/// One message as the bytes that go on the wire: its JSON, then the newline
-/// that ends the frame. `serde_json` never emits a raw newline (control
-/// characters are escaped), so the terminator is unambiguous.
+/// Encode a message as JSON followed by a single newline. Newlines within the
+/// message are escaped.
 pub fn encode_frame<T: Serialize>(msg: &T) -> serde_json::Result<String> {
     let mut json = serde_json::to_string(msg)?;
     json.push('\n');
     Ok(json)
 }
 
-/// [`encode_frame`] and write it. A message that fails to serialise is an
-/// `InvalidData` error; callers that must tell that apart from a transport
-/// failure call [`encode_frame`] themselves.
+/// Write one encoded message. A serialisation failure becomes an `InvalidData`
+/// error. Call [`encode_frame`] separately if you need to distinguish it from a
+/// write failure.
 pub async fn write_frame<W: AsyncWriteExt + Unpin, T: Serialize>(
     writer: &mut W,
     msg: &T,
@@ -42,13 +29,11 @@ pub async fn write_frame<W: AsyncWriteExt + Unpin, T: Serialize>(
     writer.write_all(json.as_bytes()).await
 }
 
-/// Read one newline-terminated line from `reader`, failing with
-/// `InvalidData` if the line would exceed `max` bytes (exclusive of the
-/// terminator), without ever buffering more than `max` bytes. A trailing
-/// `\r` before the newline is stripped. Returns `Ok(None)` on clean EOF
-/// before any bytes are seen, mirroring `AsyncBufReadExt::read_line`'s
-/// convention; EOF after some bytes yields those bytes, and the caller's
-/// JSON decode decides whether an unterminated final frame is an error.
+/// Read one line and remove the newline and any preceding carriage return. Return
+/// `InvalidData` if more than `max` bytes precede the newline.
+///
+/// At end of input, return `None` if no bytes remain. Otherwise return the
+/// unterminated last line for the caller to decode.
 pub async fn read_line_bounded<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     max: usize,

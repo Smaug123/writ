@@ -1,25 +1,13 @@
-//! On-disk staging area for VM-initiated git pushes.
+//! Keep proposed pushes on the host until an operator decides whether to publish
+//! them.
 //!
-//! When a guest VM calls the push endpoint, the broker does *not* contact
-//! GitHub. Instead it persists the bundle and accompanying metadata to a
-//! host-local directory tree, where a human can inspect and promote the
-//! change before it touches the remote. This module is the persistence
-//! layer for that staging area.
+//! Staging a guest’s bundle does not contact GitHub. Each request gets a
+//! directory under `staged/<request_id>/` containing the receipt in `entry.json`
+//! and the bytes in `bundle`. [`GitPushStagingStore::stage`] prepares both files
+//! under `tmp/` and renames the directory into place together.
 //!
-//! Layout under `<root>`:
-//! ```text
-//! <root>/staged/<request_id>/entry.json   # VmGitPushStagedReceipt
-//! <root>/staged/<request_id>/bundle       # git bundle bytes
-//! <root>/tmp/<scratch>/                   # in-flight staging dirs
-//! ```
-//!
-//! Atomicity: each `stage()` writes to a scratch directory inside `tmp/`,
-//! fsyncs the files, then renames the scratch directory to its final name
-//! under `staged/`. If the final name is already occupied with byte-
-//! identical contents the call succeeds idempotently; if the contents
-//! differ a `Conflict` error is returned. `RequestId` is a UUID issued by
-//! the broker, so genuine collisions across distinct requests are
-//! astronomical — the idempotency path exists for retried requests.
+//! Use [`GitPushStagingStore::list_entries_for_recovery`] after a restart so one
+//! damaged entry cannot hide the others.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -35,29 +23,18 @@ const TMP_DIR: &str = "tmp";
 const ENTRY_FILE: &str = "entry.json";
 const BUNDLE_FILE: &str = "bundle";
 
-/// Fixed byte overhead a [`VmGitPushStagedReceipt`] adds over the request
-/// metadata it is derived from — the `request_id` UUID, the `staged_at`
-/// timestamp, and JSON key differences. Generous: the real overhead is a
-/// few hundred bytes. Used by [`recovery_receipt_bound`].
+/// Extra space for the request ID, staging time and JSON fields added to the
+/// submitted metadata.
 pub const RECEIPT_METADATA_OVERHEAD_BYTES: ByteSize = ByteSize::kib(4);
 
-/// The largest `entry.json` the recovery sweep should read, given the
-/// broker's configured `git_push_max_metadata_bytes`. A receipt is the
-/// request metadata (repo, branch, object ids — all bounded by the
-/// accepted metadata size, see `parse_vm_git_push_request_body`)
-/// re-serialised with a request id and timestamp, so this admits every
-/// receipt a legitimately-accepted push could have staged while still
-/// bounding a tampered oversized file. The recovery caller derives the
-/// bound from live config and passes it to
-/// [`GitPushStagingStore::list_entries_for_recovery`]; a hard-coded cap
-/// would wrongly classify a legitimate carrier as corrupt whenever an
-/// operator raised the metadata limit past it.
+/// Maximum size to read from `entry.json` during recovery. Pass the broker’s
+/// configured metadata limit so recovery can read a receipt for any accepted
+/// push.
 pub fn recovery_receipt_bound(max_metadata_bytes: ByteSize) -> ByteSize {
     max_metadata_bytes.saturating_add(RECEIPT_METADATA_OVERHEAD_BYTES)
 }
 
-/// A staged push as stored on disk: the receipt that was returned to the
-/// guest plus the git bundle bytes.
+/// The receipt and bundle for a proposed push.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StagedEntry {
     receipt: VmGitPushStagedReceipt,
@@ -65,25 +42,26 @@ pub struct StagedEntry {
 }
 
 impl StagedEntry {
+    /// The receipt returned to the guest.
     pub fn receipt(&self) -> &VmGitPushStagedReceipt {
         &self.receipt
     }
 
+    /// The original Git bundle bytes.
     pub fn bundle(&self) -> &[u8] {
         &self.bundle
     }
 
+    /// Take ownership of the receipt and bundle, in that order.
     pub fn into_parts(self) -> (VmGitPushStagedReceipt, Vec<u8>) {
         (self.receipt, self.bundle)
     }
 }
 
+/// Why a proposed push could not be stored, found or recovered.
 #[derive(Debug, thiserror::Error)]
 pub enum StagingError {
-    /// A staged entry for this `request_id` already exists with different
-    /// bytes. The caller is replaying a request id with a different
-    /// payload, which the broker treats as a correctness violation rather
-    /// than silently overwriting.
+    /// This request ID already belongs to a different payload.
     #[error("staged entry for request {request_id} already exists with different contents")]
     Conflict { request_id: RequestId },
     /// No staged entry exists for this `request_id`.
@@ -104,9 +82,8 @@ pub enum StagingError {
     Io(#[from] io::Error),
 }
 
-/// Host-local persistence for VM-staged pushes. Cheap to clone (only owns
-/// a `PathBuf`); intended to be wrapped in an `Arc` and shared across
-/// request handlers.
+/// Host directory holding proposed Git pushes. Cloned handles refer to the same
+/// directory.
 #[derive(Clone, Debug)]
 pub struct GitPushStagingStore {
     root: PathBuf,
@@ -136,19 +113,14 @@ impl GitPushStagingStore {
         Ok(Self { root })
     }
 
+    /// The staging root supplied to [`Self::open`].
     pub fn root(&self) -> &Path {
         &self.root
     }
 
-    /// Persist a new staged push. Returns the receipt that should be
-    /// handed back to the guest. Calling twice with the same
-    /// `request_id` and byte-identical `metadata` / `bundle` is
-    /// idempotent; calling twice with the same `request_id` but
-    /// different content returns `StagingError::Conflict`.
-    ///
-    /// `staged_at` is taken from the caller rather than read from the
-    /// clock so the staging store can be exercised deterministically
-    /// from tests; production code passes `UnixMillis::now()`.
+    /// Save a proposed push and return its receipt. Use the same request ID to
+    /// retry an identical submission. Different metadata or bundle bytes under an
+    /// existing ID return [`StagingError::Conflict`].
     pub fn stage(
         &self,
         request_id: RequestId,
@@ -193,9 +165,8 @@ impl GitPushStagingStore {
         }
     }
 
-    /// Summarise every staged push currently on disk. Order is
-    /// unspecified; callers should sort by `staged_at` if presentation
-    /// order matters.
+    /// List all receipts in unspecified order. Sort by `staged_at` if needed. A
+    /// damaged entry fails the entire listing.
     pub fn list(&self) -> Result<Vec<VmGitPushStagedReceipt>, StagingError> {
         let dir = self.root.join(STAGED_DIR);
         let read = match fs::read_dir(&dir) {
@@ -217,27 +188,14 @@ impl GitPushStagingStore {
         Ok(entries)
     }
 
-    /// Enumerate the staging tree entry-by-entry for boot recovery: one
-    /// result per `staged/` child directory, so a single malformed
-    /// sibling cannot hide every healthy carrier the way [`Self::list`]'s
-    /// fail-fast does. A returned `Ok(receipt)` is a *complete* carrier —
-    /// its `entry.json` parses, its directory name matches the recorded
-    /// request id, and its `bundle` file is present — so a recovery
-    /// caller may safely mark it resolvable. Malformed entries (bad or
-    /// missing `entry.json`, missing `bundle`, non-request-id directory
-    /// name) surface as `Err` and must be skipped, never recovered:
-    /// recording a `staged` outcome for a torn carrier would point the
-    /// operator at a push that can never be promoted.
+    /// Inspect each staged push independently after a restart. A valid entry has
+    /// a readable receipt matching the directory’s request ID and a readable
+    /// regular bundle file. Skip individual errors when recovering the healthy
+    /// entries. This check does not validate the bundle’s contents.
     ///
-    /// Only a failure to *open* `staged/` itself (a genuinely broken
-    /// staging root) fails the whole call; a missing `staged/` yields an
-    /// empty list. The bundle presence check is a metadata probe, not a
-    /// read, so this stays cheap even for large carriers.
-    ///
-    /// `max_receipt_bytes` bounds the `entry.json` read (see
-    /// [`recovery_receipt_bound`]); the caller derives it from the live
-    /// `git_push_max_metadata_bytes` so the bound tracks the size of
-    /// receipts the request path actually accepts.
+    /// Pass [`recovery_receipt_bound`] for the receipt limit. A missing `staged/`
+    /// directory yields an empty list. Other errors opening that directory fail
+    /// the call.
     pub fn list_entries_for_recovery(
         &self,
         max_receipt_bytes: ByteSize,
@@ -380,13 +338,9 @@ impl GitPushStagingStore {
         }
     }
 
-    /// Re-establish the durability of a carrier's directory entry before
-    /// a caller records an audit decision that assumes the carrier
-    /// survives a power loss. `stage()` fsyncs the parent `staged/` after
-    /// its `rename`, but if *that* final fsync failed the rename can be
-    /// visible yet not durable; the boot recovery sweep calls this before
-    /// writing the `staged` outcome so the "carrier durable ⇒ outcome
-    /// recorded" ordering holds on the recovery path too. Idempotent.
+    /// Sync the staged directory and its parent before recording a recovered push
+    /// in the audit log. A rename can be visible after a crash even if its final
+    /// sync failed. Repeating this operation is safe.
     pub fn ensure_carrier_durable(&self, request_id: RequestId) -> Result<(), StagingError> {
         fsync_dir(&self.staged_path(request_id))?;
         fsync_dir(&self.root.join(STAGED_DIR))?;
@@ -406,11 +360,8 @@ impl GitPushStagingStore {
         Ok(())
     }
 
-    /// Remove the on-disk staging directory for `request_id`. Idempotent:
-    /// calling twice, or calling against an id that was never staged,
-    /// returns `Ok(())`. Used by the broker after recording a terminal
-    /// operator decision (reject or, later, promote) so the staging tree
-    /// reflects the resolution recorded in the audit log.
+    /// Remove the files for a resolved request. Missing entries count as success,
+    /// so callers can repeat cleanup.
     pub fn delete(&self, request_id: RequestId) -> Result<(), StagingError> {
         let dir = self.staged_path(request_id);
         match fs::remove_dir_all(&dir) {
@@ -445,21 +396,10 @@ impl GitPushStagingStore {
         Ok(StagedEntry { receipt, bundle })
     }
 
-    /// Look up one staged push's receipt by `request_id` without reading
-    /// the bundle bytes. Returns `Ok(None)` only when the staging
-    /// directory is definitively absent (the natural state for an id
-    /// that was approved/rejected and had its directory removed),
-    /// `Ok(Some)` on hit, and `Err` on a genuine corruption / IO problem
-    /// — including filesystem-level probe errors such as
-    /// `PermissionDenied` or `NotADirectory`. Surfacing those is
-    /// deliberate: a session-filtered caller relies on `Ok(None)`
-    /// meaning "really not there", not "we couldn't tell".
-    ///
-    /// This is the "ID-driven" counterpart to [`Self::list`]: a caller
-    /// that already knows which request ids it cares about (e.g. from an
-    /// audit-side join) can avoid scanning the whole staging directory
-    /// and is therefore not exposed to malformed sibling entries that
-    /// happen to share the staging root.
+    /// Read only this request’s receipt. Return `Ok(None)` if its directory is
+    /// absent, for example after approval and cleanup. A damaged entry or a
+    /// permissions failure is an error. Other requests’ files are never
+    /// inspected.
     pub fn try_load_receipt(
         &self,
         request_id: RequestId,

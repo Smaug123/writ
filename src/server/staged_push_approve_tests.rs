@@ -39,6 +39,7 @@ async fn approve_staged_push_mint_failure_resolves_attempt_as_pre_patch_failure(
         ClientMessage::ApproveStagedPush {
             request_id,
             operator: "alice".into(),
+            review: Review::Skipped,
         },
         &state,
     )
@@ -135,6 +136,7 @@ async fn approve_staged_push_with_prior_resolution_short_circuits() {
         ClientMessage::ApproveStagedPush {
             request_id,
             operator: "alice".into(),
+            review: Review::Skipped,
         },
         &state,
     )
@@ -146,91 +148,6 @@ async fn approve_staged_push_with_prior_resolution_short_circuits() {
     );
 
     // No attempt row created: the short-circuit fires before
-    // `start_approve_attempt`.
-    let attempts = state.audit.approve_attempts_for_push(request_id).unwrap();
-    assert!(attempts.is_empty());
-}
-
-/// Branch-creation pushes (no `expected_remote_head`) are refused
-/// by the handler before any attempt or mint: the fast-forward
-/// planner needs a lease anchor, and approve does not yet have a
-/// safe story for creating a brand-new branch via PUT. Refusing
-/// here gives the operator a clear diagnostic instead of letting
-/// the request fail deeper in the pipeline.
-#[tokio::test]
-async fn approve_staged_push_for_branch_creation_returns_error() {
-    let server = MockServer::start().await;
-    let (state, _tmp) = make_state_with_approve_ready(&server);
-    let session_id = open_session(&state).await;
-
-    // Build a staged push whose audit row has
-    // `expected_remote_head = None`. Mirrors `stage_with_audit`
-    // but with a hand-rolled metadata that carries no parent.
-    let request_id = RequestId::new();
-    let metadata = crate::vm_git::VmGitPushMetadata::new(
-        sample_clone_repo(),
-        sample_branch(),
-        None,
-        sample_object_id('b'),
-    );
-    let staging = state.staging_store.as_ref().unwrap().clone();
-    let bundle = b"bundle".to_vec();
-    tokio::task::spawn_blocking(move || {
-        staging
-            .stage(
-                request_id,
-                UnixMillis::from_millis(1_700_000_040_000),
-                metadata,
-                bundle,
-            )
-            .unwrap();
-    })
-    .await
-    .unwrap();
-    state
-        .audit
-        .record_git_push_request(&crate::audit::GitPushRequestRecord {
-            push_request_id: request_id,
-            session_id,
-            received_at: UnixMillis::from_millis(1_700_000_040_500),
-            repo: sample_clone_repo(),
-            branch: sample_branch(),
-            expected_remote_head: None,
-            new_head: sample_object_id('b'),
-            correlation_id: None,
-        })
-        .unwrap();
-    state
-        .audit
-        .record_git_push_outcome(&crate::audit::GitPushOutcomeRecord {
-            push_request_id: request_id,
-            completed_at: UnixMillis::from_millis(1_700_000_040_500),
-            result: crate::audit::GitPushOutcomeResult::Staged,
-            github_status: None,
-            message: "staged for operator review",
-        })
-        .unwrap();
-
-    let resp = dispatch_message(
-        ClientMessage::ApproveStagedPush {
-            request_id,
-            operator: "alice".into(),
-        },
-        &state,
-    )
-    .await;
-
-    match resp {
-        ServerMessage::Error { message } => {
-            assert!(
-                message.contains("branch-creation"),
-                "expected branch-creation refusal, got: {message}",
-            );
-        }
-        other => panic!("expected Error, got {other:?}"),
-    }
-
-    // No attempt row: refusal happens before
     // `start_approve_attempt`.
     let attempts = state.audit.approve_attempts_for_push(request_id).unwrap();
     assert!(attempts.is_empty());
@@ -273,6 +190,7 @@ async fn assert_carrier_audit_drift_refused(
         ClientMessage::ApproveStagedPush {
             request_id,
             operator: "alice".into(),
+            review: Review::Skipped,
         },
         &state,
     )
@@ -445,6 +363,7 @@ async fn approve_staged_push_run_approve_failure_resolves_as_pre_patch_failure()
         ClientMessage::ApproveStagedPush {
             request_id,
             operator: "alice".into(),
+            review: Review::Skipped,
         },
         &state,
     )
@@ -565,6 +484,7 @@ async fn approve_retry_is_not_blocked_by_crash_leftover_staging_dir() {
         ClientMessage::ApproveStagedPush {
             request_id,
             operator: "alice".into(),
+            review: Review::Skipped,
         },
         &state,
     )
@@ -633,6 +553,7 @@ async fn approve_staged_push_with_empty_operator_returns_error() {
         ClientMessage::ApproveStagedPush {
             request_id: RequestId::new(),
             operator: String::new(),
+            review: Review::Skipped,
         },
         &state,
     )
@@ -661,6 +582,7 @@ async fn approve_staged_push_with_oversize_operator_returns_error() {
         ClientMessage::ApproveStagedPush {
             request_id: RequestId::new(),
             operator: oversize,
+            review: Review::Skipped,
         },
         &state,
     )
@@ -689,6 +611,7 @@ async fn approve_staged_push_without_staging_store_returns_not_configured() {
         ClientMessage::ApproveStagedPush {
             request_id: RequestId::new(),
             operator: "alice".into(),
+            review: Review::Skipped,
         },
         &state,
     )
@@ -726,6 +649,7 @@ async fn approve_staged_push_without_promote_runtime_returns_not_configured() {
         ClientMessage::ApproveStagedPush {
             request_id,
             operator: "alice".into(),
+            review: Review::Skipped,
         },
         &state,
     )
@@ -753,13 +677,10 @@ async fn approve_staged_push_without_promote_runtime_returns_not_configured() {
     );
 }
 
-/// `staging_store` and `promote_runtime` are both wired but
-/// `signing_key` is not. Without the signing key, the eventual
-/// `run_approve` call would have no app-identity to sign the
-/// replayed commits with — same diagnosis pattern as
-/// `promote_runtime`.
+/// Approving a push fails if `commit_publisher` is missing, even if everything
+/// else is set up.
 #[tokio::test]
-async fn approve_staged_push_without_signing_key_returns_not_configured() {
+async fn approve_staged_push_without_a_publisher_returns_not_configured() {
     use crate::git_push_promote::PromoteRuntimeConfig;
     use crate::vm_git_bundle::{GitCloneBaseUrl, GitCredentialBoundary, GitSecretEnvVar};
     let server = MockServer::start().await;
@@ -778,12 +699,13 @@ async fn approve_staged_push_without_signing_key_returns_not_configured() {
     .unwrap();
     let inner = Arc::get_mut(&mut state).expect("fresh Arc has no other handles");
     inner.promote_runtime = Some(Arc::new(runtime));
-    // signing_key intentionally left None.
+    // Leave `commit_publisher` as `None`.
 
     let resp = dispatch_message(
         ClientMessage::ApproveStagedPush {
             request_id: RequestId::new(),
             operator: "alice".into(),
+            review: Review::Skipped,
         },
         &state,
     )
@@ -791,8 +713,8 @@ async fn approve_staged_push_without_signing_key_returns_not_configured() {
     match resp {
         ServerMessage::Error { message } => {
             assert!(
-                message.contains("signing_key is unset"),
-                "expected signing_key-not-configured error, got: {message}",
+                message.contains("git_push_publish is unset"),
+                "expected git_push_publish-not-configured error, got: {message}",
             );
         }
         other => panic!("expected Error, got {other:?}"),
@@ -812,6 +734,7 @@ async fn approve_staged_push_with_unknown_request_returns_unknown_staged_push() 
         ClientMessage::ApproveStagedPush {
             request_id: unknown,
             operator: "alice".into(),
+            review: Review::Skipped,
         },
         &state,
     )

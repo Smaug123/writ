@@ -1,20 +1,11 @@
-//! Unix socket listener and request dispatcher.
+//! Serve the broker on its host Unix socket. Each connection completes the version
+//! handshake, then sends one request and reads one reply at a time. Other
+//! connections can make progress independently.
 //!
-//! The broker serves one connection at a time within each tokio task.
-//! Requests from different panes arrive on different connections and are
-//! multiplexed by the tokio scheduler; per-connection processing is
-//! strictly sequential (one line in → one line out).
-//!
-//! The testable core is [`dispatch_message`]: it takes a [`ClientMessage`]
-//! and shared broker state, and returns a [`ServerMessage`]. Socket I/O
-//! lives in `handle_connection` and only calls [`dispatch_message`].
-//! All tests exercise [`dispatch_message`] directly.
-//!
-//! One message — `StartAgentRun` — answers before its work is done, so
-//! dispatch cannot both answer it and do it. [`Dispatched`] is how that
-//! splits: the reply, plus an inert description of what the reply has
-//! promised. `handle_connection` writes the reply and only then begins the
-//! work, so writd never starts something it has failed to name.
+//! [`dispatch_message_with_agent_vm`] returns both the reply and any work that must
+//! wait until it has been sent. For example, the client needs the session ID to
+//! stop a queued run, so the broker writes the acceptance before beginning VM
+//! startup.
 
 use std::io;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
@@ -31,16 +22,19 @@ use crate::audit::{
     GitPushResolutionRecord, HostMintAuditTable, HostMintOutcome, PreMintRecord, PromoteMintAudit,
     ReconciliationTarget, RejectBlocker,
 };
+use crate::commit_publisher::{CommitPublisher, PublishAs};
 use crate::core::{
     ApproveAttemptId, CapabilityRequest, GITHUB_INSTALLATION_TOKEN_MAX_SECONDS, GitHubAccess,
     GitHubRequest, RequestId, SessionId, SessionRecord, TtlSeconds, UnixMillis,
 };
 use crate::core::{NotesRef, Sha256Hex};
-use crate::git_push_approve::{RunApproveError, prepare_approve};
+use crate::git_push_approve::{RunApproveError, StagedBundle, describe_push, prepare_approve};
 use crate::git_push_promote::{CommitError, PromoteRuntimeConfig};
+use crate::git_push_review::Review;
 use crate::git_push_staging::{GitPushStagingStore, StagedEntry, StagingError};
+use crate::git_push_trailers::{TrailerSource, co_authors};
 use crate::github::GitHubMinter;
-use crate::github_git_db::GitDataHttp;
+use crate::github_git_db::{BranchState, GitDataHttp};
 use crate::notes_repo::NotesRepo;
 use crate::openai_chatgpt_auth::ChatgptOauthAuthority;
 use crate::policy::{self, Decision, PolicyConfig};
@@ -54,17 +48,15 @@ use crate::signing::WritSigningKey;
 use crate::vm_git_bundle::GitSecretValue;
 use crate::vm_git_mirror_cache::MirrorPins;
 
-/// Staged-push approval subsystem (`list`/`show`/`reject`/`approve`/
-/// `reconcile`), split out of this file to keep the dispatcher readable.
+// List and inspect staged pushes, record operator decisions and reconcile uncertain
+// updates.
 mod staged_push;
 
-/// The connection-level protocol-version handshake, which every connection
-/// must complete before anything is dispatched on it.
+// Check the protocol version once per connection before dispatching requests.
 mod handshake;
 pub use handshake::answer_host_handshake;
 
-/// Run-agent orchestration (the `RunAgent` handler and its VM-dispatch
-/// path), split out of this file to keep the dispatcher readable.
+// Run an agent on the host or in a VM and save its signed output.
 mod run_agent;
 pub use run_agent::{
     AgentRunQueueFull, AgentRunSlots, AgentRunSlotsError, DEFAULT_MAX_CONCURRENT_AGENT_RUNS,
@@ -72,122 +64,64 @@ pub use run_agent::{
 };
 pub(crate) use run_agent::{AgentRunQueuePlace, AgentRunSlot};
 
-/// Boot-time description of the child process that produces an agent
-/// run's streams, and where those streams are kept. Pure data —
-/// dispatch reads `command` and `args`, hands them to
-/// [`crate::agent_run::AgentProcessPlan`], writes the prompt bytes to
-/// the child's stdin, and captures both streams under `log_root`. The
-/// shell — *which* binary writ launches — is set at boot; the wire
-/// `RunAgent` request does not choose it, so a `RunAgent` caller cannot
-/// smuggle in an arbitrary command.
-///
-/// `log_root` is not optional, because the host-spawn arm cannot run
-/// without one: every run records an `agent_run_outcome` row naming the
-/// files its streams landed in, so a spawn config with nowhere to put
-/// them describes a run that could start but never be audited. The
-/// daemon-wide root is [`crate::config::DaemonConfig::agent_run_log_root`],
-/// checked once at boot and handed to both `RunAgent` arms; this field
-/// is the host arm's copy of that same validated value.
-///
-/// One fixed command for the whole daemon; per-kind selection is a known
-/// gap (see [`crate::config::RunAgentDaemonConfig`]).
+/// The command the daemon runs on the host for [`ClientMessage::RunAgent`]. The
+/// operator configures one command at startup. Clients supply the prompt, which the
+/// agent reads from standard input.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RunAgentSpawnConfig {
     pub command: std::path::PathBuf,
     pub args: Vec<String>,
-    /// Which agent `command` is, as declared by the operator who configured
-    /// it. Recorded on every host-spawned run's `agent_run` row, and the
-    /// value a caller's session kind must agree with.
+    /// The runtime this command starts. The session's agent kind must match.
     pub agent_kind: crate::core::AgentKind,
+    /// Where to save stdout and stderr so a reviewer can check the recorded result.
     pub log_root: crate::config::AgentRunLogRoot,
-    /// How long a host-spawned run may take before writd stops it, or `None`
-    /// for the default of no bound at all. Parsed from
-    /// `run_agent.spawn_timeout_secs`.
+    /// Time allowed for a host run. If `run_agent.spawn_timeout_secs` is absent,
+    /// the daemon imposes no deadline.
     pub timeout: Option<crate::agent_run::AgentRunTimeout>,
 }
 
-/// Shared state for the broker. Wrapped in `Arc` so connections spawned
-/// onto different tokio tasks can all reference the same audit log,
-/// minter config, and secret store.
-///
-/// `staging_store` is `Some` exactly when the daemon was configured with
-/// agent-VM HTTP support (the staging root lives under `vm_http`).
-/// Promote operations fail with a configuration error when it is `None`.
-///
-/// `notes_repo`, `signing_key`, and `run_agent_spawn` form the
-/// `RunAgent` triple: each must be `Some` for [`ClientMessage::RunAgent`]
-/// to dispatch. They are independent because writd boots in
-/// configurations that don't need agent-run signing (e.g. agent-VM-only
-/// tests) and a missing one should be reported as an explicit
-/// configuration error, not a generic "broker confused" failure.
-///
-/// `promote_runtime` is `Some` exactly when writd was booted with agent-VM
-/// HTTP support; it carries the git/credential/work-root/step-timeout
-/// values needed to execute an approved staged push. The handler for
-/// [`ClientMessage::ApproveStagedPush`] returns a clean configuration
-/// error when this is `None`, same as the `RunAgent` triple does.
+/// Services and settings shared by all connections to the broker. Share this state
+/// in an `Arc` so sessions use the same log, run limits and credential providers.
+/// Optional services determine which requests this broker can handle.
 pub struct BrokerState<S: SecretStore> {
     pub audit: Arc<AuditLog>,
     pub minter: GitHubMinter,
     pub secrets: S,
     pub policy: PolicyConfig,
+    /// Storage for pushes awaiting review. Reviewing a push requires VM HTTP
+    /// staging to be configured.
     pub staging_store: Option<Arc<GitPushStagingStore>>,
+    /// Repository where Writ stores signed agent output.
     pub notes_repo: Option<Arc<NotesRepo>>,
+    /// Key for signing the recorded results of [`ClientMessage::RunAgent`].
     pub signing_key: Option<WritSigningKey>,
+    /// The committer and signing key to use for approved pushes, from the
+    /// `git_push_publish` section of the configuration. If this is `None`,
+    /// writd refuses to approve pushes.
+    pub commit_publisher: Option<Arc<CommitPublisher>>,
+    /// Command used for host runs. A daemon that only runs agents in VMs can omit
+    /// it.
     pub run_agent_spawn: Option<RunAgentSpawnConfig>,
-    /// How many agent runs may execute at once, across both `RunAgent` arms.
-    ///
-    /// Not inside `run_agent_spawn`: that is `None` on a daemon serving only the
-    /// VM arm, and the bound has to hold for both. Same reason
-    /// `agent_run_log_root` is a top-level config key.
+    /// Limits shared by queued and running agents across host and VM requests.
     pub agent_run_slots: run_agent::AgentRunSlots,
+    /// Git, credential and timeout settings used to publish an approved push.
     pub promote_runtime: Option<Arc<PromoteRuntimeConfig>>,
-    /// The broker-wide transport every GitHub Git Data call runs over,
-    /// built once and borrowed by each approve's short-lived
-    /// [`GitDataClient`](crate::github_git_db::GitDataClient). Reach it
-    /// through [`BrokerState::git_data_http`], never the field.
-    ///
-    /// Lazy rather than eager because most `BrokerState`s can never reach
-    /// a Git Data call: the per-session broker VM (`writd broker`) and
-    /// every test state boot with `staging_store: None`, and the approve
-    /// handler refuses on that long before it wants a transport. Building
-    /// one for them would pay the platform TLS root-store parse
-    /// ([`GitDataHttp`]) for a transport that provably cannot be used.
-    ///
-    /// A `OnceLock` rather than an `Option` because "not built yet" and
-    /// "not available" are different claims: every state *can* build one
-    /// on demand (it needs no configuration), so there is no
-    /// unconfigured arm for a caller to handle and no way to hold a state
-    /// that owes an approve a transport it cannot produce.
+    /// The shared connection to GitHub's Git Data API. Use
+    /// [`Self::git_data_http()`] to initialise it on demand.
     pub git_data_http: OnceLock<GitDataHttp>,
-    /// Broker-wide registry pinning `(repo, rev)` mirror entries that an
-    /// in-flight flake-input provision is materialising, so the clone handler's
-    /// opportunistic eviction never deletes a mirror out from under a running
-    /// `git clone --local`. Shared (cheap `Arc` clone) across every session.
+    /// Mirrors currently in use by a local clone. Eviction skips these entries
+    /// across all sessions.
     pub mirror_pins: MirrorPins,
-    /// The broker-wide ChatGPT-OAuth refresh authority, built lazily on the
-    /// first ChatGPT-authenticated OpenAI session and shared across every
-    /// session thereafter. Sharing is load-bearing: the in-memory token
-    /// cache and its pending-persist retry survive session teardown (a new
-    /// per-session authority would reload the spent durable token and force
-    /// a re-login), and concurrent sessions serialise their refreshes
-    /// through the authority's single mutex rather than each racing its own
-    /// refresh against the shared, rotation-invalidated refresh token. `None`
-    /// until first use, and forever when ChatGPT-OAuth is not configured.
-    /// See [`crate::openai_chatgpt_auth`] and
-    /// [`crate::vm_http`]'s OpenAI proxy `build_extras`.
+    /// The shared manager for ChatGPT sign-ins. Sessions share its current tokens
+    /// and any pending save so two sessions cannot independently refresh the same
+    /// token.
     pub chatgpt_oauth_authority: std::sync::Mutex<Option<Arc<ChatgptOauthAuthority>>>,
 }
 
 impl<S: SecretStore> BrokerState<S> {
-    /// The shared Git Data transport, building it on first use.
-    ///
-    /// The build is synchronous and takes ~80 ms once the process has a
-    /// warm platform root store — which a broker always does by this
-    /// point, since [`GitHubMinter::new_registry`] built a `reqwest`
-    /// client at boot. It happens at most once per broker; every approve
-    /// after the first borrows the same transport.
+    /// Return the shared Git Data client transport, creating it on first use.
     pub fn git_data_http(&self) -> &GitDataHttp {
+        // A broker that never approves a push need not load the system TLS roots.
         self.git_data_http.get_or_init(GitDataHttp::production)
     }
 }
@@ -234,33 +168,21 @@ impl std::fmt::Debug for CapabilityOutcome {
     }
 }
 
-/// One dispatched message: the reply to send, and any work that must not begin
-/// until that reply has been sent.
+/// A broker reply and any work that must wait until it has been sent.
 ///
-/// Exists for exactly one message. `StartAgentRun` answers before the run it
-/// describes has started, so the start has to be *described* by dispatch and
-/// *performed* by the socket loop, in that order — otherwise writd can boot a VM
-/// whose name it then fails to deliver, which is the orphan the early reply is
-/// meant to abolish. Dispatch computes what to do; the shell does it once it has
-/// held up its end.
-///
-/// The ordering is enforced by ownership rather than by discipline: the work is
-/// unreachable except through [`Self::begin_deferred_work`], and dropping this
-/// instead — which is what a failed write does — starts nothing and gives back
-/// everything the accept took.
+/// Write [`Self::reply()`] to the client. If the write succeeds, call
+/// [`Self::begin_deferred_work`]. If it fails, drop this value. For an accepted
+/// run, dropping it releases the queue place and registration without starting a
+/// VM.
 #[must_use]
 pub struct Dispatched<S: SecretStore> {
     reply: ServerMessage,
     after_reply: Option<AfterReply<S>>,
 }
 
-/// Work a reply has promised and the socket loop must carry out.
-///
-/// Inert data with one variant rather than a boxed future, so what dispatch has
-/// committed writd to is readable at the point it is constructed, and so this
-/// list stays enumerable as it grows.
+// Keep the accepted run here until the socket write succeeds.
 enum AfterReply<S: SecretStore> {
-    /// Start the run whose ids the reply just carried.
+    /// Start the agent run identified in the reply.
     StartAcceptedAgentRun {
         agent_vm: Arc<AgentVmDaemon>,
         state: Arc<BrokerState<S>>,
@@ -276,24 +198,20 @@ impl<S: SecretStore + Send + Sync + 'static> Dispatched<S> {
         }
     }
 
-    /// What to send back. Sending it is the caller's job, and must happen before
-    /// [`Self::begin_deferred_work`].
+    /// Borrow the message to send before starting any deferred work.
     pub fn reply(&self) -> &ServerMessage {
         &self.reply
     }
 
-    /// Whether anything is owed once the reply is out. Test-facing: the
-    /// difference between "writd answered" and "writd answered and committed
-    /// itself to something" is otherwise invisible.
+    /// Does this reply promise work that the test still needs to start?
     #[cfg(test)]
     pub(crate) fn owes_deferred_work(&self) -> bool {
         self.after_reply.is_some()
     }
 
-    /// Begin whatever the reply promised.
-    ///
-    /// MUST NOT be called until the reply has been handed to the client: the
-    /// whole point is that nothing starts before its name has been sent.
+    /// Start any work promised by the reply. Call this only after writing the
+    /// entire reply successfully. An accepted run starts in a background task, so
+    /// later failures are logged against its session and run IDs.
     pub fn begin_deferred_work(self) {
         match self.after_reply {
             None => {}
@@ -305,13 +223,16 @@ impl<S: SecretStore + Send + Sync + 'static> Dispatched<S> {
                 let session_id = accepted.session_id();
                 let run_id = accepted.run_id();
                 tokio::spawn(async move {
-                    // Nobody is waiting on this result, so it has to be legible
-                    // where an operator will look: the log line here, and — for
-                    // every failure downstream of the audit session being
-                    // opened — a closed session with an unpaired `agent_run`
-                    // row.
-                    match agent_vm.complete_agent_run_session(state, accepted).await {
-                        Ok(_started) => {}
+                    // Nobody is waiting for this result, so log any error here.
+                    // If the audit session had been opened, it is also closed,
+                    // without a result for the run.
+                    match agent_vm
+                        .complete_agent_run_session(Arc::clone(&state), accepted)
+                        .await
+                    {
+                        Ok(_started) => {
+                            stop_when_finished(&agent_vm, &state, session_id, run_id).await;
+                        }
                         // Not a failure: somebody asked for this, and
                         // `stop_session` has already recorded that they did.
                         // Logging it as an error would make the one outcome an
@@ -336,23 +257,54 @@ impl<S: SecretStore + Send + Sync + 'static> Dispatched<S> {
         }
     }
 
-    /// The reply, throwing away any deferred work unstarted.
-    ///
-    /// For callers that only want to know what writd would answer. Named at
-    /// length because discarding the work silently is precisely the mistake
-    /// [`Self::begin_deferred_work`] exists to prevent.
+    /// Take the reply and cancel any work that would have followed it. Use this
+    /// only when the caller intends to discard that work, for example to inspect
+    /// the reply in a test.
     pub fn into_reply_discarding_deferred_work(self) -> ServerMessage {
         self.reply
     }
 }
 
-/// Evaluate one [`ClientMessage`] and produce a [`ServerMessage`].
-/// This is the only function that touches business logic; the socket
-/// loop calls it once per line without knowing what it does.
+/// Wait for a run to end, then stop its VM. Until then, the VM uses memory,
+/// counts towards the limit on runs and has a token for the broker. The agent's
+/// output and any staged push are already on the host, so nothing is lost.
 ///
-/// Returns the reply alone, because without an agent-VM runtime nothing writd
-/// does outlives its reply: the only message that defers work is
-/// `StartAgentRun`, which needs a daemon and refuses without one.
+/// A run also ends if somebody closes its session, because the agent can't use
+/// the broker after that. If they closed it by stopping the VM, stopping it again
+/// does nothing.
+async fn stop_when_finished<S: SecretStore + Send + Sync + 'static>(
+    agent_vm: &AgentVmDaemon,
+    state: &Arc<BrokerState<S>>,
+    session_id: SessionId,
+    run_id: AgentRunId,
+) {
+    let stopped = match crate::agent_vm_daemon::wait_for_agent_run_end(
+        &state.audit,
+        session_id,
+        run_id,
+        run_agent::RUN_AGENT_VM_POLL_INTERVAL,
+    )
+    .await
+    {
+        Ok(()) => agent_vm
+            .stop_session(state, session_id)
+            .await
+            .map_err(|err| err.to_string()),
+        Err(err) => Err(format!("cannot tell whether the run has finished: {err}")),
+    };
+    if let Err(error) = stopped {
+        tracing::error!(
+            session_id = %session_id,
+            run_id = %run_id,
+            error,
+            "agent VM was not stopped after its run and may still hold broker authority; \
+             stop it with `writ agent-vm stop`",
+        );
+    }
+}
+
+/// Handle one request without an agent VM controller. Returns the complete reply.
+/// Requests that require a VM controller fail in this mode.
 pub async fn dispatch_message<S: SecretStore + Send + Sync + 'static>(
     msg: ClientMessage,
     state: &Arc<BrokerState<S>>,
@@ -365,21 +317,15 @@ pub async fn dispatch_message<S: SecretStore + Send + Sync + 'static>(
     dispatched.into_reply_discarding_deferred_work()
 }
 
-/// Evaluate one message with an optional daemon-managed agent VM controller.
-/// Use this entry point when `writd` was configured with agent-VM support; the
-/// simpler [`dispatch_message`] wrapper delegates here with no controller.
-///
-/// Returns a [`Dispatched`], because one message answers before its work is
-/// done. Callers own the ordering that makes that safe: send the reply, then
-/// call [`Dispatched::begin_deferred_work`].
+/// Handle one request after the version handshake. Pass the daemon's VM controller
+/// to support VM operations. Send the reply before calling
+/// [`Dispatched::begin_deferred_work`].
 pub async fn dispatch_message_with_agent_vm<S: SecretStore + Send + Sync + 'static>(
     msg: ClientMessage,
     state: &Arc<BrokerState<S>>,
     agent_vm: Option<&Arc<AgentVmDaemon>>,
 ) -> Dispatched<S> {
-    // Set by the one arm whose work outlives its reply, and read once below.
-    // A local rather than a second return path, so every other arm goes on
-    // evaluating to the reply it always did.
+    // Only StartAgentRun schedules work after the reply.
     let mut after_reply: Option<AfterReply<S>> = None;
     let reply = match msg {
         // Unreachable over the socket: `handshake::admit` answers `Hello`
@@ -558,6 +504,9 @@ pub async fn dispatch_message_with_agent_vm<S: SecretStore + Send + Sync + 'stat
         ClientMessage::ListStagedPushes { session_id } => {
             staged_push::list_staged_pushes(state, session_id).await
         }
+        ClientMessage::ShowStagedPushChanges { request_id } => {
+            staged_push::show_staged_push_changes(state, request_id).await
+        }
         ClientMessage::ShowStagedPush { request_id } => {
             staged_push::show_staged_push(state, request_id).await
         }
@@ -569,7 +518,8 @@ pub async fn dispatch_message_with_agent_vm<S: SecretStore + Send + Sync + 'stat
         ClientMessage::ApproveStagedPush {
             request_id,
             operator,
-        } => staged_push::approve_staged_push(state, request_id, operator).await,
+            review,
+        } => staged_push::approve_staged_push(state, request_id, operator, review).await,
         ClientMessage::ReconcileStagedPush {
             request_id,
             operator,
@@ -607,15 +557,9 @@ pub async fn dispatch_message_with_agent_vm<S: SecretStore + Send + Sync + 'stat
     Dispatched { reply, after_reply }
 }
 
-/// Per-stream byte cap for stdout/stderr capture in [`run_agent`].
-///
-/// A signed envelope embeds the captured bytes, so an agent that
-/// emits unbounded output would otherwise let one `RunAgent` call
-/// exhaust writd's memory (the JSON+base64 wrapper makes a second
-/// in-memory copy on top of the captured buffer). Capping at 4 MiB
-/// keeps the per-call footprint bounded; the `truncated_at` marker on
-/// `OutputEnvelope` records the cap so verifiers know the capture is
-/// a prefix rather than the whole stream.
+// The signed envelope embeds the captured bytes. Cap each stream so encoding it
+// cannot consume unbounded memory. The envelope marks a partial stream as
+// truncated.
 pub(crate) const MAX_RUN_AGENT_STREAM_BYTES: usize = 4 * 1024 * 1024;
 
 fn missing_agent_kind_for_registry_response() -> ServerMessage {
@@ -829,10 +773,8 @@ pub(crate) fn error_with_source_chain(error: &dyn std::error::Error) -> String {
     message
 }
 
-/// Maximum idle time between reads on a connection. The CLI sends one
-/// message and reads one reply, so a healthy peer never approaches
-/// this. A stalled peer that connects and then goes quiet would
-/// otherwise pin a tokio task and an fd forever.
+// An idle connection holds a task and an open descriptor until the next read times
+// out.
 const IDLE_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 async fn handle_connection<S: SecretStore + Send + Sync + 'static>(
@@ -914,29 +856,11 @@ async fn handle_connection<S: SecretStore + Send + Sync + 'static>(
     }
 }
 
-/// Bind the listener, handling the stale-socket case safely.
-///
-/// Order matters: we attempt the bind first. If it fails with
-/// `AddrInUse`, only then do we probe for liveness. This is deliberate
-/// — probing first and then removing the file has a TOCTOU window where
-/// another `writd` could bind between our liveness check and our
-/// `remove_file`, and we'd delete the live daemon's socket. By
-/// attempting the bind first, the kernel adjudicates: if someone else
-/// is already bound, our `bind` fails, and we only rewrite the
-/// filesystem if the existing socket is confirmed stale.
-///
-/// A residual race remains: between confirming staleness (connect
-/// fails) and removing the file, a new `writd` could start and bind.
-/// Our `remove_file` would then delete its socket. The retry bind
-/// immediately after would fail with `AddrInUse` (the other daemon is
-/// still listening on the inode, even after the dentry was unlinked),
-/// and we return the error. The other daemon's socket *file* is gone
-/// but its listening socket is still serving — operator intervention
-/// (restart the surviving daemon) is needed. This is strictly better
-/// than the probe-first ordering, which could delete a live socket
-/// *and* then succeed in rebinding, stealing the identity. A proper
-/// fix requires an flock-protected lock file; that's a larger change.
+/// Bind the socket, retrying once if an existing socket appears stale.
 async fn bind_socket(socket_path: &Path) -> io::Result<UnixListener> {
+    // Let the kernel try the bind before we touch an existing entry. Probing and
+    // unlinking are separate operations, so another daemon could still replace the
+    // socket between them.
     match UnixListener::bind(socket_path) {
         Ok(l) => return Ok(l),
         Err(e) if e.kind() != io::ErrorKind::AddrInUse => return Err(e),
@@ -978,22 +902,9 @@ async fn bind_socket(socket_path: &Path) -> io::Result<UnixListener> {
     UnixListener::bind(socket_path)
 }
 
-/// Listen on `socket_path`, spawning a task per connection. Returns only
-/// on a fatal listener error.
-///
-/// The parent directory is created with mode 0700 before binding. If
-/// the parent already exists with group or world access bits set the
-/// function returns `ErrorKind::PermissionDenied` without binding —
-/// any looser permission means a local attacker can connect to the
-/// credential socket. A stale socket file is removed only after
-/// confirming nothing is listening on it; if a live daemon is already
-/// serving the path this function returns `ErrorKind::AddrInUse`.
-///
-/// That mode check is defence-in-depth, not writ's trust boundary: a
-/// hostile local uid is out of the threat model (see §1 of
-/// `docs/design/architecture.md`). Keep it — it is what makes "if you
-/// can open the socket, you are trusted" true rather than merely
-/// assumed — but don't grow it into an ownership or ancestor check.
+/// Serve requests until a listener error occurs. Uses [`prepare_broker_listener`]
+/// to bind the socket and starts one task per connection. Use [`run_with_agent_vm`]
+/// if this broker also manages VMs.
 pub async fn run<S: SecretStore + Send + Sync + 'static>(
     socket_path: &Path,
     state: Arc<BrokerState<S>>,
@@ -1001,9 +912,9 @@ pub async fn run<S: SecretStore + Send + Sync + 'static>(
     run_with_agent_vm(socket_path, state, None).await
 }
 
-/// Listen on `socket_path` with an optional daemon-managed agent VM controller.
-/// Use this when `writd` was configured with agent-VM support; [`run`] delegates
-/// here with no controller for the ordinary broker-only daemon.
+/// Bind the host socket and serve requests with an optional VM controller. To run
+/// startup recovery between binding and serving, call [`prepare_broker_listener`]
+/// and [`serve_broker_with_agent_vm`] separately.
 pub async fn run_with_agent_vm<S: SecretStore + Send + Sync + 'static>(
     socket_path: &Path,
     state: Arc<BrokerState<S>>,
@@ -1013,18 +924,13 @@ pub async fn run_with_agent_vm<S: SecretStore + Send + Sync + 'static>(
     serve_broker_with_agent_vm(listener, state, agent_vm).await
 }
 
-/// Validate the socket parent and bind the Unix socket, returning the
-/// bound listener. Use this when the caller needs to prove singleton
-/// daemon ownership *before* doing other side-effecting setup (e.g.
-/// rotating the UI HTTP bearer). [`serve_broker_with_agent_vm`] is the
-/// matching consumer.
+/// Bind the host socket without accepting requests yet. Run startup recovery after
+/// this succeeds and before passing the listener to [`serve_broker_with_agent_vm`].
 ///
-/// The parent directory is created with mode 0700 if missing. If the
-/// parent already exists with group or world access bits set the
-/// function returns `ErrorKind::PermissionDenied` without binding. A
-/// stale socket file is removed only after confirming nothing is
-/// listening on it; if a live daemon is already serving the path this
-/// returns `ErrorKind::AddrInUse`.
+/// Creates a missing parent directory with mode `0700`. Refuses a parent with group
+/// or other access bits and a socket that already accepts connections. Choose a
+/// trusted directory. The mode check does not verify ownership or permissions on
+/// its ancestors.
 pub async fn prepare_broker_listener(socket_path: &Path) -> io::Result<UnixListener> {
     if let Some(parent) = socket_path.parent() {
         if !parent.exists() {
@@ -1055,8 +961,9 @@ pub async fn prepare_broker_listener(socket_path: &Path) -> io::Result<UnixListe
     bind_socket(socket_path).await
 }
 
-/// Accept connections on `listener` until a fatal listener error.
-/// Pair with [`prepare_broker_listener`].
+/// Accept connections on an already bound socket. Each connection gets its own
+/// task. An error in one task is logged and other connections continue. A listener
+/// error stops the server.
 pub async fn serve_broker_with_agent_vm<S: SecretStore + Send + Sync + 'static>(
     listener: UnixListener,
     state: Arc<BrokerState<S>>,

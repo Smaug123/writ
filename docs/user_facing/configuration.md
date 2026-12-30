@@ -1,8 +1,8 @@
 # Configuration
 
-The daemon is configured by a single JSON file, loaded at startup. There
-is no runtime reload — restart `writd` to pick up changes. Restarts are
-cheap; no in-memory state is lost.
+Edit `config.json` and restart `writd` to apply your changes.
+Use the example below for two GitHub Apps or follow
+[Getting started](getting-started.md) to set up a single App.
 
 ## Where the daemon looks
 
@@ -21,7 +21,7 @@ daemon falls back to `~/.config`, `~/.local/share`, and
 The CLI client (`writ`) finds the socket via `--socket`, the
 `WRIT_SOCKET` environment variable, or the same default.
 
-## Full config reference
+## Example configuration
 
 ```json
 {
@@ -55,15 +55,10 @@ The CLI client (`writ`) finds the socket via `--socket`, the
 
 ### `github_apps`
 
-`github_apps` is keyed by session agent kind (`claude` or `codex`).
-At least one entry is required. Sessions must be opened with
-`--agent claude` or `--agent codex` before a GitHub token can be minted;
-the broker selects the App that matches the session's agent kind.
-
-The broker treats `--agent` as the session identity for GitHub App
-selection. It does not authenticate that the calling process is actually
-Claude or Codex. Operators must enforce that at the transport boundary,
-for example with Unix socket permissions or VM launch controls.
+Configure at least one of `github_apps.claude` and `github_apps.codex`.
+For example, opening a session with `--agent codex` selects the App
+in `github_apps.codex`. The broker trusts the caller to choose the
+agent name, so limit access to the socket.
 
 | Field                | Required | Description                                                                  |
 | -------------------- | -------- | ---------------------------------------------------------------------------- |
@@ -77,8 +72,8 @@ for example with Unix socket permissions or VM launch controls.
 
 | Field             | Required | Description |
 | ----------------- | -------- | ----------- |
-| `default_ttl`     | yes      | Ceiling on grant lifetime in seconds. Must be **`1`–`3600`** — GitHub installation tokens always live ~1 hour and cannot be asked for less, so a `default_ttl` shorter than ~3600 will cause the mint step to refuse rather than write a misleading audit row. |
-| `writable_repos`  | no       | List of `"owner/name"` strings that may be the target of write requests. Match is case-insensitive (GitHub treats `Smaug123/Writ` and `smaug123/writ` as the same repo). Defaults to empty (no writes permitted). |
+| `default_ttl` | yes | Maximum lifetime to accept for a requested token, in seconds (1–3600). Use `3600` for GitHub installation tokens, which normally last about an hour. |
+| `writable_repos` | no | Repositories that agents can write to, as `owner/name` strings. Matching ignores case. Omit the list to deny all write requests. |
 
 See [Policy](policy.md) for what "write" means per request type.
 
@@ -104,18 +99,44 @@ Optional path overrides. The CLI flags `--socket` and `--audit-db` take
 precedence over the config; the config takes precedence over the XDG
 defaults.
 
-When agent-VM sessions run with `broker_placement = vm`, the broker VM
-mounts the audit DB's **parent directory** read-write (SQLite needs the
-directory writable, and the broker opens the same file the host wrote the
-open-session row into). That directory must therefore be **dedicated to the
-audit DB** — it may hold only the database and its SQLite sidecars
-(`-wal`/`-shm`/`-journal`), nothing else. Anything else placed there (the
-secret store, a config file, an executable, a socket) would be reachable
-read-write inside the broker VM and could be replaced by a compromised guest,
-so give the audit DB its own directory (the default `.../writ/audit/audit.db`
-does this). The daemon enforces this when it launches a broker VM (and
-best-effort at startup): if the directory holds anything foreign it refuses
-rather than mount it.
+**Give the audit database its own directory.** With `broker_placement = vm`,
+the broker VM mounts the entire directory read-write so SQLite can
+create files alongside the database. The default path already gives
+SQLite a dedicated directory.
+
+The daemon refuses to launch the broker VM if the directory contains
+anything except the database and its `-wal`, `-shm` and `-journal` files.
+Keep the socket, configuration and secret store elsewhere.
+
+### `git_push_publish`
+
+The committer and signing key to use when you approve a push. Without this
+section, `writ promote approve` doesn't work. You can still stage, list and
+reject pushes.
+
+```json
+"git_push_publish": {
+  "committer": {
+    "name": "Your Name",
+    "email": "12345+you@users.noreply.github.com"
+  }
+}
+```
+
+| Field                | Required | Description |
+| -------------------- | -------- | ----------- |
+| `committer`          | yes      | `name` and `email` of the committer for every published commit. The author is still the agent. |
+| `signing_key_secret` | no       | Name of the SSH signing key in the secret store. Defaults to `writ-signing-key`. writd creates the key if it doesn't exist. |
+
+You also need to add the signing key to the GitHub account that owns the
+committer's email address, because writ only publishes commits that GitHub marks
+as Verified. `writd` logs its public key every time it starts. Add it at
+<https://github.com/settings/ssh/new> and choose the type **Signing Key**. Don't
+choose "Authentication Key", because that would let anyone who has the private
+key push to your repositories.
+
+Each published commit gets a `Co-Authored-By` trailer for every model that worked
+on it, according to the audit log.
 
 ### `ui_http`
 
@@ -154,30 +175,66 @@ The listener is read-only: only `GET` is accepted. See
 
 ### `agent_vm`
 
-Optional. Configures daemon-managed agent VMs: networking, the guest image,
-and the per-session VM HTTP broker (`agent_vm.lifecycle` and
-`agent_vm.vm_http`). The lifecycle and transport fields are described in
-[the agent-VM design doc](../design/apple-container-agent-vm.md); the
-flake-input provisioning knobs (all under `agent_vm.vm_http`) are:
+Use `agent_vm.lifecycle` to configure how VMs start and
+`agent_vm.vm_http` to configure the broker that serves each guest.
+See the [VM setup example](getting-started.md#optional-agent_vm-block).
 
-| Field | Required | Description |
-| ----- | -------- | ----------- |
-| `flake_mirror_cache_dir` | no | Directory for the `(repo, rev)`-keyed cache of bare clone mirrors. **Setting this enables flake-input provisioning**: the clone handler retains each clone's mirror and the `/v1/nix/flake/provision` endpoint is served. Unset (default) ⇒ mirrors are discarded after cloning and the endpoint answers `404`. Holds clones of possibly-private repos; created owner-only (`0700`). |
-| `flake_input_cache_dir` | no | Directory of the content-addressed archive that provisioned inputs land in and that the nix-cache endpoint serves local-first. Defaults to `<work_root>/flake-input-cache`. Safe to share across sessions (content-addressed). |
-| `flake_materialize_scratch_dir` | no | Where the broker materialises throwaway checkouts to run `nix flake archive`. Defaults to `<work_root>/flake-materialize`; created owner-only. |
-| `nix_program` | no | The `nix` binary the broker runs for provisioning. Default `nix`. |
-| `flake_provision_max_input_count` | no | Fail-closed cap on locked inputs per provision. Default `256`. |
-| `flake_provision_max_total_bytes` | no | Fail-closed cap on archived bytes per provision. Default `2147483648` (2 GiB). |
-| `flake_provision_timeout_secs` | no | Timeout for the `nix flake archive` step. Default `600`. |
-| `nix_prewarm_cache_dir` | no | Directory of the operator-managed, *signed* pre-warmed devShell-closure cache (written out of band by an egress builder via `nix copy --to "file://…?secret-key=…"`; the broker only reads it). **Setting this makes the devshell warm strict**: the warm's substituters are replaced with the broker's pre-warm-only `/v1/nix/prewarm` view (this dir plus `flake_input_cache_dir`, never the public upstream), so a path absent from the pre-warmed closure fails the warm instead of substituting from cache.nixos.org. The signing public key must be listed in `nix_cache_trusted_public_keys`. Unset (default) ⇒ the warm uses the ordinary proxied cache, as before. Populate it with the builder tooling under `host-setup/prewarm-cache/` (see its README for the full runbook). |
+#### Broker placement
 
-See [the agent-VM design doc](../design/apple-container-agent-vm.md)
-("Flake-input provisioning") for the behaviour, the trust model, and the
-guarantee/envelope (a no-egress guest warms a flake devShell when the committed
-lock's inputs are all provisionable — public and classifier-admitted — and the
-devShell's output closure is substitutable from cache.nixos.org for the guest
-system, or — with `nix_prewarm_cache_dir` set — from the signed pre-warm
-archive alone).
+For new sessions, keep `agent_vm.lifecycle.broker_placement` at its
+default, `"host"`. The agent runs in a VM and the broker runs on the
+host. The daemon ignores `broker_image` in this mode.
+
+The command `writ agent-vm build-broker-image` loads the image
+`writ-broker-vm:latest` without changing the configuration. If you see
+`"broker_placement": "vm"` in an existing `lifecycle` block, it must
+also specify `broker_image`. Even with a valid image, the daemon refuses
+to start new sessions in this mode. IPv6 traffic between the two guests
+can bypass the host firewall, and the broker VM has no firewall on its
+internal interface.
+
+#### Development shell dependencies
+
+To run `nix develop` in a guest without internet access, the broker
+needs to fetch the public inputs pinned in the repository's lock file.
+Set `flake_mirror_cache_dir` to turn this on. The following fields all
+belong under `agent_vm.vm_http`.
+
+| Field | What to set |
+| --- | --- |
+| `flake_mirror_cache_dir` | Private directory for bare Git mirrors, keyed by repository and revision. The broker creates it with mode `0700`. If omitted, the broker discards each mirror after cloning and `/v1/nix/flake/provision` returns `404`. |
+| `flake_input_cache_dir` | Where to store inputs that the broker serves through its Nix cache. Sessions can share this directory. Defaults to `<work_root>/flake-input-cache`. |
+| `flake_materialize_scratch_dir` | Private directory for temporary checkouts used by `nix flake archive`. Defaults to `<work_root>/flake-materialize`. |
+| `nix_program` | Nix executable to run. Defaults to `nix`. |
+| `flake_provision_max_input_count` | Maximum number of locked inputs per request. Defaults to 256. |
+| `flake_provision_max_total_bytes` | Maximum bytes to archive per request. Defaults to 2147483648 (2 GiB). |
+| `flake_provision_timeout_secs` | How long to allow `nix flake archive` to run. Defaults to 600 seconds. |
+| `nix_prewarm_cache_dir` | Optional directory of signed packages for development shells. See below. |
+
+By default, the guest can fetch development shell dependencies through
+the broker's usual cache proxy. To restrict it to a prepared set of
+packages, populate a signed cache with the
+[builder tools](../../host-setup/prewarm-cache/README.md), set
+`nix_prewarm_cache_dir` and include the signing public key in
+`nix_cache_trusted_public_keys`.
+
+With that setting, the guest prepares the shell using only the signed
+cache and `flake_input_cache_dir` via `/v1/nix/prewarm`. If a dependency
+is missing, preparation fails without consulting `cache.nixos.org`.
+
+### Agent runs
+
+A request to start a managed run can return before the agent starts.
+At the top level of `config.json`, `max_concurrent_agent_runs` limits
+how many runs can execute at once. `max_pending_agent_runs` limits how
+many more can wait. Both settings take positive integers. For example,
+limits of 2 and 4 let the daemon accept six runs before it has to turn
+away another request.
+
+If you configure `run_agent` for host execution, set `spawn_command` to
+the program to run and `spawn_agent_kind` to `claude` or `codex`. The
+agent kind must match the session. You can supply `spawn_args` for that
+program. The broker passes the prompt on standard input.
 
 ## Secret stores
 
@@ -222,10 +279,9 @@ file backend with strict permissions is usually the right default.
 ## What `writd` does on startup
 
 1. Reads `config.json`. Invalid JSON or out-of-range values fail loudly.
-2. Opens the audit DB, running migrations if needed. A DB at a higher
-   schema version than this binary understands is **refused** rather
-   than opened — that's deliberate. Downgrade the DB or upgrade the
-   binary.
+2. Opens the audit database and applies any pending migrations. If the
+   database requires a newer schema than this binary supports, use a
+   newer version of `writd`.
 3. Constructs the configured secret store. The file backend will create
    the directory if missing; it will *not* loosen permissions on a
    directory that already exists.

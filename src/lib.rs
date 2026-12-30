@@ -1,15 +1,20 @@
-//! writ: a local daemon that mints short-lived, per-request-scoped
-//! credentials for agents and records every grant in an append-only
-//! audit log.
+//! Request a short-lived GitHub credential, run a coding agent or inspect a record
+//! of what the broker authorised.
 //!
-//! See `docs/design/architecture.md` for the current-state architecture map
-//! (one section per subsystem, with pointers back into these modules).
+//! On the host, `writd` applies the configured policy and records each credential
+//! request in the audit log. A guest in a managed VM uses `writ-vm` to ask the
+//! broker to act on its behalf. For example, the guest can stage a proposed Git
+//! push for approval on the host.
+//!
+//! The default `host` feature includes the daemon and its Unix socket client. To
+//! build just the guest client, use `--no-default-features --features vm-client`.
+//! See `docs/design/architecture.md` for a guide to the modules.
 
 pub use writ_agent_run as agent_run;
 #[cfg(feature = "host")]
 pub mod agent_run_envelope;
-// Deliberately ungated: the guest attack binary (plan Stage E3d) is built with
-// no host features, and constructs the claims that the host proof discharges.
+// Both the guest test binary and the host verifier construct these claims.
+// The guest builds without the host feature.
 pub mod agent_vm_claim;
 #[cfg(feature = "host")]
 pub mod agent_vm_daemon;
@@ -55,10 +60,7 @@ pub mod broker_vm;
 pub mod broker_vm_runner;
 #[cfg(feature = "host")]
 pub(crate) mod clean_git;
-/// The cause type three public error enums carry. The module stays
-/// crate-private — callers have no business building a hardened git
-/// invocation — but an error they can receive has to be nameable, or
-/// they can only match it by its `Display` text.
+/// Match this error to find out why a local Git command failed.
 #[cfg(feature = "host")]
 pub use clean_git::CleanGitError;
 #[cfg(feature = "host")]
@@ -67,6 +69,8 @@ pub mod cli;
 pub mod config;
 pub use writ_core::core;
 pub use writ_core::uuid_id;
+#[cfg(feature = "host")]
+pub mod commit_publisher;
 #[cfg(feature = "host")]
 pub(crate) mod crash_point;
 #[cfg(all(test, feature = "host"))]
@@ -93,6 +97,8 @@ pub(crate) mod git_push_object_parse;
 pub mod git_push_objects_cat_file;
 #[cfg(feature = "host")]
 pub mod git_push_promote;
+#[cfg(feature = "host")]
+pub mod git_push_review;
 #[cfg(feature = "host")]
 pub mod git_push_staging;
 #[cfg(feature = "host")]
@@ -135,8 +141,7 @@ pub use writ_core::telemetry;
 pub mod ui_http;
 #[cfg(feature = "vm-client")]
 pub use writ_vm_client as vm_client;
-// The shared VM-git wire types are needed by both the host (git pipeline, agent
-// VM) and the guest client, so the re-export is available under either feature.
+// Both sides must agree on the format of a Git request.
 #[cfg(any(feature = "host", feature = "vm-client"))]
 pub use writ_vm_git as vm_git;
 #[cfg(feature = "host")]

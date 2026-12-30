@@ -1,35 +1,16 @@
-//! Pure orchestrator for promoting an approved staged push.
+//! Prepare an approved push and publish it on GitHub.
 //!
-//! The `approve_staged_push` handler in `server::staged_push` is responsible
-//! for the audit/mint ceremony around an `ApproveStagedPush` RPC: validate
-//! the operator, look up the staged entry,
-//! mint a credential under the grant-log discipline, write the resolution
-//! row, and delete the staging directory. This module does the part in
-//! between — given an already-minted GitHub installation token and the
-//! payload from the staged entry, it stands up an isolated bare staging
-//! repo, fetches the prerequisite commit, ingests the bundle, plans the
-//! per-commit walk, and runs [`prepare_fast_forward_plan`] against the
-//! GitHub Git Data API.
+//! The caller checks the operator’s authority, reads the staged bundle and
+//! supplies a GitHub installation token. [`prepare_approve`] can upload objects
+//! but cannot move the branch. If it fails, the caller can record a failed
+//! attempt without wondering whether the branch moved.
 //!
-//! It is deliberately in two halves, split at the only step that can
-//! move a branch on GitHub. [`prepare_approve`] does everything up to
-//! the `PATCH` and hands back a [`PreparedApprove`];
-//! [`PreparedApprove::commit`] re-verifies the lease one final time
-//! and issues the `PATCH`, and demands an [`UncertainAttempt`] to do
-//! it. The handler mints that witness from the audit log in between,
-//! so the durable "a PATCH may exist" record brackets the PATCH as
-//! tightly as it can — a crash during the fetch, plan or upload leaves
-//! an attempt that boot reconcile resolves on its own instead of one
-//! an operator has to reconcile by hand, and the time spent minting
-//! the witness sits outside the publish race because the lease is
-//! rechecked after it.
-//!
-//! All side effects happen against the `work_root` carried by the caller's
-//! [`PromoteRuntimeConfig`] plus the GitHub API base; nothing here touches
-//! the audit log, the secret store, or the staging store. Failures bubble
-//! up as [`RunApproveError`] so the handler can decide how to record them
-//! in the audit log.
+//! Before calling [`PreparedApprove::commit`], record the attempt as `Uncertain`
+//! in the audit log. This gives crash recovery a way to recognise an update that
+//! may have reached GitHub. The caller records the final result and handles the
+//! staged files.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
@@ -37,18 +18,21 @@ use crate::audit::UncertainAttempt;
 use crate::clean_git::{
     self, CleanGitEnv, CleanGitError, CleanGitInvocation, SMALL_STDOUT_CAP, clean_git_config_env,
 };
-use crate::core::{ApproveAttemptId, RepoRef};
+use crate::commit_publisher::PublishAs;
+use crate::core::{ApproveAttemptId, RepoRef, RequestId};
 use crate::git_push_objects_cat_file::{CatFileObjectSource, OpenError};
 use crate::git_push_promote::{
     CommitError, ExecuteError, ExecuteOutcome, PreparedPromotion, PromoteRuntimeConfig,
-    commit_prepared_promotion, prepare_fast_forward_plan,
+    PromotionPlan, commit_prepared_promotion, prepare_promotion,
 };
+use crate::git_push_review::{Review, ReviewCode};
 use crate::git_push_trailers::TrailerSource;
 use crate::git_push_walker::{
-    FastForwardPlanError, REV_LIST_STDOUT_BYTE_CAP, plan_fast_forward_via_rev_list,
+    BranchCreationPlan, FastForwardPlanError, REV_LIST_STDOUT_BYTE_CAP,
+    list_new_commits_via_rev_list, plan_branch_creation_via_rev_list,
+    plan_fast_forward_via_rev_list,
 };
-use crate::github_git_db::{GitDataClient, GitDataHttp};
-use crate::signing::WritSigningKey;
+use crate::github_git_db::{BranchState, GitDataClient, GitDataError, GitDataHttp};
 use crate::vm_git::{GitBranchName, GitCloneRepo, GitObjectId};
 use crate::vm_git_bundle::GitSecretValue;
 
@@ -59,65 +43,83 @@ use crate::vm_git_bundle::GitSecretValue;
 /// nothing needs to configure it.
 const STAGING_REPO_MAX_OBJECT_BYTES: u64 = 256 << 20;
 
-/// Outcome of a successful approve walk.
-///
-/// Mirrors [`ExecuteOutcome`] but collapses the `Noop`/`Advanced` split:
-/// the operator-facing "new app tip" is the same SHA either way — the
-/// bundle's already-on-GitHub tip for the noop case, the walker's
-/// freshly-uploaded tip for the advanced case. The handler records the
-/// audit resolution against this single SHA without re-disambiguating.
+/// The staging repository keeps each commit it fetches under a ref named after
+/// the commit ID. We don't use the branch names, because two names that differ
+/// only in case would overwrite each other on a Mac.
+const REPLAY_BASE_REF_PREFIX: &str = "refs/writ/base/";
+
+/// The branch tip confirmed by GitHub after approval, including a push that
+/// needed no update.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RunApproveOutcome {
     new_app_tip: GitObjectId,
 }
 
 impl RunApproveOutcome {
+    /// The branch tip GitHub confirmed at approval time.
     pub fn new_app_tip(&self) -> &GitObjectId {
         &self.new_app_tip
     }
 }
 
-/// Errors surfaced from [`prepare_approve`].
-///
-/// Each variant maps onto a specific stage of the orchestrator so the
-/// handler in B1e.2c can record a structured failure reason in the
-/// audit log without re-parsing the wrapped error string.
-///
-/// Every one of them is provably pre-PATCH: the branch on GitHub is
-/// untouched, so the attempt is retryable. The failure that is *not*
-/// retryable has its own type, [`CommitError::UpdateRef`], and can
-/// only come out of [`PreparedApprove::commit`].
+/// Which step of [`prepare_approve`] failed. No branch update was attempted.
 #[derive(Debug, thiserror::Error)]
 pub enum RunApproveError {
+    #[error(transparent)]
+    ReplayBase(#[from] ReplayBaseError),
     #[error("staging repo preparation failed: {0}")]
     Prepare(#[from] PrepareStagingError),
     #[error("`git cat-file -t` against the staged bundle tip failed: {0}")]
     ResolveBundleTip(String),
-    /// The bundle's advertised tip is in the staging repo but is not a
-    /// `commit` — typically an annotated tag, tree, or blob. A hostile
-    /// VM that stages a tag-SHA tip would have its tag peeled by
-    /// `rev-list` and the wrong commit would be replayed; this gate
-    /// (a post-unbundle `cat-file -t == commit` invariant) prevents that.
+    /// The advertised object must itself be a commit. A tag pointing to a commit
+    /// is insufficient.
     #[error("bundle tip {sha} is not a commit object (actual type: {actual_type})")]
     BundleTipNotACommit {
         sha: GitObjectId,
         actual_type: String,
     },
+    #[error(
+        "the commits in this push don't match the ones that you reviewed. Either a branch \
+         on GitHub has changed since then, or the review code is for another push. Nothing \
+         was published. Run `writ promote show` again to see the current commits"
+    )]
+    NotAsReviewed,
+    #[error("could not list the push's changes: {0}")]
+    ChangesLog(#[source] CleanGitError),
     #[error("fast-forward planning against the staging repo failed: {0}")]
     Plan(#[from] FastForwardPlanError),
     #[error("could not open `git cat-file --batch` against the staging repo: {0}")]
     OpenObjectSource(#[from] OpenError),
-    #[error("prepare_fast_forward_plan failed: {0}")]
+    #[error("prepare_promotion failed: {0}")]
     Execute(#[from] ExecuteError),
 }
 
-/// Errors that can fall out of [`prepare_staging_repo`].
-///
-/// Each `Git*` variant pins down which of the three subprocess steps
-/// failed (init, fetch, unbundle); the prepare layer's job is purely
-/// to assemble a staging repo whose state the planner can read, so
-/// these are reported separately even though they share a single
-/// [`CleanGitError`] cause type.
+/// Why a branch can't be created on GitHub. These are all found before fetching
+/// or uploading anything.
+#[derive(Debug, thiserror::Error)]
+pub enum ReplayBaseError {
+    /// We couldn't find out which branch is the default.
+    #[error("could not look up the repository's default branch: {0}")]
+    DefaultBranch(#[source] GitDataError),
+    /// We couldn't list the branches that are already on GitHub.
+    #[error("could not list the repository's branches: {0}")]
+    ListBranches(#[source] GitDataError),
+    /// Git can't have both a branch called `x` and one called `x/y`, so GitHub
+    /// would reject the new branch. Finding this out now avoids an uncertain
+    /// result that an operator has to investigate.
+    #[error("branch {branch} cannot be created while branch {existing:?} exists on GitHub")]
+    NameConflict {
+        branch: GitBranchName,
+        existing: String,
+    },
+    /// GitHub doesn't allow a branch name that looks like a commit ID.
+    #[error("GitHub does not allow a branch named like a commit id: {branch}")]
+    NameReserved { branch: GitBranchName },
+}
+
+/// Why the temporary repository could not be built. The Git errors distinguish
+/// initialisation, fetching the commits that GitHub already has and unpacking
+/// the bundle.
 #[derive(Debug, thiserror::Error)]
 pub enum PrepareStagingError {
     #[error("approve staging dir already exists: {0}")]
@@ -140,24 +142,23 @@ pub enum PrepareStagingError {
     GitFetch(#[source] CleanGitError),
     #[error("`git bundle unbundle` of staged push bundle failed: {0}")]
     GitUnbundle(#[source] CleanGitError),
+    /// The bundle doesn't contain the commit and branch named in its receipt.
+    /// `advertised` is what Git found in the bundle for that branch. It is
+    /// empty if the bundle doesn't have the branch.
+    #[error(
+        "staged bundle does not advertise {tip} as refs/heads/{branch}, as its receipt says; \
+         for that branch it advertises {advertised:?}"
+    )]
+    BundleTipNotAdvertised {
+        branch: GitBranchName,
+        tip: GitObjectId,
+        advertised: String,
+    },
 }
 
-/// An approve pipeline that has run every step that provably cannot
-/// have moved the branch on GitHub, and is one `PATCH` away from
-/// publishing. Produced by [`prepare_approve`], consumed by
-/// [`PreparedApprove::commit`].
-///
-/// Holding this value means: the staging repo has been built, fetched,
-/// unbundled, planned and torn down again; the lease was checked before
-/// and after the walk; every object the push needs is uploaded to
-/// GitHub's object database, unreferenced. None of that is observable
-/// to anyone else and none of it can be a partial publish, so the
-/// caller's attempt row can still be in the cheap, auto-recoverable
-/// `Started` state.
-///
-/// The PATCH is the step past which the broker cannot prove whether
-/// GitHub moved — hence [`PreparedApprove::commit`] demands an
-/// [`UncertainAttempt`], which only the audit log can mint.
+/// A push ready for the final branch check and, if needed, an update. Obtain this
+/// from [`prepare_approve`]. No branch has moved as a result of preparing the
+/// push.
 #[derive(Debug)]
 pub struct PreparedApprove {
     client: GitDataClient,
@@ -165,30 +166,24 @@ pub struct PreparedApprove {
     branch: GitBranchName,
     attempt_id: ApproveAttemptId,
     prepared: PreparedPromotion,
+    /// If the operator reviewed a new branch, this is the default branch that we
+    /// compared it with. It must stay the same until we publish.
+    reviewed_against: Option<DefaultBranch>,
 }
 
 impl PreparedApprove {
-    /// Publish: re-verify the lease one last time, then issue the
-    /// single branch-moving call of the whole pipeline
-    /// (`PATCH /git/refs/heads/<branch>`) — or, on the noop path, no
-    /// branch-moving call at all, once the lease `GET` has confirmed
-    /// the branch still points at the staged tip. Either way the lease
-    /// re-verification runs: recording a noop as approved asserts the
-    /// branch is at that tip just as a PATCH asserts it moved there.
+    /// Check that the remote branch is still in the expected state, then
+    /// publish. This updates the branch, or creates it if the push was for a
+    /// new branch. If the branch already points to the staged commit, only the
+    /// check is needed.
     ///
-    /// `authority` is the audit log's proof that this attempt is
-    /// durably recorded as `Uncertain`, i.e. that a crash from here on
-    /// will be recognised as "a PATCH may have landed" rather than
-    /// silently retried. It is not decoration: without it there is no
-    /// way to call this function.
+    /// A failed check leaves the branch untouched by this attempt. On
+    /// [`CommitError::UpdateRef`], the branch may have moved. Reconcile the
+    /// outcome before retrying.
     ///
-    /// The failure type splits by proof — see [`CommitError`]. The
-    /// `FinalLease*` variants fire before any PATCH is sent (the
-    /// caller resolves them like a prepare failure: retryable, no
-    /// quarantine); only [`CommitError::UpdateRef`] proves a PATCH
-    /// reached GitHub without a confirmed response. Every *other* way
-    /// an approve can fail already happened, and failed, in
-    /// [`prepare_approve`].
+    /// # Panics
+    ///
+    /// Panics if `authority` belongs to a different approval attempt.
     pub async fn commit(
         self,
         authority: &UncertainAttempt,
@@ -198,47 +193,42 @@ impl PreparedApprove {
             self.attempt_id,
             "PATCH authorised by the wrong attempt's Uncertain row",
         );
+        // Uploading can take a while. If somebody has removed a commit from the
+        // default branch in the meantime, the operator might not have seen it.
+        if let Some(DefaultBranch { name, head }) = &self.reviewed_against {
+            let lookup_failed = CommitError::FinalLeaseLookup;
+            let (client, repo) = (&self.client, &self.repo);
+            let default = client.default_branch(repo).await.map_err(lookup_failed)?;
+            let state = client.branch_state(repo, name).await;
+            let state = state.map_err(lookup_failed)?;
+            if default != name.as_str() || state != BranchState::At(head.clone()) {
+                return Err(CommitError::DefaultBranchChanged {
+                    reviewed_against: name.clone(),
+                });
+            }
+        }
         let outcome =
             commit_prepared_promotion(&self.client, &self.repo, &self.branch, self.prepared)
                 .await?;
         let new_app_tip = match outcome {
             ExecuteOutcome::Noop { tip } => tip,
-            ExecuteOutcome::Advanced { new_app_tip } => new_app_tip,
+            ExecuteOutcome::Advanced { new_app_tip } | ExecuteOutcome::Created { new_app_tip } => {
+                new_app_tip
+            }
         };
         Ok(RunApproveOutcome { new_app_tip })
     }
 }
 
-/// Drive the approve pipeline up to (but not including) the publish.
+/// Prepare a staged bundle for publication using this attempt’s token.
+/// `publish_as` is the committer and signing key for the new commits. `lease`
+/// says what the branch must look like on GitHub: at a particular commit, or
+/// absent. The bundle must build on that commit. For a new branch, it must
+/// build on a commit that is already on GitHub. Return a [`PreparedApprove`]
+/// for the caller to commit after recording the attempt as `Uncertain`.
 ///
-/// Inputs come from the audit/staging layer (the staged push receipt
-/// plus the bundle bytes) and from the handler's mint step (the
-/// `api_base` and `token` for the GitHub installation). The output is a
-/// [`PreparedApprove`]; call [`PreparedApprove::commit`] — with the
-/// attempt recorded `Uncertain` first — to actually move the branch.
-///
-/// On error the partially-populated staging dir is removed before
-/// returning; on success its removal is *spawned* rather than awaited.
-/// The final lease check lives inside the prepare, so on the success
-/// path every awaited millisecond between here and the caller's PATCH
-/// widens the window in which another actor can move the branch under
-/// a still-passing lease — and a 256 MiB staging repo can take real
-/// time to delete. The PATCH needs nothing from disk, so the deletion
-/// runs concurrently. Removal failures are logged via `tracing::warn`
-/// but never bubble up — a stale staging dir sits harmlessly at its
-/// per-attempt path (it can never collide with a retry) until swept,
-/// but a successful promote that returns Err to the operator would
-/// force the bailiff to retry against a branch that already moved.
-///
-/// `signing_key` is required (app-identity signing is pinned) and is
-/// forwarded as `Some(...)` to [`prepare_fast_forward_plan`]; the
-/// `Option` in the layer below exists for the `AlreadyAtExpected`
-/// short-circuit, where no commits are signed.
-// Each argument is a distinct concern (runtime config / GitHub
-// access / repo identity / branch / lease anchor / bundle payload /
-// signing identity / trailer set / attempt id).
-// Bundling them adds a struct layer without simplifying the call site,
-// so the flat shape matches `prepare_fast_forward_plan` precedent.
+/// The temporary repository is cleaned up separately on success. Cleanup errors
+/// are logged and do not change the result.
 #[allow(clippy::too_many_arguments)]
 pub async fn prepare_approve(
     runtime: &PromoteRuntimeConfig,
@@ -247,29 +237,26 @@ pub async fn prepare_approve(
     token: &GitSecretValue,
     repo: &GitCloneRepo,
     branch: &GitBranchName,
-    expected_remote_head: &GitObjectId,
+    lease: &BranchState,
     bundle_tip: &GitObjectId,
     bundle_bytes: &[u8],
-    signing_key: &WritSigningKey,
+    push: RequestId,
+    review: &Review,
+    publish_as: PublishAs<'_>,
     trailers: &[TrailerSource],
     attempt_id: ApproveAttemptId,
 ) -> Result<PreparedApprove, RunApproveError> {
-    let staging = prepare_staging_repo(
-        runtime,
-        attempt_id,
-        expected_remote_head,
-        repo,
-        token,
-        bundle_bytes,
-    )
-    .await?;
-
-    // Bounded on every phase: an approve runs with the attempt row in
-    // flight, so a GitHub endpoint that black-holes or withholds must
-    // fail the attempt rather than park it forever. The bounds ride on
-    // the broker-wide `git_data` transport; only the freshly-minted
-    // credentials are per-approve.
+    // Reuse the broker’s connection pool and HTTP deadlines. Only the
+    // installation token belongs to this approval.
     let client = GitDataClient::new(git_data, api_base, token.as_str());
+
+    let base = replay_base(&client, repo.as_repo_ref(), branch, lease).await?;
+    let bundle = StagedBundle {
+        branch,
+        tip: bundle_tip,
+        bytes: bundle_bytes,
+    };
+    let staging = prepare_staging_repo(runtime, attempt_id, base, repo, token, &bundle).await?;
 
     let result = prepare_approve_with_staging_repo(
         &staging,
@@ -277,9 +264,10 @@ pub async fn prepare_approve(
         client,
         repo.as_repo_ref(),
         branch,
-        expected_remote_head,
         bundle_tip,
-        signing_key,
+        push,
+        review,
+        publish_as,
         trailers,
         attempt_id,
     )
@@ -288,11 +276,9 @@ pub async fn prepare_approve(
     let staging_path = staging.path().to_path_buf();
     match &result {
         Ok(_) => {
-            // Success means the post-walk lease check has already run
-            // and the caller's next move is the PATCH. Nothing past
-            // this point may add latency to that window, so the
-            // deletion is fire-and-forget; the dir is per-attempt so
-            // a failure to delete strands only disk, never a retry.
+            // A large staging repository can take time to delete. The final check
+            // and update need no files, and each attempt has a unique directory,
+            // so cleanup can run concurrently.
             tokio::spawn(async move {
                 if let Err(err) = tokio::fs::remove_dir_all(&staging_path).await {
                     tracing::warn!(
@@ -319,18 +305,101 @@ pub async fn prepare_approve(
     result
 }
 
-/// HTTP-side half of the orchestrator. Public so wiremock tests can
-/// drive it against a pre-populated staging repo without paying the
-/// full prepare cost (real `git fetch` against a real origin is out
-/// of scope for fast unit tests).
+/// Maximum size of the log that [`describe_push`] returns. We send it as a
+/// single line of JSON, and the socket limits how long a line can be.
+pub const MAX_CHANGES_LOG_BYTES: usize = 1 << 20;
+
+/// What an operator needs to see before approving a push.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PushChanges {
+    /// The commits that the push adds to the branch, with their patches, in the
+    /// format of `git log --patch`.
+    pub log: Vec<u8>,
+    /// Which of those commits GitHub already has on another branch. Approving
+    /// the push doesn't change them.
+    pub already_published: Vec<GitObjectId>,
+    /// Approve needs this, to check that the commits are still the same.
+    pub code: ReviewCode,
+}
+
+/// List the commits that this push adds to its branch. This builds the same
+/// temporary repository as [`prepare_approve`] and lists the commits in the same
+/// way. Nothing is uploaded, so `token` only needs read access.
 ///
-/// Takes the [`GitDataClient`] rather than the `api_base`/`token` pair it
-/// would be built from. That is deliberate: building one requires a
-/// [`GitDataHttp`], whose construction parses the platform TLS root store
-/// (~80 ms steady-state, ~7 s cold) and starts a fresh connection pool, and
-/// this function runs once per approve. Receiving the client means the
-/// per-approve path *cannot* pay that cost — the transport is built once, at
-/// broker boot, and the only thing minted per approve is the token.
+/// This fails if the branch has moved, but approve can still refuse the push for
+/// other reasons, such as the policy.
+#[allow(clippy::too_many_arguments)]
+pub async fn describe_push(
+    runtime: &PromoteRuntimeConfig,
+    git_data: &GitDataHttp,
+    api_base: &str,
+    token: &GitSecretValue,
+    repo: &GitCloneRepo,
+    lease: &BranchState,
+    bundle: &StagedBundle<'_>,
+    push: RequestId,
+) -> Result<PushChanges, RunApproveError> {
+    let client = GitDataClient::new(git_data, api_base, token.as_str());
+    let check_branch = async || {
+        let actual = client
+            .branch_state(repo.as_repo_ref(), bundle.branch)
+            .await
+            .map_err(ExecuteError::LeaseLookup)?;
+        if actual == *lease {
+            return Ok(());
+        }
+        Err(RunApproveError::Execute(ExecuteError::ExpectedHeadMoved {
+            expected: lease.clone(),
+            actual,
+        }))
+    };
+    check_branch().await?;
+    let base = replay_base(&client, repo.as_repo_ref(), bundle.branch, lease).await?;
+    // This isn't an approval attempt, but it needs its own directory too, so
+    // make up an ID.
+    let staging =
+        prepare_staging_repo(runtime, ApproveAttemptId::new(), base, repo, token, bundle).await?;
+    let changes = async {
+        verify_bundle_tip_is_commit(runtime, staging.path(), bundle.tip).await?;
+        let plan = plan_promotion(runtime, &staging, bundle.tip).await?;
+        let commits = commits_to_review(runtime, &staging, bundle.tip).await?;
+        let log = clean_git::run_clean_git_capture_stdout(
+            &build_changes_log_invocation(
+                runtime,
+                staging.path(),
+                bundle.tip,
+                staging.base.reviewed_heads(),
+            ),
+            runtime.step_timeout(),
+            MAX_CHANGES_LOG_BYTES,
+            None,
+        )
+        .await
+        .map_err(RunApproveError::ChangesLog)?;
+        let code = ReviewCode::new(push, &commits);
+        Ok::<_, RunApproveError>(PushChanges {
+            log,
+            already_published: already_published(commits, &plan),
+            code,
+        })
+    }
+    .await;
+    if let Err(err) = tokio::fs::remove_dir_all(staging.path()).await {
+        tracing::warn!(
+            error = %err,
+            staging_dir = %staging.path().display(),
+            "staging dir cleanup failed; leaving for manual sweep",
+        );
+    }
+    // Fetching can take a while, so make sure that the branch is still the same.
+    let changes = changes?;
+    check_branch().await?;
+    Ok(changes)
+}
+
+/// Prepare the push using a repository that already contains the expected commit
+/// and the unpacked bundle. The caller manages the repository’s lifetime and
+/// supplies a client authenticated for this attempt.
 #[allow(clippy::too_many_arguments)]
 pub async fn prepare_approve_with_staging_repo(
     staging: &StagingRepo,
@@ -338,30 +407,31 @@ pub async fn prepare_approve_with_staging_repo(
     client: GitDataClient,
     repo: &RepoRef,
     branch: &GitBranchName,
-    expected_remote_head: &GitObjectId,
     bundle_tip: &GitObjectId,
-    signing_key: &WritSigningKey,
+    push: RequestId,
+    review: &Review,
+    publish_as: PublishAs<'_>,
     trailers: &[TrailerSource],
     attempt_id: ApproveAttemptId,
 ) -> Result<PreparedApprove, RunApproveError> {
-    // Enforce the commit-type gate: the bundle has been unbundled into
-    // the staging repo by this point;
-    // `cat-file -t <bundle_tip>` reports the object's *literal* type
-    // (`commit` / `tag` / `tree` / `blob`) without peeling, so a
-    // hostile VM that stages an annotated tag SHA as the bundle tip
-    // would be caught here instead of being silently peeled to its
-    // target commit by the later `rev-list` walk.
+    // Check the literal type first. rev-list would follow an annotated tag to its
+    // target and replay a different object from the one in the receipt.
     verify_bundle_tip_is_commit(runtime, staging.path(), bundle_tip).await?;
 
-    let plan = plan_fast_forward_via_rev_list(
-        bundle_tip,
-        expected_remote_head,
-        staging.path(),
-        runtime.git_program(),
-        runtime.step_timeout(),
-        REV_LIST_STDOUT_BYTE_CAP,
-    )
-    .await?;
+    let plan = plan_promotion(runtime, staging, bundle_tip).await?;
+
+    // Check this before uploading anything. Once a commit is on GitHub, people
+    // who can read the repository can look it up by its ID, even if no branch
+    // contains it.
+    match review {
+        Review::Reviewed(code) => {
+            let commits = commits_to_review(runtime, staging, bundle_tip).await?;
+            if ReviewCode::new(push, &commits) != *code {
+                return Err(RunApproveError::NotAsReviewed);
+            }
+        }
+        Review::Skipped => {}
+    }
 
     // `cat_file_timeout` — *not* `step_timeout` — becomes the source's
     // per-object read deadline: the traversal reads a *local* object DB
@@ -379,24 +449,17 @@ pub async fn prepare_approve_with_staging_repo(
     )
     .await?;
 
-    // The cat-file traversal below is bounded from *inside* the object
-    // source: each `read_object_raw` runs under the per-object
-    // `read_timeout` wired above, and a wedged read fails as
-    // `ExecuteError::Replay` — through this normal error return, so it
-    // still crosses the `prepare::objects_uploaded` crash boundary. The
-    // GitHub calls keep their own `GitDataTimeouts` budgets. Nothing
-    // here needs a whole-traversal deadline, which would wrongly fail a
-    // legitimate multi-object replay whose serial uploads outlast one
-    // step.
-    let prepared = prepare_fast_forward_plan(
+    // There is no time limit for the whole upload, because a large push can
+    // legitimately take a long time. Instead, each read from Git and each
+    // request to GitHub has its own limit.
+    let prepared = prepare_promotion(
         &client,
         repo,
         branch,
-        expected_remote_head,
         &source,
         plan,
         trailers,
-        Some(signing_key),
+        Some(publish_as),
     )
     .await;
     // Unconditional: on the error paths the walker may still have
@@ -434,23 +497,82 @@ pub async fn prepare_approve_with_staging_repo(
         branch: branch.clone(),
         attempt_id,
         prepared: prepared?,
+        reviewed_against: match (review, &staging.base) {
+            (Review::Reviewed(_), ReplayBase::PublishedHeads { default, .. }) => default.clone(),
+            _ => None,
+        },
     })
 }
 
-/// Owns the on-disk staging repo path for a single approve cycle.
-///
-/// The `Drop` impl deliberately does *not* `rm -rf` the path: the
-/// orchestrator runs cleanup explicitly on its own (success or error)
-/// so failures can be logged. Tests construct this directly via the
-/// `#[cfg(test)]`-only `from_path_for_test` constructor against a
-/// pre-populated repo so they can drive `prepare_approve_with_staging_repo`
-/// without the fetch.
+/// A staged bundle, with the commit and branch that its receipt says it
+/// contains. An operator reviews the receipt but the guest sent the bundle, so
+/// [`prepare_staging_repo`] checks that they agree.
+#[derive(Clone, Copy, Debug)]
+pub struct StagedBundle<'a> {
+    pub branch: &'a GitBranchName,
+    pub tip: &'a GitObjectId,
+    pub bytes: &'a [u8],
+}
+
+/// The commits that GitHub already has, so that we don't upload them again. We
+/// get these from GitHub's API. [`prepare_staging_repo`] then fetches them with
+/// their full history.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ReplayBase {
+    /// The push updates an existing branch, which is at this commit.
+    ExpectedHead(GitObjectId),
+    /// The push creates a branch.
+    PublishedHeads {
+        /// The tip of every branch on GitHub, without duplicates. This is empty
+        /// if the repository has no branches.
+        heads: Vec<GitObjectId>,
+        /// The default branch, or `None` if it doesn't exist.
+        default: Option<DefaultBranch>,
+    },
+}
+
+/// The repository's default branch and the commit it was at when we looked.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DefaultBranch {
+    pub name: GitBranchName,
+    pub head: GitObjectId,
+}
+
+impl ReplayBase {
+    fn heads(&self) -> &[GitObjectId] {
+        match self {
+            Self::ExpectedHead(head) => std::slice::from_ref(head),
+            Self::PublishedHeads { heads, .. } => heads,
+        }
+    }
+
+    /// The operator doesn't need to see commits that these can reach.
+    ///
+    /// For a new branch, this is only the default branch. If a commit is on some
+    /// other branch, the new branch would keep it on GitHub even if somebody
+    /// deletes the other one, so the operator has to see it.
+    fn reviewed_heads(&self) -> &[GitObjectId] {
+        match self {
+            Self::ExpectedHead(head) => std::slice::from_ref(head),
+            Self::PublishedHeads { default, .. } => default
+                .as_ref()
+                .map(|default| std::slice::from_ref(&default.head))
+                .unwrap_or_default(),
+        }
+    }
+}
+
+/// Temporary bare repository for one approval attempt, along with the commits
+/// that were fetched into it. Dropping the handle leaves the directory on disk.
+/// The caller arranges cleanup.
 #[derive(Debug)]
 pub struct StagingRepo {
     path: PathBuf,
+    base: ReplayBase,
 }
 
 impl StagingRepo {
+    /// The path to the bare repository.
     pub fn path(&self) -> &std::path::Path {
         &self.path
     }
@@ -459,38 +581,22 @@ impl StagingRepo {
     /// `prepare_approve_with_staging_repo`; production code goes through
     /// [`prepare_staging_repo`].
     #[cfg(test)]
-    pub(crate) fn from_path_for_test(path: PathBuf) -> Self {
-        Self { path }
+    pub(crate) fn from_path_for_test(path: PathBuf, base: ReplayBase) -> Self {
+        Self { path, base }
     }
 }
 
-/// Build a fresh bare staging repo at `<work_root>/approve/<attempt_id>`
-/// containing both the staged push's prerequisite (fetched from
-/// `clone_base_url`/`<owner>/<name>.git`) and the bundle's contents
-/// (unbundled from a temp file inside the same dir).
-///
-/// The dir is keyed by *attempt* id, not push-request id, and that
-/// choice is load-bearing for crash recovery: a broker that dies
-/// mid-prepare never runs its cleanup, and boot reconcile is
-/// deliberately filesystem-blind (the audit log is the system of
-/// record). Since every retry mints a fresh attempt id, the residue
-/// of a dead attempt can never collide with a new one — it just sits
-/// at the dead attempt's path until an operator sweeps it. Keying by
-/// request id would make the same residue block every retry of that
-/// push with `StagingDirExists`.
-///
-/// Refuses to proceed if the per-attempt dir already exists — the
-/// attempt_id is a fresh UUID per approve and the audit DAO refuses
-/// concurrent attempts, so the only ways to hit this are UUID
-/// collision or two brokers sharing a `work_root`. Refusing is the
-/// safest outcome for both.
+/// Build a bare repository at `<work_root>/approve/<attempt_id>` with the
+/// history that GitHub already has and the contents of the bundle. Fail if that
+/// directory already exists. Use a fresh attempt ID on retry so a directory
+/// left by a crash cannot block the next attempt.
 pub async fn prepare_staging_repo(
     runtime: &PromoteRuntimeConfig,
     attempt_id: ApproveAttemptId,
-    expected_remote_head: &GitObjectId,
+    base: ReplayBase,
     repo: &GitCloneRepo,
     token: &GitSecretValue,
-    bundle_bytes: &[u8],
+    bundle: &StagedBundle<'_>,
 ) -> Result<StagingRepo, PrepareStagingError> {
     let staging_dir = staging_dir_for(runtime, attempt_id);
     if let Some(parent) = staging_dir.parent() {
@@ -532,21 +638,13 @@ pub async fn prepare_staging_repo(
         })?;
     crate::crash_point::point("prepare::staging_dir_created").await;
 
-    // Past this point we own `staging_dir` on disk; any failure must
-    // clean it up so the next retry can re-mkdir without tripping the
-    // refuse-if-exists guard at the top. `run_approve`'s own cleanup
-    // only fires when prepare *succeeds* and produces a `StagingRepo`.
-    match run_prepare_steps(
-        runtime,
-        &staging_dir,
-        expected_remote_head,
-        repo,
-        token,
-        bundle_bytes,
-    )
-    .await
-    {
-        Ok(()) => Ok(StagingRepo { path: staging_dir }),
+    // We have created the directory, so remove it if anything below fails. The
+    // caller only cleans up if this function succeeds.
+    match run_prepare_steps(runtime, &staging_dir, &base, repo, token, bundle).await {
+        Ok(()) => Ok(StagingRepo {
+            path: staging_dir,
+            base,
+        }),
         Err(err) => {
             if let Err(cleanup) = tokio::fs::remove_dir_all(&staging_dir).await {
                 tracing::warn!(
@@ -563,13 +661,13 @@ pub async fn prepare_staging_repo(
 async fn run_prepare_steps(
     runtime: &PromoteRuntimeConfig,
     staging_dir: &std::path::Path,
-    expected_remote_head: &GitObjectId,
+    base: &ReplayBase,
     repo: &GitCloneRepo,
     token: &GitSecretValue,
-    bundle_bytes: &[u8],
+    bundle: &StagedBundle<'_>,
 ) -> Result<(), PrepareStagingError> {
     let bundle_path = staging_dir.join("staged.bundle");
-    write_private_file(&bundle_path, bundle_bytes)
+    write_private_file(&bundle_path, bundle.bytes)
         .await
         .map_err(|source| PrepareStagingError::WriteBundleFile {
             path: bundle_path.clone(),
@@ -583,17 +681,37 @@ async fn run_prepare_steps(
         .map_err(PrepareStagingError::GitInit)?;
     crate::crash_point::point("prepare::repo_initialised").await;
 
-    let fetch = build_fetch_prereq_invocation(runtime, staging_dir, repo, expected_remote_head);
-    clean_git::run_clean_git(&fetch, runtime.step_timeout(), Some(token.as_str()))
-        .await
-        .map_err(PrepareStagingError::GitFetch)?;
+    // If the repository has no branches there is nothing to fetch. Skip the
+    // command, because `git fetch` without any refs would ask for `HEAD` and
+    // fail.
+    if !base.heads().is_empty() {
+        let fetch = build_fetch_prereq_invocation(runtime, staging_dir, repo, base.heads());
+        clean_git::run_clean_git(&fetch, runtime.step_timeout(), Some(token.as_str()))
+            .await
+            .map_err(PrepareStagingError::GitFetch)?;
+    }
     crate::crash_point::point("prepare::prereq_fetched").await;
 
-    let unbundle = build_unbundle_invocation(runtime, staging_dir, &bundle_path);
-    clean_git::run_clean_git(&unbundle, runtime.step_timeout(), None)
-        .await
-        .map_err(PrepareStagingError::GitUnbundle)?;
+    let unbundle = build_unbundle_invocation(runtime, staging_dir, &bundle_path, bundle.branch);
+    let advertised = clean_git::run_clean_git_capture_stdout(
+        &unbundle,
+        runtime.step_timeout(),
+        SMALL_STDOUT_CAP,
+        None,
+    )
+    .await
+    .map_err(PrepareStagingError::GitUnbundle)?;
     crate::crash_point::point("prepare::unbundled").await;
+    // Git prints one line for the branch we asked about. Without this check, a
+    // receipt could name a commit that we fetched from GitHub, and we would
+    // accept it whatever the bundle contained.
+    if advertised != format!("{} {}\n", bundle.tip, bundle.branch.as_heads_ref()).as_bytes() {
+        return Err(PrepareStagingError::BundleTipNotAdvertised {
+            branch: bundle.branch.clone(),
+            tip: bundle.tip.clone(),
+            advertised: String::from_utf8_lossy(&advertised).into_owned(),
+        });
+    }
 
     Ok(())
 }
@@ -665,26 +783,34 @@ pub(crate) fn build_init_bare_invocation(
 }
 
 /// `git -C <staging_dir> -c credential.helper= -c credential.useHttpPath=true \
-///       fetch --no-tags --quiet <url> <expected_remote_head>`.
+///       fetch --no-tags --quiet -- <url> <head>:refs/writ/base/<head>...`.
 ///
-/// Credential injection mirrors
-/// [`crate::vm_git_bundle::GitCloneBundlePlan::clone_mirror_command`]:
-/// `credential.helper=` is forced empty so git falls back to
-/// `GIT_ASKPASS`, the askpass program reads the token from the env
-/// var named by [`crate::vm_git_bundle::GitCredentialBoundary::token_env`],
-/// and `GIT_TERMINAL_PROMPT=0` suppresses the interactive fallback.
-/// `--no-tags` keeps the fetch from inflating the staging repo with
-/// upstream tag refs we never look at, and `--quiet` keeps stderr off
-/// the failure path when the fetch succeeds.
+/// Fetch each commit by its ID and store it under [`REPLAY_BASE_REF_PREFIX`].
+/// The planner needs a ref for each one, because it builds an index of the
+/// commits that refs can reach.
+///
+/// Clear `credential.helper` so that Git asks the askpass program for the
+/// token, as in
+/// [`crate::vm_git_bundle::GitCloneBundlePlan::clone_mirror_command`]. The
+/// program reads it from the environment variable
+/// [`crate::vm_git_bundle::GitCredentialBoundary::token_env`].
+/// `GIT_TERMINAL_PROMPT=0` stops Git from waiting for someone to type a
+/// password.
+///
+/// `--no-tags` avoids fetching tags that we never use.
 pub(crate) fn build_fetch_prereq_invocation(
     runtime: &PromoteRuntimeConfig,
     staging_dir: &std::path::Path,
     repo: &GitCloneRepo,
-    expected_remote_head: &GitObjectId,
+    heads: &[GitObjectId],
 ) -> CleanGitInvocation {
+    let refspecs: Vec<String> = heads
+        .iter()
+        .map(|head| format!("{head}:{REPLAY_BASE_REF_PREFIX}{head}"))
+        .collect();
     let url = runtime.clone_base_url().repo_url(repo);
     let credential = runtime.credential();
-    let args = [
+    let mut args = vec![
         OsString::from("-C"),
         staging_dir.as_os_str().to_os_string(),
         OsString::from("-c"),
@@ -696,8 +822,8 @@ pub(crate) fn build_fetch_prereq_invocation(
         OsString::from("--quiet"),
         OsString::from("--"),
         OsString::from(url),
-        OsString::from(expected_remote_head.as_str()),
     ];
+    args.extend(refspecs.iter().map(OsString::from));
     let mut env = clean_git_config_env();
     env.push(CleanGitEnv::new("GIT_TERMINAL_PROMPT", "0"));
     env.push(CleanGitEnv::new(
@@ -709,6 +835,210 @@ pub(crate) fn build_fetch_prereq_invocation(
         args,
         env,
         vec![credential.token_env().as_str().to_string()],
+    )
+}
+
+/// Find the commits to publish, up to `bundle_tip`.
+async fn plan_promotion(
+    runtime: &PromoteRuntimeConfig,
+    staging: &StagingRepo,
+    bundle_tip: &GitObjectId,
+) -> Result<PromotionPlan, FastForwardPlanError> {
+    Ok(match &staging.base {
+        ReplayBase::ExpectedHead(expected_remote_head) => PromotionPlan::FastForward {
+            expected_remote_head: expected_remote_head.clone(),
+            plan: plan_fast_forward_via_rev_list(
+                bundle_tip,
+                expected_remote_head,
+                staging.path(),
+                runtime.git_program(),
+                runtime.step_timeout(),
+                REV_LIST_STDOUT_BYTE_CAP,
+            )
+            .await?,
+        },
+        ReplayBase::PublishedHeads { heads, .. } => PromotionPlan::CreateBranch(
+            plan_branch_creation_via_rev_list(
+                bundle_tip,
+                heads,
+                staging.path(),
+                runtime.git_program(),
+                runtime.step_timeout(),
+                REV_LIST_STDOUT_BYTE_CAP,
+            )
+            .await?,
+        ),
+    })
+}
+
+/// List the commits that the operator must see before approving the push. They
+/// include every commit that approving it would upload.
+async fn commits_to_review(
+    runtime: &PromoteRuntimeConfig,
+    staging: &StagingRepo,
+    bundle_tip: &GitObjectId,
+) -> Result<Vec<GitObjectId>, FastForwardPlanError> {
+    list_new_commits_via_rev_list(
+        bundle_tip,
+        staging.base.reviewed_heads(),
+        staging.path(),
+        runtime.git_program(),
+        runtime.step_timeout(),
+        REV_LIST_STDOUT_BYTE_CAP,
+    )
+    .await
+}
+
+/// Remove the commits that `plan` uploads, which leaves the ones that GitHub
+/// already has.
+fn already_published(mut commits: Vec<GitObjectId>, plan: &PromotionPlan) -> Vec<GitObjectId> {
+    let uploaded: HashSet<&GitObjectId> = match plan {
+        // The operator only sees commits that aren't on the branch yet, and all
+        // of those are uploaded.
+        PromotionPlan::FastForward { .. } => return Vec::new(),
+        PromotionPlan::CreateBranch(BranchCreationPlan::AlreadyPublished { .. }) => HashSet::new(),
+        PromotionPlan::CreateBranch(BranchCreationPlan::Replay { commits, .. }) => {
+            commits.iter().collect()
+        }
+    };
+    commits.retain(|commit| !uploaded.contains(commit));
+    commits
+}
+
+/// Find the commits that GitHub already has.
+async fn replay_base(
+    client: &GitDataClient,
+    repo: &RepoRef,
+    branch: &GitBranchName,
+    lease: &BranchState,
+) -> Result<ReplayBase, ReplayBaseError> {
+    match lease {
+        BranchState::At(head) => Ok(ReplayBase::ExpectedHead(head.clone())),
+        BranchState::Absent => published_heads(client, repo, branch).await,
+    }
+}
+
+/// List the tip of every branch on GitHub, and find the default one. First check
+/// that `branch` could be created there.
+///
+/// This uses the same API that will create the branch. The staging repository
+/// fetches from a URL that is configured separately, and that server might have
+/// different branches.
+///
+/// This doesn't complain if `branch` itself exists. The later checks that the
+/// branch is still absent will catch that.
+async fn published_heads(
+    client: &GitDataClient,
+    repo: &RepoRef,
+    branch: &GitBranchName,
+) -> Result<ReplayBase, ReplayBaseError> {
+    let default_branch = client
+        .default_branch(repo)
+        .await
+        .map_err(ReplayBaseError::DefaultBranch)?;
+    let branches = client
+        .list_branch_heads(repo)
+        .await
+        .map_err(ReplayBaseError::ListBranches)?;
+    check_creatable(branch, branches.iter().map(|(name, _)| name.as_str()))?;
+    // If we can't find the default branch, or can't represent its name, then the
+    // operator sees every commit in the push.
+    let default = branches
+        .iter()
+        .find(|(name, _)| *name == default_branch)
+        .and_then(|(name, head)| {
+            Some(DefaultBranch {
+                name: GitBranchName::new(name).ok()?,
+                head: head.clone(),
+            })
+        });
+    let mut heads: Vec<GitObjectId> = branches.into_iter().map(|(_, head)| head).collect();
+    heads.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    heads.dedup();
+    Ok(ReplayBase::PublishedHeads { heads, default })
+}
+
+/// Check that `branch` could exist on GitHub alongside the branches in
+/// `existing`.
+fn check_creatable<'a>(
+    branch: &GitBranchName,
+    existing: impl IntoIterator<Item = &'a str>,
+) -> Result<(), ReplayBaseError> {
+    let name = branch.as_str();
+    if name.len() == 40 && name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(ReplayBaseError::NameReserved {
+            branch: branch.clone(),
+        });
+    }
+    match existing
+        .into_iter()
+        .find(|other| is_ref_directory_of(other, name) || is_ref_directory_of(name, other))
+    {
+        None => Ok(()),
+        Some(other) => Err(ReplayBaseError::NameConflict {
+            branch: branch.clone(),
+            existing: other.to_string(),
+        }),
+    }
+}
+
+/// Does a branch called `inner` need `outer` to be a directory? For example,
+/// `a/b` needs `a` to be one.
+fn is_ref_directory_of(outer: &str, inner: &str) -> bool {
+    inner
+        .strip_prefix(outer)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Build the `git -C <staging_dir> log --patch ... <tip> --not
+/// <reviewed_heads>...` invocation. It prints the same commits that
+/// [`commits_to_review`] lists, oldest first.
+///
+/// The other options make sure that the reader sees everything. They turn off
+/// external diff tools and anything else that could change the output, and print
+/// full file names. Git normally prints no patch for merges. We print one for each
+/// parent, because comparing with only one of them can hide changes. For example, a
+/// merge of `main` can keep the agent's version of every file and undo what `main`
+/// had changed.
+///
+/// Leave out the committer, because approving the push replaces it.
+pub(crate) fn build_changes_log_invocation(
+    runtime: &PromoteRuntimeConfig,
+    staging_dir: &std::path::Path,
+    tip: &GitObjectId,
+    reviewed_heads: &[GitObjectId],
+) -> CleanGitInvocation {
+    let mut args = vec![
+        OsString::from("-C"),
+        staging_dir.as_os_str().to_os_string(),
+        OsString::from("log"),
+    ];
+    args.extend(
+        [
+            "--reverse",
+            "--topo-order",
+            "--format=medium",
+            "--no-color",
+            "--no-decorate",
+            "--no-mailmap",
+            "--no-notes",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--diff-merges=separate",
+            "--stat=1000",
+            "--patch",
+            tip.as_str(),
+            "--not",
+        ]
+        .map(OsString::from),
+    );
+    args.extend(reviewed_heads.iter().map(|head| head.as_str().into()));
+    CleanGitInvocation::new(
+        runtime.git_program().to_path_buf(),
+        args,
+        clean_git_config_env(),
+        Vec::new(),
     )
 }
 
@@ -767,20 +1097,19 @@ async fn verify_bundle_tip_is_commit(
     }
 }
 
-/// `git -C <staging_dir> bundle unbundle <bundle_path>`.
+/// `git -C <staging_dir> bundle unbundle <bundle_path> refs/heads/<branch>`.
 ///
-/// `unbundle` writes loose objects (or a pack, depending on version)
-/// into the bare repo's object database. No ref is created; the
-/// planner runs `rev-list` directly against the SHA the bundle named,
-/// which is reachable via the unpacked objects.
+/// This unpacks all the objects in the bundle but doesn't create any refs. It
+/// prints the commit ID and name of the given branch, or nothing if the bundle
+/// doesn't contain that branch.
 ///
-/// `git bundle unbundle` does not accept `--quiet` — its sole option
-/// is `--progress`, which we leave off so progress chatter stays off
-/// stderr by default and we still see real errors when they fire.
+/// `git bundle unbundle` has no `--quiet` option. It only prints progress if
+/// asked, so anything on stderr is a real error.
 pub(crate) fn build_unbundle_invocation(
     runtime: &PromoteRuntimeConfig,
     staging_dir: &std::path::Path,
     bundle_path: &std::path::Path,
+    branch: &GitBranchName,
 ) -> CleanGitInvocation {
     CleanGitInvocation::new(
         runtime.git_program().to_path_buf(),
@@ -790,6 +1119,7 @@ pub(crate) fn build_unbundle_invocation(
             OsString::from("bundle"),
             OsString::from("unbundle"),
             bundle_path.as_os_str().to_os_string(),
+            OsString::from(branch.as_heads_ref()),
         ],
         clean_git_config_env(),
         Vec::new(),

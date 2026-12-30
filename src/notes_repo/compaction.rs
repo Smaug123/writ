@@ -1,57 +1,14 @@
-//! Deciding whether a daemon-owned notes repo has grown enough to be worth
-//! repacking.
+//! Decide when a notes repository needs repacking and whether it helped.
 //!
-//! Pure: this module measures nothing and runs nothing. It parses the output of
-//! `git count-objects -v` into a pair of counts, and turns those counts plus a
-//! threshold into an inert `CompactionDecision` that [`super::NotesRepo`]
-//! interprets. (That type and its `decide` constructor are crate-private, so
-//! they are named here rather than linked: nothing outside writ interprets a
-//! decision.) Keeping the policy here — rather than passing `--auto` and letting
-//! git decide — is what makes it inspectable and property-testable, and it is
-//! why the thresholds are values in this codebase rather than config keys git
-//! reads.
+//! Note writes tend to create loose objects. Fetching notes from another
+//! repository tends to add whole packs. Either count can trigger compaction. For
+//! example, with [`CompactionThreshold::GIT_DEFAULT`], a repository with 51
+//! eligible packs needs repacking even if it has no loose objects.
 //!
-//! ## Why writ decides this at all
-//!
-//! Writ suppresses git's own `git maintenance run --auto --detach`, which every
-//! `git commit` and `git fetch` would otherwise spawn (see
-//! [`writ_core::git_env`]): a detached writer in a repo writd owns is a second
-//! writer it never spawned, cannot wait for, and whose lifetime no writd
-//! operation bounds. Without it the repo would grow forever, so compaction is
-//! writ's job to schedule deliberately.
-//!
-//! ## Two axes, because writ has two shapes of repo
-//!
-//! [`CompactionThreshold::GIT_DEFAULT`] is git's own pair, expressed in this
-//! module's units: `gc.auto`'s 6700 loose objects and `gc.autoPackLimit`'s 50
-//! packs, each +1 because git phrases both as *more than* while a threshold here
-//! is the count *at which* writ compacts. The intent is to do what git would
-//! have done, at the point git would have done it, but synchronously and under
-//! the lock writ already holds for every other mutation of the repo.
-//!
-//! Both axes are needed, and the second is not decoration. A daemon-owned notes
-//! repo grows chiefly by **loose objects** — three per note write. Bailiff's
-//! repo grows chiefly by whole **packs** — one per `fetch_from_remote` — so
-//! under a loose-only policy it would have taken roughly 2200 note writes to
-//! trip a threshold while accumulating a pack per fetch the whole time. On that
-//! repo a loose-only threshold is not a smaller version of this policy; it is
-//! one that essentially never fires.
-//!
-//! One deliberate difference from git remains: git's `--auto` does not count
-//! loose objects, it estimates them by counting one fanout directory
-//! (`objects/17/`) and multiplying by 256. `count-objects -v`'s `count:` is the
-//! true total, so this fires on the real figure rather than a sample. That makes
-//! it more accurate, not more eager: for a repo with evenly-distributed OIDs the
-//! two agree. The pack count is exact on both sides, but is read from the pack
-//! directory rather than from `count-objects -v`: git's limit counts only local
-//! packs without a `.keep` sidecar, and that line counts every pack.
+//! [`super::NotesRepo::compact_if_needed`] collects the counts, runs Git and
+//! handles retries. The rules here work on those counts and file names alone.
 
-/// The number of loose (unpacked) objects in a repo's object database.
-///
-/// A newtype because "6700" and "3" are not interchangeable integers here: one
-/// is a policy threshold and the other is a measurement, and mixing them up
-/// silently inverts the comparison. Ordered so `decide` can compare a
-/// measurement against a threshold without unwrapping either.
+/// The number of unpacked objects in a repository.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 pub struct LooseObjectCount(u64);
 
@@ -73,13 +30,8 @@ impl std::fmt::Display for LooseObjectCount {
     }
 }
 
-/// The number of packfiles in a repo's object database.
-///
-/// Its own newtype for the same reason as [`LooseObjectCount`], and the two are
-/// deliberately not interchangeable: 50 packs and 50 loose objects are wildly
-/// different states, and the thresholds that apply to them differ by two orders
-/// of magnitude. A single integer type would let the two comparisons be swapped
-/// with no complaint from the compiler.
+/// The number of local packs eligible for consolidation. See
+/// [`count_packs_towards_the_limit`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 pub struct PackCount(u64);
 
@@ -101,15 +53,12 @@ impl std::fmt::Display for PackCount {
     }
 }
 
-/// What one `git count-objects -v` reading says about a repo's size, along the
-/// two axes git's own auto-maintenance watches.
-///
-/// One struct rather than two arguments everywhere, because the two are always
-/// read from the same invocation and comparing a `before` from one reading with
-/// an `after` from another would be meaningless.
+/// The two measurements used to decide whether to repack a repository.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct ObjectCounts {
+    /// Loose objects reported by `git count-objects -v`.
     pub loose_objects: LooseObjectCount,
+    /// Indexed local packs without a matching `.keep` file.
     pub packs: PackCount,
 }
 
@@ -119,16 +68,8 @@ impl std::fmt::Display for ObjectCounts {
     }
 }
 
-/// How large a repo may get before compaction is worthwhile, on each of the two
-/// axes git's auto-maintenance watches.
-///
-/// Both are needed because the two answer different growth patterns, and writ
-/// has repos of each shape. A daemon-owned notes repo grows chiefly by *loose
-/// objects* — three per note write. Bailiff's repo grows chiefly by whole
-/// *packs* — one per `fetch_from_remote` — and would have taken roughly 2200
-/// note writes to trip a loose-object threshold while accumulating a pack per
-/// fetch the whole time. A loose-only threshold is not a smaller version of this
-/// policy; on that repo it is one that essentially never fires.
+/// Repack when either count reaches its threshold. A threshold of zero always
+/// triggers compaction.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct CompactionThreshold {
     loose_objects: LooseObjectCount,
@@ -136,32 +77,16 @@ pub struct CompactionThreshold {
 }
 
 impl CompactionThreshold {
-    /// Git's own trigger points, expressed in this type's units.
-    ///
-    /// Not numbers writ invented. Git applies its equivalents to every repo that
-    /// has not disabled auto-maintenance, so these are the figures this repo
-    /// would have been compacted at before writ suppressed git's background
-    /// writer. Choosing our own would mean claiming to know better than upstream
-    /// about a tradeoff (lookup cost vs. repack cost) that upstream has tuned
-    /// against far more repositories than writ will ever see.
-    ///
-    /// **The +1 is not a fencepost slip.** Git phrases both knobs as *more
-    /// than*: `gc.auto` is documented as "approximately more than this many
-    /// loose objects", and `gc.autoPackLimit` as "more than this many packs
-    /// that are not marked with `*.keep`" — `too_many_packs()` compares
-    /// `limit < count`. A [`CompactionThreshold`] is the count *at which* writ
-    /// compacts (see `decide`, which is at-or-above so that a threshold of
-    /// zero means "always"), so git's `N` becomes writ's `N + 1` and the two
-    /// fire on exactly the same repos. Spelling the defaults 6700 and 50 here
-    /// would make writ compact one object, and one pack, earlier than the policy
-    /// it claims to be reproducing.
+    /// The first counts above Git’s default limits. Git triggers above 6,700
+    /// loose objects or 50 eligible packs, so Writ triggers at 6,701 or 51
+    /// respectively.
     pub const GIT_DEFAULT: Self = Self {
         loose_objects: LooseObjectCount::new(6701),
         packs: PackCount::new(51),
     };
 
-    /// A threshold at arbitrary counts. Tests use small values so a compaction
-    /// can be provoked with a handful of notes or fetches instead of thousands.
+    /// Choose the first count that should trigger compaction for each kind of
+    /// object.
     pub const fn new(loose_objects: LooseObjectCount, packs: PackCount) -> Self {
         Self {
             loose_objects,
@@ -170,22 +95,8 @@ impl CompactionThreshold {
     }
 }
 
-/// Which axis (or axes) put a repo over the line.
-///
-/// Carried rather than discarded for two reasons, and the second is a
-/// correctness one. An operator reading "compacted: 51 packs" is looking at a
-/// different story from "compacted: 6700 loose objects" — the first is a repo
-/// that fetches a lot, the second one that writes a lot. And the
-/// effectiveness check has to know: a `gc` triggered by pack count has to be
-/// judged on whether *packs* fell, because a repo with no loose objects at all
-/// can trip the pack threshold, and judging it on loose objects would call every
-/// such compaction effective whether or not it consolidated anything.
-///
-/// `pub` rather than crate-private, unlike `CompactionDecision`: this one
-/// reaches the outside world on [`super::CompactionOutcome::Compacted`], because
-/// bailiff logs the outcome too and "which axis fired" is as much a part of that
-/// report as the counts. `CompactionDecision` stays private because nothing
-/// outside writ interprets a *plan*.
+/// Which counts reached their thresholds. A repack makes progress only if it
+/// reduces each triggering count that was positive.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum CompactionTrigger {
     LooseObjects,
@@ -203,9 +114,7 @@ impl std::fmt::Display for CompactionTrigger {
     }
 }
 
-/// What to do about a repo's current size: inert data, so the policy can be
-/// property-tested without spawning git, and so the shell that interprets it has
-/// one `match` rather than a condition spread across it.
+/// Whether the measured counts warrant a repack.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum CompactionDecision {
     /// Under both thresholds. Leave the repo alone.
@@ -217,16 +126,8 @@ pub(crate) enum CompactionDecision {
     },
 }
 
-/// Decide whether a repo of this size should be compacted.
-///
-/// At-or-above rather than strictly-above on each axis, so a threshold of zero
-/// means "always compact" — which is what a test wants, and what a reader would
-/// assume.
-///
-/// Deliberately knows nothing about the retry backoff. The shell consults that
-/// *before* measuring, because the measurement is itself a git invocation that
-/// can be the thing failing, so a gate applied to this decision would arrive too
-/// late to bound anything.
+/// Check both counts against their inclusive thresholds. The caller checks the
+/// retry delay before taking the measurements.
 pub(crate) const fn decide(
     counts: ObjectCounts,
     threshold: CompactionThreshold,
@@ -250,33 +151,9 @@ pub(crate) const fn decide(
     }
 }
 
-/// Did a completed `gc` actually shrink the repo along the axis that triggered
-/// it?
-///
-/// Compaction that succeeds without achieving anything is worse than one that
-/// fails, because a failure closes the retry gate and this does not: the repo is
-/// still over the threshold, so the next request runs another full `gc`,
-/// forever.
-///
-/// That is reachable. Measured on git 2.54: with `gc.cruftPacks=false` in
-/// `<repo>/config`, a `gc` leaves young unreachable objects loose and the count
-/// is unchanged across the call. [`super::GC_ARGV`] imposes `--cruft` to remove
-/// that particular cause, but "the repack ran and the count did not move" is
-/// worth detecting on its own, because the flag only covers the cause we know
-/// about.
-///
-/// **Per axis, and that is the load-bearing part.** Judging a pack-triggered
-/// compaction by its loose-object count would call it effective whenever the
-/// repo had no loose objects — which is exactly the shape a fetch-heavy repo is
-/// in when it trips the pack threshold, so the check would be blind precisely
-/// where the new trigger fires. So each axis that was over its threshold must
-/// have strictly decreased; an axis that was under it cannot have been the
-/// trigger and is not asked to have moved.
-///
-/// An axis that was already at zero is never ineffective — there was no progress
-/// available to make on it, so the absence of progress says nothing. (Reachable
-/// only through a zero threshold, which is a test's way of saying "always
-/// compact".)
+/// Did every positive count that triggered compaction decrease? A successful Git
+/// exit can still leave the repository unchanged. For example, a repository with
+/// only packs must lose packs to count as progress.
 pub(crate) const fn made_progress(
     before: ObjectCounts,
     after: ObjectCounts,
@@ -291,24 +168,9 @@ pub(crate) const fn made_progress(
     loose_ok && packs_ok
 }
 
-/// Read the loose-object count out of `git count-objects -v` output.
-///
-/// The format is one `key: value` per line. We interpret exactly one key —
-/// `count` — and ignore every other line, because the set of keys grows between
-/// git versions and one of them (`alternate: <path>`) carries a value that is
-/// not a number at all. Ignoring unknown keys is therefore not laziness: a
-/// parser that insisted every value be numeric would fail on any repo with an
-/// alternate object store configured.
-///
-/// A missing, duplicated, or non-numeric `count` is an error rather than a
-/// default. Defaulting to zero would read as "nothing to compact" and silently
-/// disable compaction forever the moment git's output shape changed.
-///
-/// **The pack count does not come from here**, even though `count-objects -v`
-/// prints a `packs:` line, because that line counts every pack. Git's own
-/// auto-pack policy counts only *local* packs *not marked with a `.keep`
-/// sidecar* — see [`count_packs_towards_the_limit`], which reads the pack directory
-/// instead.
+/// Read the loose-object count from `git count-objects -v`. Require exactly one
+/// numeric `count:` line and ignore other fields. To count eligible packs, use
+/// [`count_packs_towards_the_limit`].
 pub fn parse_count_objects_verbose(
     stdout: &str,
 ) -> Result<LooseObjectCount, CountObjectsParseError> {
@@ -348,49 +210,13 @@ pub enum CountObjectsParseError {
     UnparseableCount { raw: String },
 }
 
-/// How many of a pack directory's packs count towards the auto-pack limit,
-/// given its file names.
+/// Count the local packs Git can consolidate. Pass the file names in
+/// `objects/pack`. For example, `a.pack` counts if `a.idx` exists and `a.keep` is
+/// absent.
 ///
-/// Named for the question rather than for one of its two clauses: a pack counts
-/// if it is *both* indexed and unkept, and a name that mentioned only the keep
-/// exclusion would read as a licence to drop the other.
-///
-/// A `<stem>.pack` counts iff `<stem>.idx` is present and `<stem>.keep` is not.
-/// Both halves are git's, and both were measured against git 2.54 rather than
-/// inferred:
-///
-/// | `objects/pack` contains | git's `packs:` |
-/// |---|---|
-/// | a stray `.pack` with no `.idx` | **not counted** (reported as `garbage:`) |
-/// | a `.tmp-*` `.pack`+`.idx` pair | counted |
-/// | a `.keep` beside a real pack | counted here, but **not** by `gc.autoPackLimit` |
-///
-/// *The index requirement.* `prepare_packed_git` builds its pack list by walking
-/// `.idx` files and pairing each with its `.pack`; a `.pack` alone is garbage to
-/// git and invisible to the limit. That matters here rather than in the abstract:
-/// writ kills a `gc` at its own `COMPACTION_GIT_TIMEOUT`, and an interrupted
-/// repack is the ordinary way a half-written pack appears. Counting those would
-/// let a repo sit permanently over the threshold on files no `gc` will ever
-/// consolidate — compacting once an hour, for ever, achieving nothing.
-///
-/// A killed repack usually leaves the `.idx` too, and the table above says git
-/// counts that pair; so does this. Matching git is the point, not being cleverer
-/// than it.
-///
-/// *The keep exclusion.* A `<name>.keep` sidecar marks its pack as one the repo
-/// wants left alone, and `too_many_packs()` skips exactly those. Counting them
-/// would produce the same never-ending compaction for the same reason: `gc`
-/// cannot consolidate what it is forbidden to touch. Nothing in writ writes a
-/// `.keep`, so that half is a guard rather than a fix for an observed failure —
-/// but a policy that claims to reproduce git's and diverges on the one case git
-/// singles out is a policy whose docstring is wrong.
-///
-/// Pure, taking names rather than a path, so the rule is testable without
-/// building a repo full of packs. The shell reads the directory.
-///
-/// Reading the directory is also *more* faithful than `count-objects -v`'s
-/// `packs:` line in a second way: git's limit counts only packs local to this
-/// repo, and `<repo>/objects/pack` is exactly those.
+/// An interrupted repack can leave a `.pack` without an index. A `.keep` file
+/// tells Git to leave a pack alone. Counting either would let unusable packs
+/// trigger repeated compaction.
 pub fn count_packs_towards_the_limit<'a>(names: impl IntoIterator<Item = &'a str>) -> PackCount {
     use std::collections::BTreeSet;
     let (mut packs, mut indexes, mut kept): (BTreeSet<&str>, BTreeSet<&str>, BTreeSet<&str>) =
@@ -543,15 +369,8 @@ mod tests {
         );
     }
 
-    /// **A `.pack` with no `.idx` is invisible to git, so it must be invisible
-    /// here.**
-    ///
-    /// Measured on git 2.54: such a file is reported under `garbage:` and
-    /// excluded from `packs:`, so `gc.autoPackLimit` never sees it. Counting it
-    /// would let a repo sit permanently over the threshold on a file no `gc`
-    /// will consolidate — compacting once an hour for ever, achieving nothing.
-    /// Reachable here rather than hypothetical: writ kills a `gc` at its
-    /// deadline, and an interrupted repack is how a half-written pack appears.
+    /// Git 2.54 reports an unindexed `.pack` as garbage. It must not count
+    /// towards the threshold.
     #[test]
     fn an_unindexed_pack_does_not_count() {
         assert_eq!(
@@ -583,15 +402,8 @@ mod tests {
         );
     }
 
-    /// The defaults are git's trigger points, not writ's, and the +1 on each is
-    /// load-bearing rather than a fencepost slip.
-    ///
-    /// Git documents both knobs as *more than* N — 6700 loose objects, 50 packs
-    /// — while a threshold here is the count *at which* writ compacts. So 6701
-    /// and 51 make the two fire on exactly the same repos, and 6700/50 would
-    /// make writ compact one object and one pack earlier than the policy it
-    /// claims to reproduce. Pinned because the numbers are the whole
-    /// justification for not inventing our own.
+    /// Git triggers above the configured limit, while our threshold names the
+    /// first count that triggers. Check both boundaries explicitly.
     #[test]
     fn the_defaults_fire_where_git_fires() {
         assert_eq!(CompactionThreshold::GIT_DEFAULT, threshold(6701, 51));
@@ -628,13 +440,8 @@ mod tests {
             );
         }
 
-        /// A pack counts iff it is indexed and not kept, stated independently
-        /// of how the counter is written.
-        ///
-        /// The three name sets are generated over the same small alphabet so
-        /// they actually overlap: drawn from a wide space, "this pack has an
-        /// index" and "this pack is kept" would essentially never both hold,
-        /// and the property would range over only the easy cases.
+        /// Generate pack, index and keep names independently and compare the
+        /// result with the set of indexed packs that have no keep file.
         #[test]
         fn a_pack_counts_iff_it_is_indexed_and_not_kept(
             packs in prop::collection::hash_set("[a-c]{1,2}", 0..6),
@@ -677,14 +484,8 @@ mod tests {
             prop_assert_eq!(compacted, loose >= loose_threshold || packs >= pack_threshold);
         }
 
-        /// The same statement over a small domain, so equality on each axis
-        /// actually occurs.
-        ///
-        /// The wide-domain version above looks like it covers this and does not:
-        /// two independent uniform `u64`s collide with probability about
-        /// 2^-64, so it never once evaluates the case that distinguishes `>=`
-        /// from `>`. Mutation testing is what surfaced that on the loose-object
-        /// axis; the pack axis inherits the lesson rather than relearning it.
+        /// Try small counts as well so the test frequently lands exactly on each
+        /// threshold.
         #[test]
         fn decide_agrees_with_the_policy_on_a_domain_dense_enough_to_hit_equality(
             loose in 0u64..8,
@@ -700,14 +501,8 @@ mod tests {
             prop_assert_eq!(compacted, loose >= loose_threshold || packs >= pack_threshold);
         }
 
-        /// **Each axis fires on its own.** The pack threshold is not decoration
-        /// on the loose-object one: bailiff's repo grows by whole packs and
-        /// would sit under any loose-object threshold indefinitely, so a policy
-        /// where packs could only trigger *alongside* loose objects would be the
-        /// old loose-only policy wearing a second field.
-        ///
-        /// Held at zero on the other axis, so the axis under test is provably
-        /// the only thing that can have fired.
+        /// A repository that grows by fetching packs may need compaction even
+        /// when it has no loose objects.
         #[test]
         fn either_axis_alone_triggers_a_compaction(over in 1u64..64, under in 0u64..64) {
             let by_packs = decide(counts(0, over), threshold(u64::MAX, over));
@@ -841,15 +636,8 @@ mod tests {
             prop_assert_eq!(progressed, loose_ok && packs_ok);
         }
 
-        /// **The regression the pack axis introduces, pinned.**
-        ///
-        /// A repo that trips the pack threshold with *no loose objects at all*
-        /// is the ordinary shape of a fetch-heavy repo. Judging its compaction
-        /// by the loose-object count would call every such `gc` effective —
-        /// `before.loose == 0` reads as "no progress was available" — so the
-        /// retry gate would never close and the repo would run a full `gc` on
-        /// every request, forever. That is precisely the failure `made_progress`
-        /// exists to prevent, reachable only through the axis this change adds.
+        /// Repacking a repository with only packs must reduce the pack count to
+        /// count as progress.
         #[test]
         fn a_pack_triggered_gc_that_consolidates_nothing_is_not_progress(packs in 1u64..64) {
             let t = threshold(u64::MAX, packs);

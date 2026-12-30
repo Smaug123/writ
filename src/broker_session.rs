@@ -1,13 +1,7 @@
-//! Parsing and validation for the `writd broker` subcommand (the broker-in-VM
-//! placement; see `docs/vmnet-accept-bug-and-broker-vm-plan.md`).
-//!
-//! The host launcher hands a broker VM two pieces of per-session runtime
-//! material: a small JSON **session spec** (which session, which agent subnet,
-//! where to listen) and a **bearer-token file**. This module is the
-//! parse-don't-validate boundary for both — interior code receives typed,
-//! validated values, never raw strings. The broker port carried by the spec is
-//! the listener fact; it is range-checked against the `vm_http` config at the
-//! call site (a policy guardrail), not here.
+//! The host writes two files for each `writd broker` process. A
+//! [`BrokerSessionSpec`] tells the broker which session to serve and where to
+//! listen. A separate file supplies the bearer token. These readers check
+//! both files before the broker starts serving.
 
 use std::net::Ipv4Addr;
 use std::path::Path;
@@ -15,14 +9,13 @@ use std::path::Path;
 use crate::core::{BrokerPort, CidrParseError, Ipv4Cidr, SessionId};
 use crate::vm_http::{VmHttpBearerToken, VmHttpConfigError};
 
-/// An absolute path *in the guest filesystem*, carried in the session spec for
-/// the broker to use once it is running (its log sink and its ready-file target).
-/// Parse-don't-validate: non-empty, absolute, and free of interior NUL, so an
-/// empty/relative/unusable guest path is unrepresentable in interior code. The
-/// host cannot check more than this — the path is only resolved inside the guest.
+/// An absolute path inside the broker VM, for example
+/// `/writ/session/broker.log.jsonl`. The host can check its spelling, but
+/// only the guest can resolve it.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct GuestAbsPath(String);
 
+/// Why the path can’t be used inside the broker VM.
 #[derive(Debug, thiserror::Error)]
 pub enum GuestAbsPathError {
     #[error("guest path is empty")]
@@ -34,6 +27,7 @@ pub enum GuestAbsPathError {
 }
 
 impl GuestAbsPath {
+    /// Require a path starting with `/` and containing no NUL bytes.
     pub fn new(raw: impl Into<String>) -> Result<Self, GuestAbsPathError> {
         let raw = raw.into();
         if raw.is_empty() {
@@ -48,41 +42,39 @@ impl GuestAbsPath {
         Ok(Self(raw))
     }
 
+    /// The guest path as written in the session file.
     pub fn as_str(&self) -> &str {
         &self.0
     }
 
+    /// Borrow the path for use inside the guest.
     pub fn as_path(&self) -> &Path {
         Path::new(&self.0)
     }
 }
 
-/// A validated broker session spec. Constructed only via [`BrokerSessionSpec::parse_json`]
-/// / [`BrokerSessionSpec::read_file`], so interior code gets typed fields.
+/// The settings the host supplies for one broker session. The broker checks
+/// the port against its own configuration before it listens.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct BrokerSessionSpec {
+    /// The session the host already opened in the audit database.
     pub session_id: SessionId,
+    /// The subnet the agent VM connects from.
     pub agent_ipv4_cidr: Ipv4Cidr,
+    /// The IPv4 address the broker should listen on.
     pub bind_addr: Ipv4Addr,
-    /// The fixed broker port; range-checked against the configured `vm_http`
-    /// port range at the call site, not here.
+    /// The fixed port for this session. Parsing rejects zero.
     pub broker_port: u16,
-    /// Guest path the broker atomically creates once it is serving; the host
-    /// watches the host-mount side of it. Carried in the spec (not on the argv)
-    /// so the `writd broker` argument vector stays frozen — see
-    /// `docs/plans/2026-07-02-broker-params-into-session-spec.md`.
+    /// Where the broker publishes a [ready
+    /// file](crate::broker_protocol::BrokerReadyDoc) once it is serving. The
+    /// host watches the same file through the shared mount.
     pub ready_file: GuestAbsPath,
-    /// Guest path the broker mirrors its JSON tracing to, for the host daemon to
-    /// tail. Also carried in the spec rather than on the argv.
+    /// Where the broker writes JSON log entries for the host to forward.
     pub log_file: GuestAbsPath,
 }
 
-/// The only session-spec schema version this broker understands. A spec at any
-/// other version is refused up front (see [`BrokerSessionSpec::parse_json`]) with
-/// a clean [`BrokerSessionSpecError::UnsupportedVersion`] — never an opaque
-/// unknown-field parse error — so a version-skewed host↔broker pair fails loudly
-/// and fast. Bump this in lockstep with the wire schema and
-/// [`crate::broker_protocol::BROKER_PROTOCOL_VERSION`].
+/// The session file format this broker reads and writes. Change this together
+/// with the schema and [`crate::broker_protocol::BROKER_PROTOCOL_VERSION`].
 pub const SUPPORTED_SESSION_SPEC_VERSION: u32 = 2;
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -97,12 +89,9 @@ struct RawBrokerSessionSpec {
     log_file: String,
 }
 
-/// A tolerant envelope read *before* the strict body: it recovers only the
-/// `version`, so a spec at a newer version (which will carry fields this broker
-/// does not know) is refused as a clean [`BrokerSessionSpecError::UnsupportedVersion`]
-/// rather than tripping the body's `deny_unknown_fields`. Deliberately not
-/// `deny_unknown_fields` itself — it must parse a future document far enough to
-/// read its version.
+// Read just the version first. A newer host may send extra fields, and the
+// operator should see a version mismatch before we try to interpret those
+// fields.
 #[derive(serde::Deserialize)]
 struct SessionSpecVersion {
     version: u32,
@@ -144,12 +133,8 @@ pub enum BrokerSessionSpecError {
 }
 
 impl BrokerSessionSpec {
-    /// Construct a spec host-side (the inverse direction from [`Self::parse_json`],
-    /// which the broker VM uses to read it back). Takes a [`BrokerPort`] (not a
-    /// raw `u16`) so a zero/privileged port — which `parse_json` would later
-    /// reject, breaking the round-trip and failing the broker VM at startup — is
-    /// unrepresentable here. The port is still range-checked against the vm_http
-    /// config where the spec is consumed.
+    /// Build a session description on the host. Supply the paths as they will
+    /// appear inside the VM.
     pub fn new(
         session_id: SessionId,
         agent_ipv4_cidr: Ipv4Cidr,
@@ -168,8 +153,7 @@ impl BrokerSessionSpec {
         }
     }
 
-    /// Serialise to the current-version wire form the broker VM parses with
-    /// [`Self::parse_json`]. Round-trips: `parse_json(spec.to_json()) == spec`.
+    /// Encode the session for [`Self::parse_json`] using the current schema.
     pub fn to_json(&self) -> String {
         let raw = RawBrokerSessionSpec {
             version: SUPPORTED_SESSION_SPEC_VERSION,
@@ -183,17 +167,16 @@ impl BrokerSessionSpec {
         serde_json::to_string(&raw).expect("a broker session spec always serialises")
     }
 
+    /// Decode the settings, rejecting an unsupported version, unknown fields
+    /// or invalid values.
     pub fn parse_json(raw: &str) -> Result<Self, BrokerSessionSpecError> {
-        // Gate the version first, from a tolerant envelope: a spec at a newer
-        // version (carrying fields we don't know) must surface as a clean version
-        // mismatch, not as the strict body's unknown-field error.
+        // Check for an incompatible host before enforcing this version’s
+        // field names.
         let SessionSpecVersion { version } =
             serde_json::from_str(raw).map_err(BrokerSessionSpecError::Json)?;
         if version != SUPPORTED_SESSION_SPEC_VERSION {
             return Err(BrokerSessionSpecError::UnsupportedVersion(version));
         }
-        // The version matches, so the strict, unknown-field-rejecting body parse
-        // is a *within-version* guard: a host typo is still caught loudly.
         let raw: RawBrokerSessionSpec =
             serde_json::from_str(raw).map_err(BrokerSessionSpecError::Json)?;
         let session_id = raw
@@ -235,6 +218,7 @@ impl BrokerSessionSpec {
         })
     }
 
+    /// Read and validate a UTF-8 JSON session file.
     pub fn read_file(path: &Path) -> Result<Self, BrokerSessionSpecError> {
         let raw = std::fs::read_to_string(path).map_err(|source| BrokerSessionSpecError::Read {
             path: path.display().to_string(),
@@ -244,6 +228,7 @@ impl BrokerSessionSpec {
     }
 }
 
+/// Why the broker couldn’t read the token for this session.
 #[derive(Debug, thiserror::Error)]
 pub enum BearerTokenFileError {
     #[error("cannot read bearer token file {path}: {source}")]
@@ -267,10 +252,8 @@ pub enum BearerTokenFileError {
     },
 }
 
-/// Read a per-session bearer token from a file. Strips at most one trailing
-/// newline (optionally with a preceding `\r`); any interior whitespace or extra
-/// line is an error rather than something to trim, so a mis-injected token fails
-/// loudly instead of silently authenticating differently.
+/// Read a single bearer token from `path`. The file may end with LF, CRLF or
+/// CR. An empty token, extra line or any other whitespace is an error.
 pub fn read_bearer_token_file(path: &Path) -> Result<VmHttpBearerToken, BearerTokenFileError> {
     let raw = std::fs::read_to_string(path).map_err(|source| BearerTokenFileError::Read {
         path: path.display().to_string(),
