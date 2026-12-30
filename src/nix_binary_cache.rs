@@ -1,38 +1,50 @@
-//! Host-side Nix binary-cache domain model: store paths, narinfo, NAR hashing,
-//! Ed25519 signature verification, and cache-admission parsing. This is the pure
-//! data-and-crypto layer; the HTTP service that serves the binary-cache protocol
-//! to the no-egress guest lives in the `vm_http::nix_cache` module.
+//! Check metadata and archive bytes from a Nix binary cache.
+//!
+//! For example, a guest requests `<hash>.narinfo`. The reply describes one store
+//! path and tells the guest where to fetch its Nix archive (NAR). Check that the
+//! metadata describes the requested path and that the broker can trust it before
+//! using the reply.
+//!
+//! Use [`parse_signed_narinfo_for_store_hash`] for an upstream cache and
+//! [`parse_local_admissible_narinfo_for_store_hash`] for the broker's own
+//! archive. Both functions check metadata only. The broker verifies downloads
+//! from upstream, and the guest checks each NAR before adding it to its store.
 
 use base64::Engine as _;
 
 const NIX_STORE_HASH_LEN: usize = 32;
 const NIX_STORE_HASH_ALPHABET: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
-/// Truncated-SHA-256 length (in bytes) of a Nix store-path hash; the 32-char
-/// store hash is this many bytes in nix-base32.
+/// Number of bytes represented by the 32 characters in a Nix store hash.
 const NIX_STORE_PATH_HASH_LEN: usize = 20;
 const NIX_SHA256_DIGEST_LEN: usize = 32;
 const NIX_SHA256_BASE32_LEN: usize = 52;
 const NIX_ED25519_PUBLIC_KEY_LEN: usize = 32;
 const NIX_ED25519_SIGNATURE_LEN: usize = 64;
 
+/// The 32 characters before the first hyphen in a store path's filename.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct NixStoreHashPart(String);
 
+/// An absolute path of the form `/nix/store/<hash>-<name>`.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct NixStorePath {
     raw: String,
     hash: NixStoreHashPart,
 }
 
+/// The filename in a cache URL such as `nar/example.nar.xz`.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct NixCacheNarFileName(String);
 
+/// The `NarHash` field, which describes the uncompressed Nix archive.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct NixNarHash(String);
 
+/// The uncompressed archive size in bytes.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct NixNarSize(u64);
 
+/// How to decompress the archive before checking its size and hash.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum NixNarCompression {
     None,
@@ -40,15 +52,19 @@ pub enum NixNarCompression {
     Zstd,
 }
 
+/// Store paths the object depends on, in the order given by `References`.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct NixNarReferences(Vec<NixStorePath>);
 
+/// A key name and the decoded Ed25519 signature from one `Sig` field.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct NixNarSignature {
     key_name: String,
     signature: [u8; NIX_ED25519_SIGNATURE_LEN],
 }
 
+/// Metadata for one store object. Which checks it has passed depends on the
+/// parser that returned it.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct NixNarInfo {
     store_path: NixStorePath,
@@ -60,6 +76,7 @@ pub struct NixNarInfo {
     signatures: Vec<NixNarSignature>,
 }
 
+/// A named Ed25519 public key in Nix's `trusted-public-keys` format.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct NixTrustedPublicKey {
     raw: String,
@@ -67,9 +84,11 @@ pub struct NixTrustedPublicKey {
     public_key: [u8; NIX_ED25519_PUBLIC_KEY_LEN],
 }
 
+/// The keys the broker can use to verify cache signatures.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct NixTrustedPublicKeys(Vec<NixTrustedPublicKey>);
 
+/// Why a configured key is invalid or ambiguous.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum NixTrustedPublicKeyError {
     #[error("trusted public key must not be empty")]
@@ -96,6 +115,7 @@ pub enum NixTrustedPublicKeyError {
     InvalidPublicKeyLength,
 }
 
+/// Why a store hash cannot identify a cache entry.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum NixStoreHashPartError {
     #[error("Nix store hash must be exactly 32 bytes")]
@@ -104,6 +124,7 @@ pub enum NixStoreHashPartError {
     InvalidByte,
 }
 
+/// Which part of an absolute store path is invalid.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum NixStorePathError {
     #[error("Nix store path must start with /nix/store/")]
@@ -120,6 +141,7 @@ pub enum NixStorePathError {
     InvalidNameByte,
 }
 
+/// Why the broker cannot use this name for a file under `nar/`.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum NixCacheNarFileNameError {
     #[error("NAR filename must not be empty")]
@@ -134,6 +156,7 @@ pub enum NixCacheNarFileNameError {
     InvalidByte,
 }
 
+/// A malformed `NarHash` algorithm or digest.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum NixNarHashError {
     #[error("NarHash must be ALGORITHM:DIGEST")]
@@ -150,6 +173,7 @@ pub enum NixNarHashError {
     InvalidDigestByte,
 }
 
+/// Why the broker cannot verify the archive bytes against `NarHash`.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum NixNarBodyHashError {
     #[error("NarHash algorithm {algorithm:?} is not supported for broker-side NAR verification")]
@@ -162,6 +186,7 @@ pub enum NixNarBodyHashError {
     Mismatch { expected: String, actual: String },
 }
 
+/// Why `NarSize` cannot be read as a byte count.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum NixNarSizeError {
     #[error("NarSize must contain only decimal digits")]
@@ -172,12 +197,14 @@ pub enum NixNarSizeError {
     Overflow,
 }
 
+/// A compression method the broker does not support.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum NixNarCompressionError {
     #[error("Compression value is not supported")]
     Unsupported,
 }
 
+/// A missing or malformed name in the `References` field.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum NixNarReferencesError {
     #[error("narinfo References contains an empty reference")]
@@ -189,6 +216,7 @@ pub enum NixNarReferencesError {
     },
 }
 
+/// A malformed key name or signature in a `Sig` field.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum NixNarSignatureError {
     #[error("Sig must be NAME:BASE64")]
@@ -207,6 +235,7 @@ pub enum NixNarSignatureError {
     InvalidSignatureLength,
 }
 
+/// Why the broker could not parse or authenticate the cache metadata.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum NixNarInfoError {
     #[error("narinfo is not UTF-8")]
@@ -293,6 +322,7 @@ pub enum NixNarInfoError {
     },
 }
 
+/// The offending entry in a list of configured keys.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 #[error("Nix trusted public key at index {index} {raw:?} is invalid: {source}")]
 pub struct NixTrustedPublicKeysError {
@@ -302,12 +332,14 @@ pub struct NixTrustedPublicKeysError {
 }
 
 impl NixStoreHashPart {
+    /// Parse a bare store hash, without the `.narinfo` extension.
     pub fn new(raw: impl Into<String>) -> Result<Self, NixStoreHashPartError> {
         let raw = raw.into();
         Self::validate(&raw)?;
         Ok(Self(raw))
     }
 
+    /// Require exactly 32 characters from Nix's base32 alphabet.
     pub fn validate(raw: &str) -> Result<(), NixStoreHashPartError> {
         if raw.len() != NIX_STORE_HASH_LEN {
             return Err(NixStoreHashPartError::WrongLength);
@@ -321,6 +353,7 @@ impl NixStoreHashPart {
         Ok(())
     }
 
+    /// The hash as it appears in the store path.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -333,6 +366,8 @@ impl std::fmt::Display for NixStoreHashPart {
 }
 
 impl NixStorePath {
+    /// Parse a store object path. A path to a file inside that object is invalid
+    /// here.
     pub fn new(raw: impl Into<String>) -> Result<Self, NixStorePathError> {
         let raw = raw.into();
         let Some(name) = raw.strip_prefix("/nix/store/") else {
@@ -354,10 +389,12 @@ impl NixStorePath {
         Ok(Self { raw, hash })
     }
 
+    /// The full path, including `/nix/store/`.
     pub fn as_str(&self) -> &str {
         &self.raw
     }
 
+    /// The hash used to request this object's `.narinfo` file.
     pub fn hash(&self) -> &NixStoreHashPart {
         &self.hash
     }
@@ -379,12 +416,15 @@ impl std::fmt::Display for NixStorePath {
 }
 
 impl NixCacheNarFileName {
+    /// Parse one filename without the `nar/` directory prefix.
     pub fn new(raw: impl Into<String>) -> Result<Self, NixCacheNarFileNameError> {
         let raw = raw.into();
         Self::validate(&raw)?;
         Ok(Self(raw))
     }
 
+    /// Require 1 to 255 ASCII letters, digits or `-._+` characters. A dot cannot
+    /// come first or last.
     pub fn validate(raw: &str) -> Result<(), NixCacheNarFileNameError> {
         if raw.is_empty() {
             return Err(NixCacheNarFileNameError::Empty);
@@ -407,6 +447,7 @@ impl NixCacheNarFileName {
         Ok(())
     }
 
+    /// The filename to append to `nar/`.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -419,6 +460,8 @@ impl std::fmt::Display for NixCacheNarFileName {
 }
 
 impl NixNarHash {
+    /// Parse `algorithm:digest`. Call [`Self::validate_sha256_body_hash_shape`]
+    /// to check whether this hash can be used to verify a download.
     pub fn new(raw: impl Into<String>) -> Result<Self, NixNarHashError> {
         let raw = raw.into();
         let Some((algorithm, digest)) = raw.split_once(':') else {
@@ -442,10 +485,12 @@ impl NixNarHash {
         Ok(Self(raw))
     }
 
+    /// The full `algorithm:digest` value.
     pub fn as_str(&self) -> &str {
         &self.0
     }
 
+    /// The algorithm name, for example `sha256`.
     pub fn algorithm(&self) -> &str {
         self.0
             .split_once(':')
@@ -453,6 +498,7 @@ impl NixNarHash {
             .0
     }
 
+    /// The encoded digest following the colon.
     pub fn digest(&self) -> &str {
         self.0
             .split_once(':')
@@ -460,6 +506,7 @@ impl NixNarHash {
             .1
     }
 
+    /// Require `sha256` and 52 characters from Nix's base32 alphabet.
     pub fn validate_sha256_body_hash_shape(&self) -> Result<(), NixNarBodyHashError> {
         let algorithm = self.algorithm();
         if algorithm != "sha256" {
@@ -482,10 +529,10 @@ impl NixNarHash {
         Ok(())
     }
 
+    /// Check the hash format and compare it with the SHA-256 of the uncompressed
+    /// archive bytes in `body`.
     pub fn verify_sha256_body(&self, body: &[u8]) -> Result<(), NixNarBodyHashError> {
-        // Keep this defensive check here even when the VM HTTP admission path
-        // already checked the shape; this public method should be correct when
-        // called directly.
+        // Direct callers may have skipped the HTTP handler's format check.
         self.validate_sha256_body_hash_shape()?;
         let expected = self.digest();
         let digest = ring::digest::digest(&ring::digest::SHA256, body);
@@ -505,6 +552,7 @@ impl NixNarHash {
 }
 
 impl NixNarSize {
+    /// Parse a decimal byte count. Only `0` itself may start with zero.
     pub fn new(raw: &str) -> Result<Self, NixNarSizeError> {
         if !raw.bytes().all(|byte| byte.is_ascii_digit()) {
             return Err(NixNarSizeError::InvalidByte);
@@ -516,6 +564,7 @@ impl NixNarSize {
         Ok(Self(size))
     }
 
+    /// Number of bytes expected after decompression.
     pub fn get(self) -> u64 {
         self.0
     }
@@ -528,6 +577,7 @@ impl std::fmt::Display for NixNarSize {
 }
 
 impl NixNarCompression {
+    /// Parse `none`, `xz` or `zstd` from the `Compression` field.
     pub fn new(raw: &str) -> Result<Self, NixNarCompressionError> {
         match raw {
             "none" => Ok(Self::None),
@@ -537,6 +587,7 @@ impl NixNarCompression {
         }
     }
 
+    /// The spelling used in the `Compression` field.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
@@ -553,6 +604,8 @@ impl std::fmt::Display for NixNarCompression {
 }
 
 impl NixNarReferences {
+    /// Parse store filenames separated by single spaces. An empty field means the
+    /// object has no references.
     pub fn new(raw: &str) -> Result<Self, NixNarReferencesError> {
         if raw.is_empty() {
             return Ok(Self(Vec::new()));
@@ -574,6 +627,7 @@ impl NixNarReferences {
         Ok(Self(references))
     }
 
+    /// Yield full paths in the order given by the cache.
     pub fn iter(&self) -> impl Iterator<Item = &NixStorePath> {
         self.0.iter()
     }
@@ -588,6 +642,8 @@ impl NixNarReferences {
 }
 
 impl NixNarSignature {
+    /// Decode `name:base64-signature`. Use [`verify_narinfo_signature`] to check
+    /// the signature against trusted keys.
     pub fn new(raw: &str) -> Result<Self, NixNarSignatureError> {
         let Some((name, signature)) = raw.split_once(':') else {
             return Err(NixNarSignatureError::MissingSeparator);
@@ -616,40 +672,50 @@ impl NixNarSignature {
         })
     }
 
+    /// Name of the key the cache claims signed this entry.
     pub fn key_name(&self) -> &str {
         &self.key_name
     }
 
+    /// The 64 signature bytes after base64 decoding.
     pub fn signature(&self) -> &[u8; NIX_ED25519_SIGNATURE_LEN] {
         &self.signature
     }
 }
 
 impl NixNarInfo {
+    /// The store object described by this entry.
     pub fn store_path(&self) -> &NixStorePath {
         &self.store_path
     }
 
+    /// Filename to request under the cache's `nar/` directory.
     pub fn nar_file(&self) -> &NixCacheNarFileName {
         &self.nar_file
     }
 
+    /// How the cache encodes the download.
     pub fn compression(&self) -> NixNarCompression {
         self.compression
     }
 
+    /// Hash to check against the uncompressed archive.
     pub fn nar_hash(&self) -> &NixNarHash {
         &self.nar_hash
     }
 
+    /// Expected size after decompression.
     pub fn nar_size(&self) -> NixNarSize {
         self.nar_size
     }
 
+    /// The object's declared dependencies.
     pub fn references(&self) -> &NixNarReferences {
         &self.references
     }
 
+    /// All signatures supplied by the cache. An unsigned local entry can have
+    /// none.
     pub fn signatures(&self) -> &[NixNarSignature] {
         &self.signatures
     }
@@ -665,10 +731,8 @@ impl NixNarInfo {
     }
 }
 
-/// Raw, deduplicated narinfo fields, before any field is *required* or typed.
-/// Borrows the narinfo text. Both the signed ([`parse_narinfo`]) and the
-/// content-addressed ([`parse_content_addressed_narinfo_for_store_hash`])
-/// parsers build on this; they differ only in which fields they then require.
+/// Fields shared by the parsers. Each parser decides which fields must be
+/// present, for example a signature or a content address.
 struct RawNarInfoFields<'a> {
     store_path: Option<&'a str>,
     url: Option<&'a str>,
@@ -849,11 +913,13 @@ fn build_narinfo(fields: RawNarInfoFields<'_>) -> Result<NixNarInfo, NixNarInfoE
     })
 }
 
+/// Parse metadata containing at least one signature. This checks its syntax only.
+/// Use [`parse_signed_narinfo_for_store_hash`] when deciding whether to trust an
+/// upstream entry.
 pub fn parse_narinfo(bytes: &[u8]) -> Result<NixNarInfo, NixNarInfoError> {
     let raw = std::str::from_utf8(bytes).map_err(|_| NixNarInfoError::InvalidUtf8)?;
     let fields = scan_narinfo_fields(raw)?;
-    // Validate every other field before reporting a missing signature, so the
-    // error precedence matches the historical single-pass parser.
+    // Report malformed fields before a missing signature.
     let narinfo = build_narinfo(fields)?;
     if narinfo.signatures.is_empty() {
         return Err(NixNarInfoError::MissingSignature);
@@ -861,6 +927,8 @@ pub fn parse_narinfo(bytes: &[u8]) -> Result<NixNarInfo, NixNarInfoError> {
     Ok(narinfo)
 }
 
+/// Parse as in [`parse_narinfo`] and require the store hash from the request. The
+/// signature still needs verification.
 pub fn parse_narinfo_for_store_hash(
     bytes: &[u8],
     expected: &NixStoreHashPart,
@@ -875,6 +943,8 @@ pub fn parse_narinfo_for_store_hash(
     Ok(narinfo)
 }
 
+/// Require the requested store hash and at least one valid signature from a
+/// trusted key. Callers must check the archive bytes separately.
 pub fn parse_signed_narinfo_for_store_hash(
     bytes: &[u8],
     expected: &NixStoreHashPart,
@@ -885,25 +955,21 @@ pub fn parse_signed_narinfo_for_store_hash(
     Ok(narinfo)
 }
 
-/// The `CA` value prefix of a recursive ("r") SHA-256 fixed-output store path —
-/// the only content-address form the broker admits unsigned. For such a path
-/// the store object's identity is the SHA-256 of its NAR serialization, so the
-/// `<digest>` after this prefix is exactly the path's NarHash digest.
+/// A recursive fixed-output path uses the hash of the entire NAR. Its `CA` digest
+/// must therefore match `NarHash`.
 const NIX_CA_RECURSIVE_SHA256_PREFIX: &str = "fixed:r:sha256:";
 
+/// Why the broker cannot use a local entry without checking a signature.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum NixContentAddressedNarInfoError {
-    /// The narinfo is malformed independently of content-addressing (bad
-    /// field, or its StorePath hash does not match the requested hash).
+    /// A field is malformed or the store hash differs from the request.
     #[error(transparent)]
     NarInfo(#[from] NixNarInfoError),
-    /// The narinfo carries no `CA` field, so the broker cannot self-certify it
-    /// and would need a trusted signature it does not have.
+    /// The entry has no `CA` field.
     #[error("content-addressed narinfo is missing the CA field required to admit it unsigned")]
     MissingContentAddress,
-    /// The narinfo has a `CA` field, but it is not a recursive-SHA256
-    /// fixed-output whose digest equals NarHash — so verifying the NAR body
-    /// would not verify the store path's identity. Refused.
+    /// The content address uses an unsupported format or its digest differs from
+    /// `NarHash`.
     #[error(
         "content-addressed narinfo CA {content_address:?} is not a recursive-SHA256 fixed-output \
          whose digest equals NarHash {nar_hash:?}; only such self-certifying paths are admitted \
@@ -913,12 +979,8 @@ pub enum NixContentAddressedNarInfoError {
         content_address: String,
         nar_hash: String,
     },
-    /// The narinfo self-certifies by CA/NarHash, but its StorePath hash is not
-    /// the reference-free Nix fixed-output path derived from that content
-    /// address and store name — so the path's identity does not match its
-    /// content (and the guest would reject it). Refused. A referenced CA path,
-    /// which fetched flake inputs never are, also lands here: only the
-    /// reference-free derivation is checked.
+    /// The store path does not follow from the content address and name, or the
+    /// object has references that this check cannot handle.
     #[error(
         "content-addressed narinfo StorePath {store_path:?} is not the reference-free fixed-output \
          path derived from its content address {content_address:?}"
@@ -929,20 +991,13 @@ pub enum NixContentAddressedNarInfoError {
     },
 }
 
-/// Parse a narinfo from the broker's *local* flake-input archive and admit it
-/// for **unsigned** serving iff it is self-certifying: it carries a
-/// recursive-SHA256 fixed-output content address (`CA: fixed:r:sha256:<digest>`)
-/// whose digest equals its NarHash.
+/// Check whether the local entry for `expected` can be used without a signature.
 ///
-/// For such a path the store object's identity *is* the SHA-256 of the NAR the
-/// broker later verifies, so verifying the NAR body against NarHash also
-/// verifies the content address — no signature is required, and `nix flake
-/// archive` produces exactly these (unsigned). Anything else — a missing CA, a
-/// non-recursive or non-SHA256 CA, or a CA whose digest differs from NarHash —
-/// is refused, because the broker cannot certify it without a trusted
-/// signature. `expected` is the store hash from the request path; the narinfo's
-/// StorePath must match it, so a `<hash>.narinfo` file always describes
-/// `<hash>`.
+/// For example, `nix flake archive` can store a source tree with no references to
+/// other store paths. Its `CA` field must have the form `fixed:r:sha256:<digest>`
+/// and agree with `NarHash`. The store name and hash of the NAR must also
+/// determine the requested store path. The caller still has to check the
+/// downloaded NAR against that hash.
 pub fn parse_content_addressed_narinfo_for_store_hash(
     bytes: &[u8],
     expected: &NixStoreHashPart,
@@ -970,11 +1025,8 @@ pub fn parse_content_addressed_narinfo_for_store_hash(
             nar_hash: narinfo.nar_hash.as_str().to_owned(),
         });
     }
-    // Fully self-certify: the StorePath hash must be the Nix fixed-output path
-    // derived from the content address and store name, with no references (what
-    // fetched flake inputs are). Otherwise the broker would be serving a path
-    // whose identity does not match its content — which the guest would reject —
-    // so fail closed here with a clear reason instead.
+    // A matching digest alone says nothing about the requested store path. Derive
+    // it as Nix does for source trees with no references.
     let derived = if narinfo.references.iter().next().is_some() {
         None
     } else {
@@ -994,42 +1046,26 @@ pub fn parse_content_addressed_narinfo_for_store_hash(
     Ok(narinfo)
 }
 
-/// Why a narinfo from the broker's *local* archive was not admissible for
-/// serving. The local path admits a narinfo iff it is self-certifying
-/// (content-addressed; see [`parse_content_addressed_narinfo_for_store_hash`])
-/// *or* signed by a key the broker trusts — the latter being how a pre-warmed
-/// devShell closure's input-addressed outputs, which are not self-certifying,
-/// are served.
+/// Why the broker cannot serve a local cache entry.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum NixLocalNarInfoError {
-    /// The narinfo is malformed independently of how it would be admitted (a bad
-    /// field, or a StorePath hash that does not match the requested hash). This
-    /// is terminal: a signature can never rescue a broken or mislabelled file.
+    /// The entry is malformed or describes a different store hash.
     #[error(transparent)]
     Malformed(NixNarInfoError),
-    /// The narinfo is well-formed for the requested hash but admissible as
-    /// neither self-certifying nor trusted-signed: it carries no usable content
-    /// address and no signature by a trusted key. The inner error is the
-    /// signature-verification failure (missing / untrusted / mismatched).
+    /// The content address could not establish the store path. The inner error
+    /// explains why the signature check also failed.
     #[error("local narinfo is neither self-certifying nor signed by a trusted key: {0}")]
     UntrustedOrUnsigned(NixNarInfoError),
 }
 
-/// Admit a narinfo from the broker's *local* archive for serving iff it is
-/// self-certifying **or** signed by a trusted key.
+/// Check a local entry against the store hash in the request. Accept a path
+/// verified by [`parse_content_addressed_narinfo_for_store_hash`] or a signature
+/// from a trusted key. A signature cannot rescue malformed metadata or a
+/// different store hash.
 ///
-/// Content-addressing is tried first: it needs no key and is exactly what `nix
-/// flake archive` writes for flake inputs. A well-formed-but-not-self-certifying
-/// narinfo (no `CA`, or a `CA` that does not certify it) then falls back to
-/// signature verification against `trusted_public_keys`, admitting a pre-warmed,
-/// human-signed closure path whose input-addressed outputs are not
-/// self-certifying. A *malformed* narinfo, or one whose StorePath hash does not
-/// match `expected`, is terminal and never reaches the signature check.
-///
-/// This is only the broker half of the check: the guest re-verifies the served
-/// narinfo's signature against its own `trusted-public-keys`, so a path the
-/// broker admits by signature is still rejected by the guest unless the guest
-/// trusts the same key.
+/// For example, a development shell may include compiled packages whose paths
+/// depend on their build inputs. To serve those packages by signature, the broker
+/// and guest must both trust the signing key. The guest checks it independently.
 pub fn parse_local_admissible_narinfo_for_store_hash(
     bytes: &[u8],
     expected: &NixStoreHashPart,
@@ -1037,14 +1073,11 @@ pub fn parse_local_admissible_narinfo_for_store_hash(
 ) -> Result<NixNarInfo, NixLocalNarInfoError> {
     match parse_content_addressed_narinfo_for_store_hash(bytes, expected) {
         Ok(narinfo) => Ok(narinfo),
-        // Malformed / wrong-hash: terminal. Do not mask it with a signature
-        // attempt that would re-parse the same broken bytes.
+        // Preserve the original parse or path error.
         Err(NixContentAddressedNarInfoError::NarInfo(err)) => {
             Err(NixLocalNarInfoError::Malformed(err))
         }
-        // Well-formed but not self-certifying (no CA, a non-self-certifying CA,
-        // or a CA whose store path is not content-derived): admit iff a trusted
-        // key signed it.
+        // Only well-formed entries for this request can qualify by signature.
         Err(
             NixContentAddressedNarInfoError::MissingContentAddress
             | NixContentAddressedNarInfoError::NotSelfCertifying { .. }
@@ -1054,6 +1087,9 @@ pub fn parse_local_admissible_narinfo_for_store_hash(
     }
 }
 
+/// Require one trusted key to verify a signature covering the store path, NAR
+/// hash, size and references. The URL and compression method are outside that
+/// signature.
 pub fn verify_narinfo_signature(
     narinfo: &NixNarInfo,
     trusted_public_keys: &NixTrustedPublicKeys,
@@ -1083,6 +1119,7 @@ pub fn verify_narinfo_signature(
     }
 }
 
+/// Encode an existing SHA-256 digest in Nix's base32 format.
 pub fn nix_base32_encode_sha256_digest(digest: &[u8; NIX_SHA256_DIGEST_LEN]) -> String {
     nix_base32_encode(digest)
 }
@@ -1150,17 +1187,9 @@ fn base16_lower(bytes: &[u8]) -> String {
     encoded
 }
 
-/// The Nix store-path hash of a reference-free recursive-SHA256 fixed-output
-/// (`source`) store object whose NAR hash is `nar_digest` (52 nix-base32 chars)
-/// and whose name is `name`, reproducing Nix's `makeFixedOutputPath` /
-/// `makeStorePath`. Returns `None` if `nar_digest` is not a valid nix-base32
-/// SHA-256 digest.
-///
-/// This is what makes a `fixed:r:sha256` narinfo *self-certifying*: the store
-/// path is a pure function of the content (its NAR hash) and name, so the
-/// broker can confirm a local narinfo's identity without a signature — and Nix
-/// derives the same path, so a guest accepts it. Verified against real
-/// `nix flake archive` output in the tests.
+/// Derive the store hash as Nix does for a source tree with no references, using
+/// its name and the SHA-256 digest of its NAR. Return `None` for an invalid Nix
+/// base32 digest.
 pub(crate) fn fixed_output_recursive_sha256_store_hash(
     nar_digest: &str,
     name: &str,
@@ -1173,6 +1202,7 @@ pub(crate) fn fixed_output_recursive_sha256_store_hash(
 }
 
 impl NixTrustedPublicKey {
+    /// Parse one `name:base64-key` entry from `trusted-public-keys`.
     pub fn new(raw: impl Into<String>) -> Result<Self, NixTrustedPublicKeyError> {
         let raw = raw.into();
         if raw.is_empty() {
@@ -1208,24 +1238,30 @@ impl NixTrustedPublicKey {
         })
     }
 
+    /// The original entry, including the name.
     pub fn as_str(&self) -> &str {
         &self.raw
     }
 
+    /// The name used to match a `Sig` field to this key.
     pub fn name(&self) -> &str {
         &self.name
     }
 
+    /// The 32 public key bytes after base64 decoding.
     pub fn public_key(&self) -> &[u8; NIX_ED25519_PUBLIC_KEY_LEN] {
         &self.public_key
     }
 }
 
 impl NixTrustedPublicKeys {
+    /// Trust no cache signing keys.
     pub fn empty() -> Self {
         Self(Vec::new())
     }
 
+    /// Parse entries in order and reject duplicate names. Errors identify the
+    /// first invalid entry.
     pub fn from_strings<I, S>(raws: I) -> Result<Self, NixTrustedPublicKeysError>
     where
         I: IntoIterator<Item = S>,
@@ -1256,6 +1292,7 @@ impl NixTrustedPublicKeys {
         Ok(Self(keys))
     }
 
+    /// The space-separated value for `trusted-public-keys` in `nix.conf`.
     pub fn nix_conf_value(&self) -> String {
         self.0
             .iter()
@@ -1264,10 +1301,12 @@ impl NixTrustedPublicKeys {
             .join(" ")
     }
 
+    /// Yield the keys in configuration order.
     pub fn iter(&self) -> impl Iterator<Item = &NixTrustedPublicKey> {
         self.0.iter()
     }
 
+    /// Look up the first key with this exact name.
     pub fn find(&self, name: &str) -> Option<&NixTrustedPublicKey> {
         self.0.iter().find(|key| key.name() == name)
     }
@@ -1280,14 +1319,17 @@ impl From<Vec<NixTrustedPublicKey>> for NixTrustedPublicKeys {
 }
 
 impl NixTrustedPublicKeysError {
+    /// Zero-based position of the invalid entry.
     pub fn index(&self) -> usize {
         self.index
     }
 
+    /// The entry as supplied by the caller.
     pub fn raw(&self) -> &str {
         &self.raw
     }
 
+    /// Why this entry was rejected.
     pub fn source(&self) -> &NixTrustedPublicKeyError {
         &self.source
     }

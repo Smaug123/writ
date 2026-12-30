@@ -1,27 +1,18 @@
-//! Operator identity capture and CLI-flag → outcome mapping helpers.
-//!
-//! Kept pure so the test suite can exercise the mappings without
-//! mutating process env (`std::env::set_var` is unsafe under Rust 2024
-//! and would race with Clap's env-aware parsers in parallel tests).
+//! Record who made a decision and what the operator confirmed about a push.
 
 use crate::protocol::ReconcileOutcome;
 use crate::vm_git::GitObjectId;
 
-/// Read the operator identity the CLI will assert to the broker.
-///
-/// The local socket is the trust boundary, so this only needs to be a
-/// stable, human-readable label. The pure mapping lives in
-/// [`classify_operator_identity`] so it can be exercised in tests
-/// without mutating the process environment — `std::env::set_var` is
-/// unsafe under Rust 2024 and would race with Clap's env-aware
-/// argument parsing in other unit tests.
+/// Use `$USER` as a label for the audit log. It does not authenticate the
+/// operator.
 pub fn capture_operator_identity() -> String {
+    // Pass the value to a pure function so parallel tests can cover missing
+    // and empty names without changing the process environment.
     classify_operator_identity(std::env::var("USER").ok())
 }
 
-/// `$USER` is what every interactive shell sets; if it is missing or
-/// empty (some CI containers drop it), record `"unknown"` rather than
-/// failing the reject — the audit row should always land.
+/// Keep a nonempty username as supplied. Use `"unknown"` for an empty or missing
+/// value.
 pub fn classify_operator_identity(user: Option<String>) -> String {
     match user {
         Some(value) if !value.is_empty() => value,
@@ -29,15 +20,14 @@ pub fn classify_operator_identity(user: Option<String>) -> String {
     }
 }
 
-/// Map the parsed reconcile flag set to a [`ReconcileOutcome`]. Clap's
-/// `ArgGroup` enforces exactly-one of `--confirmed-applied` /
-/// `--confirmed-not-applied`, and `required_if_eq` enforces that the
-/// dependent text/SHA flags are present, so the `None` arms here are
-/// unreachable in practice and panic rather than guess.
+/// Turn the operator's confirmation into a [`ReconcileOutcome`]. Return an error
+/// if the new branch tip is an invalid Git object ID.
 ///
-/// `new_app_tip` is parsed via [`GitObjectId`]'s `FromStr` impl so a
-/// malformed SHA fails fast at the CLI instead of after the daemon
-/// round-trip.
+/// # Panics
+///
+/// Pass arguments that have already passed the CLI checks. Exactly one
+/// confirmation flag must be set. An applied push needs `new_app_tip` and
+/// `reason`. A push that did not go through needs `detail`.
 pub fn resolve_reconcile_outcome(
     confirmed_applied: bool,
     confirmed_not_applied: bool,

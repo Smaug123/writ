@@ -1,136 +1,41 @@
 # Audit log
 
-Every session, every capability request, every grant, every mint
-failure, every brokered VM Nix cache request, and every managed agent
-run prompt/outcome record is written to a SQLite database. By default
-it lives at
-`$XDG_DATA_HOME/writ/audit/audit.db`. The log is append-only: nothing is
-updated except `session.closed_at`.
+Use the SQLite database to find out what a session requested and which
+permissions the broker granted. The default path is
+`$XDG_DATA_HOME/writ/audit/audit.db`. The [examples below](#useful-queries)
+also show how to find failed requests, cache activity and agent runs.
 
-If the broker is the only thing that can mint credentials for your
-agent, the audit log *is* the history of what your agent had the
-authority to do.
+A grant records the token the broker issued. It cannot tell you which
+GitHub operations the agent performed with that token.
 
 ## Schema
 
-```sql
-CREATE TABLE session (
-  session_id  TEXT PRIMARY KEY,
-  label       TEXT,
-  agent_kind  TEXT,
-  agent_model TEXT,
-  opened_at   INTEGER NOT NULL,
-  closed_at   INTEGER
-);
+Use `.schema` in SQLite for the exact columns, constraints and indexes
+in your database. The [SQL migrations](../../crates/writ-audit/src/migrations)
+define the schema installed by `writd`.
 
-CREATE TABLE request (
-  request_id    TEXT PRIMARY KEY,
-  session_id    TEXT NOT NULL REFERENCES session(session_id),
-  received_at   INTEGER NOT NULL,
-  request_json  TEXT NOT NULL,
-  decision_json TEXT NOT NULL
-);
+| To find out… | Start here |
+| --- | --- |
+| Who opened a session and when | `session` |
+| Which credential an agent asked for and what policy decided | `request` |
+| Whether the broker issued a token, failed to get one or denied the request | `mint_outcome`, a view over `grant_log`, `mint_failure` and `mint_denied` |
+| Which files contain the output of a run | `agent_run` and `agent_run_outcome` |
+| What happened to a proposed push | `git_push_request`, `git_push_outcome`, `git_push_approve_attempt` and `git_push_resolution` |
+| Which Nix requests the broker handled | `nix_cache_request` and `nix_cache_outcome`, or `flake_provision_request` and `flake_provision_outcome` |
+| Which model requests the broker handled | The `claude_proxy_request` and `openai_proxy_request` tables and their matching `_outcome` tables |
 
-CREATE TABLE grant_log (
-  jti           TEXT PRIMARY KEY,
-  request_id    TEXT NOT NULL REFERENCES request(request_id),
-  session_id    TEXT NOT NULL REFERENCES session(session_id),
-  github_app_id INTEGER,
-  scope_json    TEXT NOT NULL,
-  issued_at     INTEGER NOT NULL,
-  expires_at    INTEGER NOT NULL
-);
+### How to read the records
 
-CREATE TABLE mint_failure (
-  request_id   TEXT PRIMARY KEY REFERENCES request(request_id),
-  failed_at    INTEGER NOT NULL,
-  failure_json TEXT NOT NULL
-);
-
-CREATE TABLE nix_cache_request (
-  request_id   TEXT PRIMARY KEY,
-  session_id   TEXT NOT NULL REFERENCES session(session_id),
-  received_at  INTEGER NOT NULL,
-  method       TEXT NOT NULL,
-  target       TEXT NOT NULL,
-  route        TEXT NOT NULL CHECK (route IN ('cache_info', 'narinfo', 'unsupported')),
-  decision     TEXT NOT NULL CHECK (decision IN ('allow', 'deny')),
-  deny_reason  TEXT,
-  CHECK (
-    (decision = 'allow' AND deny_reason IS NULL)
-    OR (decision = 'deny' AND deny_reason IS NOT NULL AND deny_reason != '')
-  )
-);
-
-CREATE TABLE nix_cache_outcome (
-  request_id      TEXT PRIMARY KEY REFERENCES nix_cache_request(request_id),
-  completed_at    INTEGER NOT NULL,
-  http_status     INTEGER NOT NULL CHECK (http_status BETWEEN 100 AND 599),
-  upstream_url    TEXT,
-  upstream_status INTEGER CHECK (upstream_status BETWEEN 100 AND 599),
-  response_bytes  INTEGER NOT NULL CHECK (response_bytes >= 0),
-  error           TEXT CHECK (error IS NULL OR error != '')
-);
-
-CREATE TABLE claude_proxy_request (
-  request_id  TEXT PRIMARY KEY,
-  session_id  TEXT NOT NULL REFERENCES session(session_id),
-  received_at INTEGER NOT NULL,
-  method      TEXT NOT NULL CHECK (method != ''),
-  target      TEXT NOT NULL CHECK (target != ''),
-  route       TEXT NOT NULL CHECK (route IN ('messages', 'count_tokens', 'unsupported')),
-  decision    TEXT NOT NULL CHECK (decision IN ('allow', 'deny')),
-  deny_reason TEXT
-);
-
-CREATE TABLE claude_proxy_outcome (
-  request_id      TEXT PRIMARY KEY REFERENCES claude_proxy_request(request_id),
-  completed_at    INTEGER NOT NULL,
-  http_status     INTEGER NOT NULL CHECK (http_status BETWEEN 100 AND 599),
-  upstream_url    TEXT,
-  upstream_status INTEGER CHECK (upstream_status BETWEEN 100 AND 599),
-  response_bytes  INTEGER NOT NULL CHECK (response_bytes >= 0),
-  error           TEXT CHECK (error IS NULL OR error != '')
-);
-
-CREATE TABLE agent_run (
-  run_id                  TEXT PRIMARY KEY,
-  session_id              TEXT NOT NULL REFERENCES session(session_id),
-  requested_at            INTEGER NOT NULL,
-  agent_kind              TEXT NOT NULL CHECK (agent_kind IN ('claude', 'codex')),
-  prompt_bytes            INTEGER NOT NULL CHECK (prompt_bytes >= 0),
-  prompt_sha256           TEXT NOT NULL CHECK (length(prompt_sha256) = 64),
-  prompt_redacted_preview TEXT NOT NULL CHECK (prompt_redacted_preview != '')
-);
-
-CREATE TABLE agent_run_outcome (
-  run_id           TEXT PRIMARY KEY REFERENCES agent_run(run_id),
-  completed_at     INTEGER NOT NULL,
-  status           TEXT NOT NULL CHECK (status IN ('succeeded', 'failed')),
-  exit_code        INTEGER NOT NULL,
-  stdout_path      TEXT NOT NULL CHECK (stdout_path != ''),
-  stdout_bytes     INTEGER NOT NULL CHECK (stdout_bytes >= 0),
-  stdout_sha256    TEXT NOT NULL CHECK (length(stdout_sha256) = 64),
-  stdout_truncated INTEGER NOT NULL CHECK (stdout_truncated IN (0, 1)),
-  stderr_path      TEXT NOT NULL CHECK (stderr_path != ''),
-  stderr_bytes     INTEGER NOT NULL CHECK (stderr_bytes >= 0),
-  stderr_sha256    TEXT NOT NULL CHECK (length(stderr_sha256) = 64),
-  stderr_truncated INTEGER NOT NULL CHECK (stderr_truncated IN (0, 1))
-);
-```
-
-A few invariants worth knowing:
-
-- **Timestamps are unix milliseconds.** Use `datetime(ts/1000, 'unixepoch')`
-  in SQLite to render them.
-- **`request` commits *before* the mint is attempted.** A crash between
-  the request commit and the outcome commit leaves a `request` row with
-  no matching `grant_log` or `mint_failure`. That's the honest "in
-  flight at crash time" state, and it's what replay tools should
-  recognise.
-- **A request has at most one outcome.** Triggers enforce that a given
-  `request_id` appears in *either* `grant_log` *or* `mint_failure`,
-  never both.
+- **Times are milliseconds since the Unix epoch.** Use
+  `datetime(ts/1000, 'unixepoch')` in SQLite to display one.
+- **Check the decision first.** A denial needs no token. For an allowed
+  request the broker saves the request before asking GitHub for a token.
+  If you find neither a grant nor a mint failure, the operation may still
+  be running or the broker may have stopped before recording the result.
+- **A credential request has at most one outcome.** The `mint_outcome`
+  view shows `granted`, `failed` or `denied`. For example, policy can
+  allow a write but GitHub can refuse the token. In that case the
+  decision is `grant` and the outcome is `failed`.
 - **Nix cache requests use their own request/outcome pair.**
   `nix_cache_request` commits before the broker contacts the upstream
   binary cache. `nix_cache_outcome` records the broker HTTP status,
@@ -158,15 +63,14 @@ A few invariants worth knowing:
   artifacts owned by the runtime. For truncated VM uploads, the broker records
   the retained artifact's byte count and SHA-256 rather than trusting an
   unverified guest-reported full-stream count/hash.
-- **Agent run outcome can arrive after session close.** Starting an agent run
-  requires an open session, but recording the terminal outcome is allowed after
-  advisory close so teardown can still capture failure state.
+- **An outcome can arrive after the session closes.** For example, the
+  broker can still record how an agent exited while its VM was shutting
+  down. Closing the session prevents new credential requests and keeps
+  all earlier records.
 - **The token itself is never stored.** Only the metadata that proves
   it was issued — the `jti` (a UUID the broker generates), the
   `github_app_id`, `scope_json`, and timestamps. Older rows written
   before schema version 5 may have `github_app_id = NULL`.
-- **Closing a session is advisory.** Audit rows outlive their session;
-  forgetting to call `writ close-session` does not lose anything.
 
 ## Useful queries
 
@@ -183,9 +87,10 @@ sqlite3 "${XDG_DATA_HOME:-$HOME/.local/share}/writ/audit/audit.db"
 ```sql
 SELECT
   datetime(received_at/1000, 'unixepoch') AS at,
-  json_extract(request_json,  '$.GitHub') AS request,
-  json_extract(decision_json, '$.type')   AS decision
-FROM request
+  json_extract(request_json, '$.request') AS action,
+  json_extract(decision_json, '$.result') AS decision,
+  mint_outcome.kind AS outcome
+FROM request LEFT JOIN mint_outcome USING (request_id)
 WHERE session_id = '00000000-0000-0000-0000-...'
 ORDER BY received_at;
 ```
@@ -215,12 +120,12 @@ SELECT
   json_extract(decision_json, '$.reason') AS reason,
   request_json
 FROM request
-WHERE json_extract(decision_json, '$.type') = 'deny'
+WHERE json_extract(decision_json, '$.result') = 'deny'
 ORDER BY received_at DESC
 LIMIT 20;
 ```
 
-### Mint failures (talked to GitHub, didn't get a token)
+### Allowed requests that failed to produce a token
 
 ```sql
 SELECT
@@ -232,8 +137,8 @@ ORDER BY failed_at DESC
 LIMIT 10;
 ```
 
-The `failure_json` includes GitHub's response body when the mint failed
-because of an HTTP error.
+Read the `error` field in `failure_json` to see why the broker
+couldn't issue the token.
 
 ### VM Nix cache activity
 
@@ -280,17 +185,20 @@ WHERE r.session_id = '00000000-0000-0000-0000-...'
 ORDER BY r.requested_at DESC;
 ```
 
-### Requests in flight at crash time
+### Requests with no recorded outcome
 
 ```sql
 SELECT request_id, session_id, received_at
 FROM request
-WHERE NOT EXISTS (SELECT 1 FROM grant_log    WHERE request_id = request.request_id)
-  AND NOT EXISTS (SELECT 1 FROM mint_failure WHERE request_id = request.request_id);
+WHERE NOT EXISTS (
+  SELECT 1 FROM mint_outcome
+  WHERE mint_outcome.request_id = request.request_id
+);
 ```
 
-If this returns rows during normal operation, look at the daemon log
-to see if it crashed. Empty during steady state.
+A request may still be running. If an older request has no outcome,
+check whether the daemon stopped before it could write one. The view
+includes denials, so an ordinary policy denial won't appear here.
 
 For brokered Nix cache requests, use the matching query:
 
@@ -328,21 +236,20 @@ ORDER BY opened_at DESC;
 
 ## Schema versioning
 
-The DB carries a `PRAGMA user_version` set by the daemon's migration
-framework. Each migration commits its DDL and version bump in a single
-transaction, so a process killed mid-migration resumes cleanly the next
-time `writd` opens the DB.
-
-A DB at a higher schema version than this binary understands is
-**refused** (the daemon won't open it) rather than opened with columns
-the binary doesn't know about. That's deliberate: the failure mode of a
-silently-down-rev binary writing rows that lie about their content is
-much worse than the failure mode of a clean refusal. Upgrade the binary
-or move the old DB aside.
+Run `PRAGMA user_version` to see the database's schema version.
+The daemon updates the schema and version together in one transaction
+per migration. After an interruption it resumes at the last committed
+version. If a newer daemon has already upgraded the database beyond
+what this binary understands, use a compatible version of `writd`.
 
 ## Backups
 
-The audit DB is a regular SQLite file. `cp` while the daemon is idle
-works; for a hot copy use `sqlite3 audit.db ".backup target.db"`. There
-is nothing else to back up — secrets live in the secret store
-(file or keyring), not in this DB.
+Use SQLite's backup command to copy the database while the daemon runs.
+
+```sh
+sqlite3 "${XDG_DATA_HOME:-$HOME/.local/share}/writ/audit/audit.db" ".backup target.db"
+```
+
+The backup includes the recorded paths and hashes of agent output.
+Keep the stream files separately if you need the contents. The GitHub
+App private keys also live separately in the configured secret store.

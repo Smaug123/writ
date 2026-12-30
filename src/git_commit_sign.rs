@@ -1,58 +1,16 @@
-//! App-identity SSH signatures over GitHub-bound Git commits.
+//! Sign a Git commit before sending it to GitHub.
 //!
-//! GitHub's `POST /repos/{owner}/{repo}/git/commits` accepts an
-//! optional `signature` field — a detached PGP or SSH-format
-//! signature over the canonical commit object GitHub itself will
-//! assemble from the other fields in the request. If the signature
-//! matches GitHub's canonicalisation, the resulting commit publishes
-//! with `verification.verified == true`; otherwise GitHub still
-//! creates the commit but flags it as unverified.
-//!
-//! This module owns the two pieces needed to produce such a
-//! signature for the staged-push promotion path:
-//!
-//! 1. [`canonical_commit_bytes`] — serialise the commit's structural
-//!    fields into the byte sequence Git itself would store, in the
-//!    exact form `git cat-file -p <commit>` round-trips. Crucially
-//!    the timestamp is rendered as `<unix_seconds> <±HHMM>` (the
-//!    format Git uses internally), *not* the RFC 3339 form
-//!    [`crate::github_git_db::CommitIdentity`] uses on the wire to
-//!    GitHub. GitHub converts the wire-side RFC 3339 back to the
-//!    `<unix> <±HHMM>` form when assembling the commit, so signing
-//!    over our reproduced bytes matches their assembly bit-for-bit.
-//!
-//! 2. [`crate::signing::WritSigningKey::sign_commit`] — produce an
-//!    SSHSIG-armored detached signature over those bytes, namespaced
-//!    [`crate::signing::GIT_SSHSIG_NAMESPACE`] so the standard
-//!    `ssh-keygen -Y verify` workflow recognises it as a Git commit
-//!    signature (and so it cannot be replayed against writ's own
-//!    run-agent namespace, or vice versa).
-//!
-//! The two are composed by [`sign_commit_for_github`] for the
-//! single-call-site walker integration.
-//!
-//! Canonicalisation is deterministic on a fixed-precision input —
-//! the seconds-precision RFC 3339 timestamp `CommitIdentity::new`
-//! truncates to means the only way [`canonical_commit_bytes`] can
-//! fail is if the stored RFC 3339 string cannot be re-parsed. That
-//! never happens in practice because the same crate produced both
-//! the format and the parse, but the round-trip surface is honest
-//! about it.
+//! Use [`sign_commit_for_github`] to fill the `signature` field of a create-commit
+//! request. Supply the same tree, parents, identities and message to both the
+//! signer and GitHub.
 
 use crate::core::SshSignature;
 use crate::github_git_db::CommitIdentity;
 use crate::signing::{WritSigningKey, WritSigningKeyError};
 use crate::vm_git::GitObjectId;
 
-/// Input bundle for canonicalising and signing a single commit.
-///
-/// Mirrors the fields GitHub's `create_commit` API takes (tree,
-/// parents, author, committer, message) so that a single
-/// `CommitSigningInput` describes both "what to sign" and "what to
-/// send" — there is no opportunity for the two to drift.
-///
-/// `parents` is rendered in the order given, matching Git's left-
-/// first parent convention for merges.
+/// The unsigned commit fields. Give parents in Git order, with the first parent of
+/// a merge first.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CommitSigningInput<'a> {
     pub tree: &'a GitObjectId,
@@ -62,34 +20,9 @@ pub struct CommitSigningInput<'a> {
     pub message: &'a str,
 }
 
-/// Serialise `input` into the canonical Git commit object bytes.
-///
-/// Output shape, byte-exact:
-///
-/// ```text
-/// tree <40-hex>\n
-/// parent <40-hex>\n           (one line per parent, in `parents` order)
-/// ...
-/// author <name> <<email>> <unix_ts> <±HHMM>\n
-/// committer <name> <<email>> <unix_ts> <±HHMM>\n
-/// \n
-/// <message bytes verbatim>
-/// ```
-///
-/// No gpgsig header is emitted: the result is the *unsigned*
-/// canonical form, the bytes the signature will sign. Verifiers
-/// produce the same bytes the same way (the canonical form is what
-/// `commit <len>\0<bytes>` hashes to, so any tool that round-trips
-/// a commit through Git's object database must agree on this
-/// serialisation).
-///
-/// The timestamp conversion goes RFC 3339 → `OffsetDateTime` →
-/// `(unix_timestamp, ±HHMM)`. Sub-minute offsets are not
-/// representable in the Git on-wire form and are rounded by
-/// `time::UtcOffset::whole_minutes`; in practice
-/// `CommitIdentity::new` only stores minute-precision offsets
-/// (RFC 3339 forbids finer precision) so the rounding never
-/// triggers.
+/// Encode the unsigned commit body, without a Git object header or signature. The
+/// result preserves parent order and includes the exact message bytes, including
+/// any trailing newline.
 pub fn canonical_commit_bytes(
     input: &CommitSigningInput<'_>,
 ) -> Result<Vec<u8>, CanonicalCommitError> {
@@ -102,6 +35,8 @@ pub fn canonical_commit_bytes(
         out.extend_from_slice(parent.as_str().as_bytes());
         out.push(b'\n');
     }
+    // GitHub receives RFC 3339 dates, but the signed Git body uses Unix
+    // seconds and a numeric offset such as +0100 for each identity.
     write_identity_line(&mut out, b"author", input.author)?;
     write_identity_line(&mut out, b"committer", input.committer)?;
     out.push(b'\n');
@@ -109,11 +44,8 @@ pub fn canonical_commit_bytes(
     Ok(out)
 }
 
-/// Sign `input` for GitHub: canonicalise, then sign with `key`.
-///
-/// Convenience over [`canonical_commit_bytes`] +
-/// [`WritSigningKey::sign_commit`]; threading the two through the
-/// walker call site is one less moving part.
+/// Sign the unsigned Git commit body and return a detached SSH signature for
+/// GitHub.
 pub fn sign_commit_for_github(
     key: &WritSigningKey,
     input: &CommitSigningInput<'_>,

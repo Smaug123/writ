@@ -3,10 +3,8 @@ use std::sync::Mutex;
 
 use crate::secret::{SecretError, SecretKey, SecretStore};
 
-/// Process-local [`SecretStore`]: an unordered map under a mutex, no I/O, no
-/// persistence. Enough for any test whose only need is to satisfy a
-/// non-empty-registry invariant or to hand a signing key to the code under
-/// test.
+/// A [`SecretStore`] that keeps test values in memory for the lifetime of the
+/// store.
 #[derive(Default)]
 pub struct InMemorySecretStore(Mutex<HashMap<String, String>>);
 

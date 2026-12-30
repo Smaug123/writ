@@ -1,7 +1,5 @@
-//! Fixed sample values for tests that need *a* repository, object id, branch
-//! or identity and do not care which. Every value here is the one most test
-//! modules had already chosen; a test that asserts on a different literal
-//! keeps its own.
+//! Fixed repositories, branches, commit IDs and identities for tests. Use these
+//! when the particular value does not affect the result.
 
 use time::macros::datetime;
 

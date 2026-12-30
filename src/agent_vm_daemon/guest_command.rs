@@ -1,10 +1,7 @@
-//! What the authority-bearing guest executes, and the `sh -c` wrappers
-//! that prepend the nix-cache/netrc setup (and, for workspace runs, the
-//! `writ-vm workspace init` bootstrap) around the caller's command.
-//!
-//! These are pure functions over the request facts plus the two embedded
-//! guest shell scripts; the parent daemon calls them while assembling a
-//! session plan.
+//! Build the shell script that runs before an agent command. It configures
+//! Nix, checks network isolation and, for workspace runs, calls `writ-vm
+//! workspace init`. The session’s IPv6 profile determines how the script
+//! reports success or failure to the daemon.
 
 use std::path::PathBuf;
 
@@ -70,38 +67,15 @@ printf 'machine %s login %s password %s\n' \
 {
 "#;
 
-/// The remainder of the nix.conf block, after the `experimental-features`
-/// line through the closing redirect.
-///
-/// `build-users-group =` is pinned empty deliberately. The guest runs Nix as
-/// root in a single-user, root-owned store with no `nixbld` build-users group,
-/// but Nix defaults `build-users-group` to `nixbld` whenever euid is 0. Any
-/// *local* build (which the `nix develop` warm now permits under
-/// `max-jobs = 1`, and which the agent's own later Nix commands run at the
-/// default non-zero `max-jobs`) would otherwise fail with "the group 'nixbld'
-/// ... does not exist". Empty means "build as the calling user", i.e. root.
-///
-/// Running those builds as root — with no Nix build sandbox and the broker
-/// token sitting in the netrc this same prologue just wrote — is acceptable
-/// under writ's trust model: the broker, not anything inside the guest, is the
-/// trust boundary (the guest VM is untrusted-by-design). The same untrusted,
-/// repo-controlled code reaches that token by other means in the same VM
-/// regardless of this setting, so it grants no escalation:
-///   * the warm's own `nix develop --command true` sources the devShell
-///     `shellHook` (arbitrary repo code) as root even at `max-jobs = 0`, with
-///     this netrc already present (a strict pre-warm warm realises via
-///     `print-dev-env` and runs no hook, but the agent's `nix develop`
-///     wrapper sources it moments later regardless);
-///   * the agent runs inside the same `nix develop` wrapper as root, holds the
-///     broker token in its environment, and can trigger its own builds at the
-///     default non-zero `max-jobs`, all reading the same persistent netrc.
-///
-/// `max-jobs = 1` only moves a malicious devShell build slightly earlier (warm
-/// vs. the agent's own devShell entry); the root/token/netrc access is
-/// identical either way. Sandboxing only the warm build would close no door the
-/// agent leaves wide open. Genuinely keeping the token away from root would
-/// need a different credential design (scoped, short-lived, never materialised
-/// in a root-readable file) — a separate, larger change.
+// The guest image has a single-user Nix store and no `nixbld` group. When Nix
+// runs as root it would otherwise try to build as a member of that group and
+// fail. An empty `build-users-group` tells Nix to build as the caller.
+//
+// Treat the whole guest as untrusted. In a root session the agent and its
+// development shell hooks can already read the broker token from `netrc`.
+// Limiting local builds while preparing the shell would leave that access
+// intact. The broker must enforce the session’s permissions for every
+// request.
 const GUEST_NIX_PROLOGUE_NIXCONF_REST: &str = r#"  printf 'netrc-file = %s\n' "$WRIT_NIX_NETRC"
   printf 'access-tokens =\n'
   printf 'build-users-group =\n'
@@ -141,31 +115,20 @@ shift 3
 
 "#;
 
-/// The broker-ready wait, for the profiles that need one.
-///
-/// The sentinel-file profiles learn the broker is up by the daemon touching
-/// this path over `container exec`. The locked profile has no such moment:
-/// being released *is* the signal, because the daemon does not send `USR1`
-/// until its broker is listening. A locked script including this wait would
-/// block forever on a file nothing creates.
+// The daemon writes this file with `container exec` when the broker is ready.
+// Omit the wait in locked guests. The daemon signals them with `USR1` and
+// never writes the file.
 const GUEST_BROKER_READY_WAIT: &str = r#"
 while [ ! -f /run/writ-agent-vm/broker-ready ]; do
   sleep 0.2
 done
 "#;
 
-/// Shared by every guest script: the egress-isolation gate, routing a failure
-/// to whichever bootstrap outcome channel the profile uses. Runs in the
-/// trusted window — before any repo/agent/guest command — so on failure no
-/// workload starts.
-///
-/// Adversarially confirm the no-egress invariant: the guest must reach the
-/// broker (positive control — proves the probe itself works, so a failed
-/// external probe means isolation, not a broken probe) and must NOT reach the
-/// public internet (negative control). Any external TCP connect that SUCCEEDS,
-/// any global-scope IPv6 address (a SLAAC'd ULA from a host RA included; see
-/// #218), or an unreachable broker aborts. Pure bash /dev/tcp + coreutils
-/// timeout + iproute2; raw IPs, so it probes L3/L4 egress without DNS.
+// Before running any repository code, require a working connection to the
+// broker and reject any successful connection to a public address. A guest
+// with a broken network would fail both probes. Using IP addresses keeps DNS
+// out of the check. IPv4-only guests must also have no global-scope IPv6
+// address.
 const GUEST_EGRESS_GATE: &str = r#"
 egress_gate() {
   _auth="${WRIT_NIX_CACHE_URL#*://}"
@@ -360,35 +323,18 @@ pub(super) fn nix_conf_prologue_script_for_test() -> String {
     script
 }
 
-/// Assemble a guest setup script from the shared nix prologue, the egress gate
-/// (shared by both scripts), and the per-script `tail`. See [`nix_setup_script`]
-/// and [`workspace_bootstrap_script`].
-/// How a guest script reports its bootstrap outcome.
-///
-/// The two are the same information down two channels with different
-/// standing, and the scripts differ in nothing else. The legacy one writes
-/// sentinel files that the daemon polls with `container exec`; the locked one
-/// prints one bounded record per outcome to PID 1's stdout, because layer 2
-/// forbids the host creating a process inside a locked guest once untrusted
-/// code has started.
-///
-/// Substituted into the shared script fragments rather than duplicating them,
-/// so [`BootstrapSignals::SentinelFiles`] reproduces today's scripts byte for
-/// byte.
+/// How the guest tells the daemon whether setup succeeded.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(super) enum BootstrapSignals {
+    /// Write files that the daemon checks with `container exec`.
     SentinelFiles,
+    /// Write a bounded record to the guest log. The host must never start a
+    /// process in a locked guest once repository code is running.
     LogRecords,
 }
 
 impl BootstrapSignals {
-    /// Which channel a session under `mode` reports its bootstrap outcome on.
-    ///
-    /// The locked profile's is the log, because reading a sentinel file means
-    /// a `container exec` into a guest that is running repository-controlled
-    /// code by then, which is the move layer 2 exists to avoid. Every other
-    /// mode keeps the files: there is nothing wrong with them where the host
-    /// may still exec.
+    /// Choose the reporting method allowed by this session’s profile.
     pub(super) fn for_mode(mode: Ipv6IsolationMode) -> Self {
         match mode {
             Ipv6IsolationMode::DualStackRequired | Ipv6IsolationMode::Ipv4OnlyNoGuestIpv6 => {
@@ -398,9 +344,9 @@ impl BootstrapSignals {
         }
     }
 
-    /// How this profile learns the broker is up, before the gate's positive
-    /// control depends on it. Empty for the log records: the release is that
-    /// signal, and there is no file to wait for.
+    /// Wait for the broker before testing connectivity. Locked guests can
+    /// skip this wait because the daemon only releases them once the broker
+    /// is ready.
     pub(super) fn broker_ready_wait(self) -> &'static str {
         match self {
             Self::SentinelFiles => GUEST_BROKER_READY_WAIT,
@@ -479,15 +425,9 @@ fn build_guest_nix_setup_script(
     script
 }
 
-/// The non-workspace guest setup script under the sentinel-file signalling
-/// every mode but the locked one uses: configure the nix cache, run the
-/// egress gate, then `exec` the wrapped guest command. Does not enable flakes.
-/// Creates the `/run/writ-agent-vm` runtime dir the gate and the broker-ready
-/// signal need.
-///
-/// Production goes through [`wrap_guest_command`], which picks the signalling
-/// from the session's mode; this names one of the two so a test can speak
-/// about it.
+/// The setup script for a guest without a workspace, using files to report
+/// success or failure. It configures the Nix cache without flakes, checks
+/// network isolation and runs the requested command.
 #[cfg(test)]
 pub(super) fn nix_setup_script() -> String {
     nix_setup_script_with_signals(BootstrapSignals::SentinelFiles)
@@ -503,10 +443,9 @@ pub(super) fn nix_setup_script_with_signals(signals: BootstrapSignals) -> String
     )
 }
 
-/// The workspace guest setup script under sentinel-file signalling: the
-/// shared nix prologue (with flakes and the `/run/writ-agent-vm` runtime dir),
-/// the egress gate, the workspace init, then the agent run. See
-/// [`nix_setup_script`] on why this is test-only.
+/// The setup script for a workspace, using files to report success or
+/// failure. It enables flakes, checks network isolation and prepares the
+/// workspace before starting the agent.
 #[cfg(test)]
 pub(super) fn workspace_bootstrap_script() -> String {
     workspace_bootstrap_script_with_signals(BootstrapSignals::SentinelFiles)
@@ -522,11 +461,9 @@ pub(super) fn workspace_bootstrap_script_with_signals(signals: BootstrapSignals)
     )
 }
 
-/// Wrap a guest command in the setup script its session's mode calls for.
-///
-/// The mode decides the signalling scheme rather than the caller choosing
-/// one, so a locked session cannot be started with scripts that write
-/// sentinel files the host will never come back to read.
+/// Wrap the command in the session’s setup script. Select the reporting
+/// method from `mode` so the guest and daemon agree where to look for the
+/// result.
 pub(super) fn wrap_guest_command(
     mode: Ipv6IsolationMode,
     workspace: Option<&AgentVmWorkspaceBootstrap>,

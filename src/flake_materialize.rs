@@ -1,19 +1,9 @@
-//! Materialise a standalone working tree of a flake from a retained bare mirror.
+//! Check a flake out of the broker's bare Git mirror so Nix can read it.
 //!
-//! Flake-input provisioning runs `nix flake archive` against a *directory*
-//! containing the repo's `flake.nix` and committed `flake.lock`. The broker
-//! retains each clone as a bare mirror (see [`crate::vm_git_mirror_cache`]), so
-//! to provision we check the relevant commit out of that mirror into a
-//! throwaway working tree.
-//!
-//! The tree is produced with a **local clone** (`git clone --local`), not a
-//! linked `git worktree`. A linked worktree's `.git` points back into the
-//! mirror's object store, so `nix flake archive` (which opens the directory as
-//! a Git repo) would break if the mirror were evicted mid-provision. A local
-//! clone instead hardlinks the object store (or copies it, cross-filesystem)
-//! into a self-contained repository, so the materialised tree is independent of
-//! the mirror's lifetime — dissolving the eviction-vs-reader hazard a bare path
-//! handout (or a linked worktree) would have had, without needing a pin.
+//! A bare mirror stores commits but has no working directory.
+//! [`materialize_flake_tree`] creates a temporary checkout at the requested
+//! commit. Once it returns, the broker can evict the mirror even while Nix is
+//! reading the checkout.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -22,6 +12,8 @@ use std::time::Duration;
 use crate::clean_git::{CleanGitInvocation, clean_git_config_env, run_clean_git};
 use crate::vm_git_mirror_cache::GitCommitSha;
 
+/// Why Git could not check out the requested commit or the broker could not
+/// prepare its directory.
 #[derive(Debug, thiserror::Error)]
 pub enum MaterializeError {
     #[error("{which} path must be absolute: {path:?}")]
@@ -37,19 +29,15 @@ pub enum MaterializeError {
     Checkout { rev: String, message: String },
 }
 
-/// A standalone checkout of a flake, cloned from the bare mirror it came from.
-/// Dropping it removes the checked-out repository (best-effort), so a provision
-/// that returns early or panics still cleans up. Because it is a full local
-/// clone, it has no back-reference into the mirror and stays usable even if the
-/// mirror is removed.
+/// A temporary checkout independent of the original mirror. Keep it alive while
+/// Nix uses the directory. Dropping it attempts to remove the checkout.
 #[derive(Debug)]
 pub struct MaterializedFlake {
     path: PathBuf,
 }
 
 impl MaterializedFlake {
-    /// The directory holding the checked-out flake (its `flake.nix` /
-    /// `flake.lock`), ready to hand to `nix flake archive`.
+    /// The repository root to pass to `nix flake archive`.
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -64,11 +52,10 @@ impl Drop for MaterializedFlake {
     }
 }
 
-/// Clone `rev` out of the bare mirror at `mirror_dir` into a fresh standalone
-/// repository under `scratch_root`, returning a guard that removes it when
-/// dropped. The destination directory is allocated internally (so it always
-/// lives under `scratch_root`); `scratch_root` is created owner-only because
-/// the checkout holds possibly-private repository content.
+/// Check out `rev` from the bare mirror in `mirror_dir` under `scratch_root`.
+/// Supply absolute paths for both directories and keep the mirror available until
+/// this call returns. The broker creates a private scratch directory because the
+/// checkout may contain private files.
 pub async fn materialize_flake_tree(
     git_program: &Path,
     mirror_dir: &Path,
@@ -76,11 +63,8 @@ pub async fn materialize_flake_tree(
     scratch_root: &Path,
     timeout: Duration,
 ) -> Result<MaterializedFlake, MaterializeError> {
-    // `run_clean_git` runs git from a fixed root cwd, so every path in the argv
-    // must be absolute or it would resolve differently from the Rust-side
-    // create/chmod/remove (leaking a private checkout, or removing the wrong
-    // directory on drop). The broker always passes absolute paths; fail loud
-    // otherwise.
+    // Git runs from the filesystem root. A relative path could make Git write to
+    // one directory and the cleanup code remove another.
     for (which, path) in [("mirror_dir", mirror_dir), ("scratch_root", scratch_root)] {
         if !path.is_absolute() {
             return Err(MaterializeError::RelativePath {
@@ -98,10 +82,9 @@ pub async fn materialize_flake_tree(
     // Allocate the destination ourselves so it cannot escape `scratch_root`.
     let dest = scratch_root.join(format!("flake-{}", uuid::Uuid::new_v4().simple()));
 
-    // A `--local` clone hardlinks (or, cross-filesystem, copies) the mirror's
-    // object store into a self-contained repo. `--no-checkout` skips the
-    // default-branch checkout; the explicit detached checkout below puts the
-    // requested commit's tree on disk.
+    // A linked worktree still needs the mirror's object store. A local clone
+    // hardlinks or copies the objects, so Nix can keep reading after the broker
+    // evicts the mirror. Check out only the requested commit.
     let clone = CleanGitInvocation::new(
         git_program.to_path_buf(),
         vec![

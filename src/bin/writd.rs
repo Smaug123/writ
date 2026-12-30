@@ -1,8 +1,6 @@
-//! `writd` — the writ broker daemon.
-//!
-//! Loads config, opens the audit log and secret store, then listens on
-//! a Unix socket. Exits on fatal errors only; individual connection
-//! errors are logged and do not bring down the server.
+//! Run the local broker. The daemon loads its configuration, opens the audit log
+//! and secret store, then listens on a Unix socket. A failed connection is logged
+//! and other clients can keep using the daemon.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -55,10 +53,8 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Serve a single agent-VM HTTP session on a fixed port (the
-    /// `broker_placement = vm` arm). The host launcher owns the audit session
-    /// and supplies the session spec and bearer token out-of-band; see
-    /// `docs/vmnet-accept-bug-and-broker-vm-plan.md`.
+    /// Serve one agent VM on a fixed port when its broker runs in a separate VM.
+    /// The host supplies the session description and bearer token.
     Broker {
         /// Path to the JSON daemon config file (secret store must be `file`).
         #[arg(long, short = 'c')]
@@ -80,12 +76,8 @@ async fn main() -> std::process::ExitCode {
     match run().await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(err) => {
-            // Print via `Display`, not the `main() -> Result` default (`{err:?}`):
-            // Debug-formatting a boxed `String` escapes quotes and newlines, which
-            // would mangle multi-line actionable messages — notably the audit-DB
-            // migration recovery command. Return an exit *code* (rather than
-            // `process::exit`) so `#[tokio::main]` drops the runtime and runs
-            // spawned tasks' destructors (process-group / temp-file guards).
+            // Display preserves line breaks in recovery instructions. Returning
+            // lets Tokio drop the runtime and run cleanup guards for tasks.
             eprintln!("Error: {err}");
             std::process::ExitCode::FAILURE
         }

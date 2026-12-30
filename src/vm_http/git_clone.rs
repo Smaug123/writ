@@ -1,7 +1,6 @@
-//! Git clone: serves the per-session VM-facing `POST /v1/git/clone` endpoint
-//! by minting a short-lived GitHub installation token, running `git clone`
-//! followed by `git bundle create`, and returning the bundle bytes to the
-//! guest.
+//! Return a Git bundle in response to `POST /v1/git/clone`. The broker uses a
+//! short-lived GitHub installation token to clone the repository. The guest
+//! receives the bundle and never needs the token.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -30,11 +29,15 @@ use crate::vm_git_mirror_cache::{
 
 use super::{VmHttpRequest, VmHttpResponse, VmHttpSession, VmHttpStatus};
 
+/// Handles guest clone requests using the broker's permissions and Git
+/// configuration.
 pub struct VmHttpGitCloneService<S: SecretStore> {
     broker_state: Arc<BrokerState<S>>,
     config: VmHttpGitCloneConfig,
 }
 
+/// Which Git executable, credentials and resource limits to use when creating a
+/// bundle for a guest.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VmHttpGitCloneConfig {
     git_program: PathBuf,
@@ -55,6 +58,7 @@ pub struct VmHttpGitCloneConfig {
 }
 
 impl<S: SecretStore> VmHttpGitCloneService<S> {
+    /// Serve clone requests using this broker's session state.
     pub fn new(broker_state: Arc<BrokerState<S>>, config: VmHttpGitCloneConfig) -> Self {
         Self {
             broker_state,
@@ -73,6 +77,8 @@ impl<S: SecretStore> Clone for VmHttpGitCloneService<S> {
 }
 
 impl VmHttpGitCloneConfig {
+    /// Configure cloning from GitHub. Supply a Git executable, an absolute
+    /// working directory and nonzero time and bundle size limits.
     pub fn new(
         git_program: impl Into<PathBuf>,
         credential: GitCredentialBoundary,
@@ -90,6 +96,7 @@ impl VmHttpGitCloneConfig {
         )
     }
 
+    /// As [`Self::new`], with an explicit server URL for Git clones.
     pub fn new_with_clone_base_url(
         git_program: impl Into<PathBuf>,
         clone_base_url: GitCloneBaseUrl,
@@ -120,47 +127,46 @@ impl VmHttpGitCloneConfig {
         })
     }
 
-    /// Attach the `(repo, rev)` mirror cache that retains each clone's bare
-    /// mirror. `None` (the default) discards the mirror as before.
+    /// Keep bare mirrors by repository and commit so the broker can use them to
+    /// fetch flake inputs later. By default it discards the mirrors.
     pub fn with_mirror_cache(mut self, mirror_cache: Option<MirrorCache>) -> Self {
         self.mirror_cache = mirror_cache;
         self
     }
 
-    /// Bound the retained mirror cache: after each retain, an eviction pass
-    /// holds it under `bounds`. Only has effect alongside [`Self::with_mirror_cache`].
+    /// Try to bring the cache within these limits after retaining a mirror.
+    /// Entries in use can keep it over budget. Requires
+    /// [`Self::with_mirror_cache`] to have an effect.
     pub fn with_mirror_gc_bounds(mut self, bounds: Option<MirrorCacheBounds>) -> Self {
         self.mirror_gc_bounds = bounds;
         self
     }
 
+    /// Where the broker retains mirrors, if enabled.
     pub fn mirror_cache(&self) -> Option<&MirrorCache> {
         self.mirror_cache.as_ref()
     }
 
+    /// Limits used when evicting unused mirrors.
     pub fn mirror_gc_bounds(&self) -> Option<MirrorCacheBounds> {
         self.mirror_gc_bounds
     }
 
+    /// Root directory for temporary clones and bundles.
     pub fn work_root(&self) -> &Path {
         &self.work_root
     }
 
-    /// Derive the broker-side `PromoteRuntimeConfig` from the same
-    /// validated clone-side values. The two configs share `git_program`,
-    /// `clone_base_url`, `credential`, `work_root`, and the per-step
-    /// timeout; `max_bundle_bytes` is clone-specific and is dropped.
-    /// Infallible because `VmHttpGitCloneConfig::new_with_clone_base_url`
-    /// already enforces every invariant `PromoteRuntimeConfig::new`
-    /// checks for.
+    /// Reuse the Git executable, server, credentials, working directory and
+    /// timeout when approving a push. The bundle size limit applies only to
+    /// clones.
     ///
-    /// `timeout` becomes the promote config's *step* timeout only. It
-    /// is sized for a `git fetch` over the network (`clone_timeout_secs`,
-    /// default 300 s), which is the wrong order of magnitude for a pipe
-    /// read from a local `git cat-file --batch` child — so that deadline
-    /// stays at [`crate::git_push_promote::DEFAULT_CAT_FILE_TIMEOUT`]
-    /// rather than being inherited here.
+    /// The timeout applies to individual Git commands. Reads from a local `git
+    /// cat-file` process keep the shorter
+    /// [`crate::git_push_promote::DEFAULT_CAT_FILE_TIMEOUT`].
     pub fn to_promote_runtime_config(&self) -> crate::git_push_promote::PromoteRuntimeConfig {
+        // A network fetch can take minutes. A stalled pipe to a local child
+        // should not keep an approval waiting that long.
         crate::git_push_promote::PromoteRuntimeConfig::new(
             self.git_program.clone(),
             self.clone_base_url.clone(),
@@ -191,10 +197,12 @@ impl VmHttpGitCloneConfig {
     }
 }
 
+/// Does this target name the clone endpoint?
 pub(super) fn is_git_clone_target(target: &str) -> bool {
     target == VM_GIT_CLONE_PATH
 }
 
+/// Handle a clone request for an authenticated guest.
 pub(super) async fn route_git_clone_request<S: SecretStore + Send + Sync>(
     session: &VmHttpSession,
     request: &VmHttpRequest,
@@ -322,13 +330,9 @@ fn git_clone_token_from_capability_outcome(
     }
 }
 
-/// Retain a freshly-cloned bare mirror in the `(repo, rev)` cache, best-effort,
-/// then run a bounded eviction pass so the cache cannot grow without limit.
-/// Resolves the commit the requested ref points to, then moves the mirror into
-/// the cache under that key. Any failure (rev resolution or the move) is logged
-/// and swallowed: retention is an optimisation for later provisioning, never a
-/// precondition for returning the bundle. Eviction skips entries an in-flight
-/// provision has pinned (via `pins`), so it never deletes a mirror mid-clone.
+/// Retain the mirror under the commit that the requested ref resolved to. A cache
+/// failure is logged and leaves the bundle available to the guest. Eviction skips
+/// mirrors pinned by an active checkout.
 async fn retain_clone_mirror(
     plan: &GitCloneBundlePlan,
     cache: &MirrorCache,
@@ -584,15 +588,9 @@ mod tests {
         }
     }
 
-    /// The clone timeout is a *network* budget — `clone_timeout_secs`
-    /// defaults to 300 s because a `git fetch` of a large repository
-    /// legitimately takes minutes. Promote inherits it as the ceiling on
-    /// its own one-shot `git` invocations, which is right, but it must
-    /// not reach the `git cat-file --batch` deadlines: those bound a
-    /// pipe round-trip to an already-running child reading a local
-    /// object DB, where 300 s is not caution but five minutes of an
-    /// approve parked on a wedged read, attempt row and operator
-    /// approval still live.
+    /// Fetching a large repository can take minutes. A local `git cat-file` read
+    /// must keep its own shorter deadline so a stalled child cannot hold up
+    /// approval for the entire network timeout.
     #[test]
     fn the_network_sized_clone_timeout_is_not_inherited_as_the_cat_file_deadline() {
         let clone_timeout =
@@ -926,18 +924,8 @@ mod tests {
             .assert_effect_audit_pairs_complete("request", "mint_outcome", "request_id");
     }
 
-    /// **A clone's audit *is* the host mint's `(request, mint_outcome)` pair.**
-    ///
-    /// `POST /v1/git/clone` performs a real credential-using effect but has no
-    /// audit table of its own — its authority is the installation token the
-    /// host mints for it, so the mint's pair is the whole record. For as long
-    /// as a policy denial had no outcome row, that pair could not be stated as
-    /// an `EffectAuditTable` at all, and the route sat in `PlainRoute`
-    /// (nominally "records nothing") with a comment explaining that it did in
-    /// fact record something, elsewhere.
-    ///
-    /// This pins the replacement end to end: drive the granted path, and the
-    /// same one-pair query every other capability answers to comes back clean.
+    /// A clone uses a GitHub installation token. Its audit record is the request
+    /// and outcome for issuing that token.
     #[tokio::test]
     async fn a_granted_clone_records_the_mints_pair() {
         let github = MockServer::start().await;

@@ -1,9 +1,9 @@
-//! Host-side Git bundle planning and execution for VM clone requests.
+//! Build a Git bundle on the host for a guest clone request.
 //!
-//! The guest-visible request/response shapes live in [`crate::vm_git`]. This
-//! module starts from those parsed wire types and describes or executes the
-//! host commands needed to produce a private Git bundle. It does not mint
-//! credentials.
+//! Choose the upstream repository and credentials on the host, then pass a
+//! [`GitCloneBundlePlan`] and a token to [`run_git_clone_bundle`]. The guest
+//! receives the bundle. The host keeps the credentials and is responsible for
+//! cleaning up the mirror and output file.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -19,37 +19,40 @@ use crate::upstream_base_url::{UpstreamBaseUrl, UpstreamBaseUrlError};
 use crate::vm_git::{GitCloneRepo, VmGitCloneRequest};
 
 const DEFAULT_MIRROR_DIR_NAME: &str = "mirror.git";
+/// Default server for repository clones.
 pub const DEFAULT_GIT_CLONE_BASE_URL: &str = "https://github.com";
 
+/// The host’s askpass executable and the environment variable it reads. The token
+/// itself is supplied at execution time.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GitCredentialBoundary {
     askpass_program: PathBuf,
     token_env: GitSecretEnvVar,
 }
 
+/// The server and optional path prefix for Git clones.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GitCloneBaseUrl {
     url: UpstreamBaseUrl,
 }
 
+/// A guest’s clone request paired with the upstream server chosen by the host.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GitCloneBundleSource {
     request: VmGitCloneRequest,
     clone_base_url: GitCloneBaseUrl,
 }
 
+/// The name of the variable that carries a Git credential to the askpass helper.
 #[derive(Clone, Eq, Hash, PartialEq)]
 pub struct GitSecretEnvVar(String);
 
-/// Token value that is safe to pass as an environment variable value.
-///
-/// This deliberately does not constrain the token's alphabet beyond the OS
-/// environment boundary: empty values and NUL bytes are invalid, every other
-/// byte sequence that Rust can hold in a `String` is caller-owned secret
-/// material.
+/// A nonempty token that can be passed in an environment variable. `Debug` hides
+/// its contents.
 #[derive(Clone, Eq, Hash, PartialEq)]
 pub struct GitSecretValue(String);
 
+/// The Git commands, file locations and limits needed to build one clone bundle.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GitCloneBundlePlan {
     git_program: PathBuf,
@@ -62,18 +65,21 @@ pub struct GitCloneBundlePlan {
     max_bundle_bytes: ByteSize,
 }
 
+/// The completed bundle’s location and size on the host.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GitCloneBundleRunOutput {
     bundle_path: PathBuf,
     bundle_bytes: ByteSize,
 }
 
+/// The two Git invocations that create a bare mirror and export its contents.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GitCloneBundleCommands {
     clone_mirror: CleanGitInvocation,
     create_bundle: CleanGitInvocation,
 }
 
+/// Why a name cannot be used for the Git token variable.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum GitSecretEnvVarError {
     #[error("secret environment variable name must not be empty")]
@@ -86,6 +92,7 @@ pub enum GitSecretEnvVarError {
     InvalidByte(String),
 }
 
+/// Why a token cannot be passed to the askpass helper.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum GitSecretValueError {
     #[error("Git secret value must not be empty")]
@@ -94,6 +101,7 @@ pub enum GitSecretValueError {
     ContainsNul,
 }
 
+/// Why a clone or bundle setting was rejected before execution.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum GitCloneBundlePlanError {
     #[error("Git clone base URL {0}")]
@@ -114,12 +122,14 @@ pub enum GitCloneBundlePlanError {
     ZeroMaxBundleBytes,
 }
 
+/// Which Git command failed while building the bundle.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum GitCloneCommandStep {
     CloneMirror,
     CreateBundle,
 }
 
+/// Why the requested bundle could not be created or checked.
 #[derive(Debug, thiserror::Error)]
 pub enum GitCloneBundleRunError {
     #[error("cannot create Git clone work directory {path}: {source}")]
@@ -214,6 +224,8 @@ pub enum GitCloneBundleRunError {
 }
 
 impl GitCredentialBoundary {
+    /// Choose the absolute path of the askpass helper and the variable it will
+    /// read.
     pub fn new(
         askpass_program: impl Into<PathBuf>,
         token_env: GitSecretEnvVar,
@@ -226,31 +238,38 @@ impl GitCredentialBoundary {
         })
     }
 
+    /// Absolute path of the askpass program.
     pub fn askpass_program(&self) -> &Path {
         &self.askpass_program
     }
 
+    /// The environment variable that will carry the token.
     pub fn token_env(&self) -> &GitSecretEnvVar {
         &self.token_env
     }
 }
 
 impl GitCloneBaseUrl {
+    /// Use the public GitHub clone server.
     pub fn github() -> Self {
         Self::parse(DEFAULT_GIT_CLONE_BASE_URL)
             .expect("default Git clone base URL is a valid HTTPS URL")
     }
 
+    /// Check a configured upstream URL before using it to build repository URLs.
     pub fn parse(raw: impl AsRef<str>) -> Result<Self, GitCloneBundlePlanError> {
         Ok(Self {
             url: UpstreamBaseUrl::parse(raw)?,
         })
     }
 
+    /// The base URL in its normalised form.
     pub fn as_str(&self) -> &str {
         self.url.as_str()
     }
 
+    /// Append the repository owner and name to the base URL, with the Git `.git`
+    /// suffix.
     pub fn repo_url(&self, repo: &GitCloneRepo) -> String {
         let repo_ref = repo.as_repo_ref();
         let mut url = self.url.as_url().clone();
@@ -267,6 +286,7 @@ impl GitCloneBundleSource {
         Self::new(request, GitCloneBaseUrl::github())
     }
 
+    /// Pair the guest request with the host’s chosen clone server.
     pub fn new(request: VmGitCloneRequest, clone_base_url: GitCloneBaseUrl) -> Self {
         Self {
             request,
@@ -274,22 +294,27 @@ impl GitCloneBundleSource {
         }
     }
 
+    /// The requested repository and optional ref.
     pub fn request(&self) -> &VmGitCloneRequest {
         &self.request
     }
 
+    /// The upstream server to fetch from.
     pub fn clone_base_url(&self) -> &GitCloneBaseUrl {
         &self.clone_base_url
     }
 }
 
 impl GitSecretEnvVar {
+    /// Require an ASCII letter or underscore followed by ASCII letters, digits or
+    /// underscores.
     pub fn new(raw: impl Into<String>) -> Result<Self, GitSecretEnvVarError> {
         let raw = raw.into();
         validate_secret_env_var(&raw)?;
         Ok(Self(raw))
     }
 
+    /// The variable name without a leading dollar sign.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -308,6 +333,7 @@ impl std::fmt::Display for GitSecretEnvVar {
 }
 
 impl GitSecretValue {
+    /// Reject an empty token or one containing a NUL.
     pub fn new(raw: impl Into<String>) -> Result<Self, GitSecretValueError> {
         let raw = raw.into();
         if raw.is_empty() {
@@ -319,6 +345,7 @@ impl GitSecretValue {
         Ok(Self(raw))
     }
 
+    /// Expose the token for authentication. Keep it out of logs.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -331,10 +358,12 @@ impl std::fmt::Debug for GitSecretValue {
 }
 
 impl GitCloneBundleRunOutput {
+    /// Path to the completed bundle file.
     pub fn bundle_path(&self) -> &Path {
         &self.bundle_path
     }
 
+    /// Number of bytes in the completed bundle.
     pub fn bundle_bytes(&self) -> ByteSize {
         self.bundle_bytes
     }
@@ -372,6 +401,13 @@ impl GitCloneBundlePlan {
         )
     }
 
+    /// Plan a clone and bundle without creating files. Use absolute paths for the
+    /// working directory and output file. The file must be beneath the working
+    /// directory and outside its `mirror.git` subtree. For example, use
+    /// `/tmp/job/export.bundle` with `/tmp/job`.
+    ///
+    /// Both the timeout per Git command and the maximum bundle size must be
+    /// positive.
     pub fn new_with_source(
         git_program: impl Into<PathBuf>,
         source: GitCloneBundleSource,
@@ -421,42 +457,52 @@ impl GitCloneBundlePlan {
         })
     }
 
+    /// The guest’s repository and ref request.
     pub fn request(&self) -> &VmGitCloneRequest {
         self.source.request()
     }
 
+    /// The askpass settings for this clone.
     pub fn credential(&self) -> &GitCredentialBoundary {
         &self.credential
     }
 
+    /// The server used to fetch the mirror.
     pub fn clone_base_url(&self) -> &GitCloneBaseUrl {
         self.source.clone_base_url()
     }
 
+    /// The host directory for this request’s files.
     pub fn work_dir(&self) -> &Path {
         &self.work_dir
     }
 
+    /// Path of the temporary bare mirror.
     pub fn mirror_dir(&self) -> &Path {
         &self.mirror_dir
     }
 
+    /// The host’s Git executable.
     pub fn git_program(&self) -> &Path {
         &self.git_program
     }
 
+    /// Where the plan will write the bundle.
     pub fn bundle_path(&self) -> &Path {
         &self.bundle_path
     }
 
+    /// Time allowed for each Git command.
     pub fn timeout(&self) -> Duration {
         self.timeout
     }
 
+    /// Largest bundle the caller will accept.
     pub fn max_bundle_bytes(&self) -> ByteSize {
         self.max_bundle_bytes
     }
 
+    /// Build the Git invocations without running them or inserting the token.
     pub fn commands(&self) -> GitCloneBundleCommands {
         let clone_mirror = self.clone_mirror_command();
         let create_bundle = self.create_bundle_command();
@@ -517,12 +563,9 @@ impl GitCloneBundlePlan {
     }
 }
 
-/// Execute a clone/bundle plan.
-///
-/// This is the imperative shell for [`GitCloneBundlePlan`]. It creates the
-/// plan's work directory but otherwise leaves path cleanup to the caller; the
-/// caller should supply unique temporary paths and remove them after streaming
-/// or discarding the bundle.
+/// Clone a mirror and create a bundle, checking its location and final size. Use
+/// fresh paths for each request. The caller must remove temporary files after
+/// sending the bundle or handling an error.
 pub async fn run_git_clone_bundle(
     plan: &GitCloneBundlePlan,
     secret: &GitSecretValue,

@@ -1,9 +1,8 @@
-//! `writ-vm` — guest-side client for the host VM broker.
+//! Ask the host broker to prepare a workspace or run an agent from inside a
+//! managed VM.
 //!
-//! This binary is intended to run inside daemon-managed Apple container VMs.
-//! It consumes the injected `WRIT_BROKER_URL` and `WRIT_BROKER_TOKEN`
-//! environment variables and exposes narrow VM-safe operations without ever
-//! handling host-side GitHub credentials.
+//! The daemon supplies `WRIT_BROKER_URL` and `WRIT_BROKER_TOKEN`. The broker keeps
+//! the GitHub credentials on the host.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -74,11 +73,12 @@ enum GitCmd {
         #[arg(long, default_value = "git")]
         git: PathBuf,
     },
-    /// Stage a Git push through the host broker for human review.
+    /// Propose a push for review on the host. This command leaves GitHub
+    /// unchanged.
     ///
-    /// All refs are explicit: `--branch`, `--new-head`, and either
-    /// `--expected-remote-head <oid>` for a fast-forward update or
-    /// `--create-branch` for a new branch with no upstream history.
+    /// Give the local branch and its tip with `--branch` and `--new-head`. For an
+    /// existing branch, pass the commit you expect on GitHub with
+    /// `--expected-remote-head`. Use `--create-branch` to propose a new branch.
     Push {
         /// Repository in owner/name form.
         repo: String,
@@ -88,14 +88,10 @@ enum GitCmd {
         /// New commit object ID that the local branch must currently resolve to.
         #[arg(long = "new-head")]
         new_head: String,
-        /// Object ID the upstream branch must currently point at, asserted by
-        /// the human reviewer at promotion time. Mutually exclusive with
-        /// `--create-branch`.
+        /// Commit ID you expect at the tip of the existing branch on GitHub.
         #[arg(long = "expected-remote-head", conflicts_with = "create_branch")]
         expected_remote_head: Option<String>,
-        /// Push creates the branch upstream — the bundle must contain its
-        /// full history with no `--not` exclusion. Mutually exclusive with
-        /// `--expected-remote-head`.
+        /// Propose a new branch and include its entire history in the bundle.
         #[arg(
             long = "create-branch",
             required_unless_present = "expected_remote_head"
@@ -127,9 +123,8 @@ enum WorkspaceCmd {
         /// Nix executable inside the guest.
         #[arg(long, default_value = "nix")]
         nix: PathBuf,
-        /// Strict pre-warm-only substituter URL, injected by the daemon when
-        /// the broker serves a pre-warm cache. When set, the devshell warm's
-        /// nix invocations replace their substituters with it.
+        /// Cache URL supplied by the daemon. When set, Nix uses only this cache to
+        /// prepare the development shell.
         #[arg(long, env = VM_NIX_PREWARM_URL_ENV)]
         prewarm_substituter_url: Option<String>,
     },

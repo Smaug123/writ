@@ -1,7 +1,5 @@
-//! Property-based tests for the core data model. The invariant here is
-//! simply "any core value round-trips cleanly through JSON"; it's a
-//! one-line assertion but it catches a surprising number of serde
-//! mistakes (typos in `rename_all`, adjacent-tag clashes, etc.).
+//! Check that serialising a value from the core data model to JSON and reading it
+//! back preserves the value.
 
 use std::net::Ipv4Addr;
 

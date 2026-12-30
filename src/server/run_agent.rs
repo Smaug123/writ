@@ -1,144 +1,48 @@
-//! Run-agent orchestration: the `RunAgent` request handler and its two
-//! dispatch arms.
-//!
-//! [`run_agent`] is dispatched from [`super::dispatch_message_with_agent_vm`].
-//! It either spawns the configured child here on the host (via
-//! [`crate::agent_run::run_agent_process`]) or opens a per-run agent VM and
-//! waits for the guest's outcome. The arms differ in *who runs the agent* and
-//! *who owns the audit session*, and in nothing else: both record an
-//! `(agent_run, agent_run_outcome)` pair, and both finish through
-//! [`sign_and_store_run`], so the signed note a verifier fetches means the
-//! same thing either way.
-//!
-//! Transport and the staged-push subsystem live in the parent [`super`]
-//! module. Tests drive this through `dispatch_message` rather than calling in
-//! directly.
+//! Run an agent on the host or in a dedicated VM. All runs share [`AgentRunSlots`].
+//! Both forms of [`ClientMessage::RunAgent`] sign the result and save it in Writ's
+//! notes repository.
 
 use super::*;
 use std::num::NonZeroUsize;
 
-/// Total wall-clock budget the VM dispatch arm gives a per-run VM
-/// agent to complete and POST its outcome to writd. Implementer runs
-/// can be long — the bailiff CLI's flock acceptance message already
-/// pins "30-minute hold per implement" — so the writd-side wait must
-/// be at least as generous as the operator's mental model. A run that
-/// blows past this is almost always a stuck guest, not a slow agent;
-/// the wait helper returns a structured `Timeout` so the caller
-/// surface names both the run id and the elapsed duration.
+// Start the timeout after VM startup, when we begin waiting for the guest's result.
 const RUN_AGENT_VM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
-/// How often the wait helper polls the audit table for the outcome
-/// row. 500ms keeps the audit handle warm without spinning; the row
-/// arrives within one POST round-trip after the guest finishes, so
-/// the observed latency from "outcome lands" to "wait returns" is
-/// bounded by this interval rather than the full timeout.
+// Poll the audit log for the result the guest uploads.
 const RUN_AGENT_VM_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// How many agent runs writd will execute at once when configuration is silent.
-///
-/// Two, chosen to be obviously safe rather than tuned: the cost of a run is a
-/// child process plus threads (host arm) or a whole VM (VM arm), and no
-/// measurement here would generalise across operators' hardware. It is a config
-/// key precisely so the number can move without a release.
+/// Maximum number of host and VM runs that can execute together by default.
 pub const DEFAULT_MAX_CONCURRENT_AGENT_RUNS: NonZeroUsize = NonZeroUsize::new(2).unwrap();
 
-/// How many agent runs may be *waiting* for a slot before writd stops queueing
-/// them, when configuration is silent.
-///
-/// Generous on purpose: this is not a tuning knob for throughput, it is the
-/// depth past which a queue has stopped being a delay and become somewhere
-/// requests go to be forgotten. Two readings put it here.
-///
-/// What a waiting run costs. Each holds a tokio task, an open connection, and
-/// its prompt — up to [`MAX_AGENT_PROMPT_BYTES`](crate::agent_run::MAX_AGENT_PROMPT_BYTES),
-/// 1 MiB. Sixty-four of them is bounded by roughly 64 MiB and 64 descriptors,
-/// which no host writd can run on would notice.
-///
-/// What a waiting run means. At the default of two concurrent runs, sixty-four
-/// queued minutes-long jobs is already many hours of backlog — long past the
-/// point where the caller wanted a delay rather than an answer. So the bound is
-/// set where it stops describing patience and starts describing a pile-up.
+/// Extra runs the daemon accepts by default once all execution slots are busy.
 pub const DEFAULT_MAX_PENDING_AGENT_RUNS: NonZeroUsize = NonZeroUsize::new(64).unwrap();
 
-/// The bound on how many agent runs may be in flight at once, across *both*
-/// dispatch arms — and, separately, on how many more may be waiting to be.
+/// Limits shared by every way of starting an agent on this broker.
 ///
-/// One bound rather than one per arm. The arms differ in what a run costs — the
-/// host arm holds a tokio blocking-pool thread (of 512, shared with notes writes
-/// and every other `spawn_blocking` in writd), two OS threads for the stream
-/// captures, and a child process; the VM arm holds a VM — but they do not
-/// differ in *whose* machine pays, and a per-arm bound would let twice the
-/// configured number run.
+/// With a limit of two and a queue limit of three, at most two runs execute
+/// together. The broker can hold five runs in total. A sixth request fails
+/// immediately with [`AgentRunQueueFull`]. Accepted runs wait for an execution slot
+/// without a timeout.
 ///
-/// **Two bounds, because there are two things to bound.** The concurrency limit
-/// says how many runs execute; a caller over it queues, which is the right
-/// answer for an agent run — a minutes-long job dispatched by a workflow tool,
-/// where a delay beats a failure the caller must build retry logic around.
-/// [`tokio::sync::Semaphore`] hands permits out in FIFO order, so "queue" is
-/// what waiting on it already means, and a burst cannot starve its own tail.
-///
-/// But queueing is only a delay while the queue is finite. Without a bound on
-/// the waiters themselves, a submission rate above throughput would grow
-/// tasks, connections and buffered prompts without limit, and each caller's
-/// wait with it — a failure mode that is not an error but an unbounded
-/// silence. The queue-depth bound is what makes the promise "you will be
-/// served" checkable
-/// before it is made: over it, `enqueue` refuses **at once**,
-/// saying so, rather than admitting a caller to a queue it cannot promise to
-/// drain.
-///
-/// **How the two are counted, and what that buys.** Not as two disjoint
-/// populations, which is the obvious implementation and is wrong. The bound
-/// writd enforces is on *admission* — running plus waiting, `limit +
-/// queue_limit` together — and a run holds its admission for its whole life,
-/// execution included. The concurrency limit then decides how many of the
-/// admitted may run at a time.
-///
-/// The guarantee that follows is narrow and worth stating exactly, because two
-/// stronger-sounding versions of it are false:
-///
-/// > **writd refuses a run exactly when it is already holding `limit +
-/// > queue_limit` of them.**
-///
-/// That is one `try_acquire` on one semaphore, so no interleaving can produce a
-/// refusal writd's own accounting does not justify. It is *not* the claim that a
-/// free permit on the `slots` semaphore implies a free admission: admitted runs
-/// that have not yet reached `AgentRunQueuePlace::wait_for_slot` hold admission
-/// without yet holding the slots they are about to take, so `available()` can
-/// read non-zero at the moment a refusal is issued. Those slots are spoken for,
-/// and the refusal is right. Any scheme that splits the decision in two (a
-/// separate waiter count, or reserving the slot inside admission) is not
-/// atomic and can refuse with capacity free;
-/// `writd_refuses_exactly_when_it_holds_its_configured_total` spells out both.
+/// The execution slot lasts until the host run ends or the VM session is removed. A
+/// reply accepting a VM run can arrive before the run takes its slot.
 #[derive(Clone, Debug)]
 pub struct AgentRunSlots {
-    /// Running plus waiting: `limit + queue_limit` permits, held from
-    /// [`Self::enqueue`] until the run ends. This is the bound that refuses.
+    // Count admitted runs in one operation and keep counting them while they
+    // execute. Counting waiters separately would let a caller race the move from
+    // the queue into a slot.
     admitted: Arc<tokio::sync::Semaphore>,
-    /// Running: `limit` permits, taken by
-    /// `AgentRunQueuePlace::wait_for_slot` out of the admitted set. This is
-    /// the bound that makes callers wait.
+    // Taking this permit also requires holding an admission for the same run.
     slots: Arc<tokio::sync::Semaphore>,
     limit: NonZeroUsize,
     queue_limit: NonZeroUsize,
 }
 
 impl AgentRunSlots {
-    /// Build the two bounds, refusing limits the underlying semaphore cannot
-    /// hold.
-    ///
-    /// Fallible only because of that ceiling: [`tokio::sync::Semaphore::new`]
-    /// *panics* above [`tokio::sync::Semaphore::MAX_PERMITS`], and a limit is
-    /// operator input, so the failure would land as a daemon crash during
-    /// startup rather than as a message naming the bad field. No configuration
-    /// value should be able to do that.
-    ///
-    /// The admission semaphore holds the *sum*, so the sum is what has to fit —
-    /// two individually representable limits can still add to something that is
-    /// not, and `usize` addition would wrap rather than say so.
+    /// Allow up to `limit` runs to execute and `limit + queue_limit` runs in total.
+    /// Returns [`AgentRunSlotsError`] if either value or their sum exceeds the
+    /// semaphore's capacity.
     pub fn new(limit: NonZeroUsize, queue_limit: NonZeroUsize) -> Result<Self, AgentRunSlotsError> {
-        // Each is checked separately first, so the error names *which* field is
-        // out of range: one message that could describe either would send an
-        // operator to edit the wrong line.
+        // Check the fields separately so the error names the setting to change.
         for (field, value) in [
             ("max_concurrent_agent_runs", limit),
             ("max_pending_agent_runs", queue_limit),
@@ -168,53 +72,31 @@ impl AgentRunSlots {
         })
     }
 
-    /// The configured concurrency bound, for tests and operator-facing reporting.
+    /// Maximum number of runs executing at once.
     pub fn limit(&self) -> NonZeroUsize {
         self.limit
     }
 
-    /// The configured queue-depth bound, for tests and operator-facing reporting.
+    /// How many additional runs the broker can accept beyond its execution limit.
     pub fn queue_limit(&self) -> NonZeroUsize {
         self.queue_limit
     }
 
-    /// How many runs could start right now without waiting.
-    ///
-    /// A momentary reading, not a reservation — by the time a caller acts on it
-    /// the number may have changed, so it is for reporting and for tests, never
-    /// for deciding whether to start a run. Tests need it because the property
-    /// that matters for a VM run is *when the slot is released*, and a run that
-    /// takes a slot and drops it immediately is indistinguishable from one that
-    /// holds it if all you can see is that `acquire` was called.
+    /// How many execution slots are currently free. An accepted run may already be
+    /// waiting for one. This is a snapshot for reporting and cannot reserve
+    /// capacity.
     pub fn available(&self) -> usize {
         self.slots.available_permits()
     }
 
-    /// How many more runs writd would admit right now — running and waiting
-    /// counted together, since that is the population the bound is on. The same
-    /// momentary reading as [`Self::available`], for the other bound.
+    /// How many more runs the broker could accept at this instant, accounting for
+    /// both queued and executing runs.
     pub fn admission_available(&self) -> usize {
         self.admitted.available_permits()
     }
 
-    /// Admit this run, or refuse it outright.
-    ///
-    /// Synchronous and immediate by design: the whole point of the bound is that
-    /// a caller over it gets an answer now. Refusing is the only thing this
-    /// returns that a caller can act on; an unbounded wait is
-    /// indistinguishable from being forgotten.
-    ///
-    /// **One atomic step**, and that is the whole of the guarantee: a refusal
-    /// means writd was already holding `limit + queue_limit` runs at the instant
-    /// it decided. No interleaving of concurrent callers can produce a refusal
-    /// its own accounting does not justify. See [`AgentRunSlots`] for why this
-    /// is deliberately not the stronger "a free slot is never refused", and what
-    /// goes wrong when that is attempted.
-    ///
-    /// Callers must admit *after* validating the request: taking a place only to
-    /// answer "that request was malformed" would spend depth on a run that was
-    /// never going to happen. Each arm's preconditions differ, so this is not
-    /// something the dispatcher can do once on their behalf.
+    /// Reserve a place for a validated run. If the broker already holds `limit +
+    /// queue_limit` runs, return [`AgentRunQueueFull`] immediately.
     pub(crate) fn enqueue(&self) -> Result<AgentRunQueuePlace, AgentRunQueueFull> {
         match Arc::clone(&self.admitted).try_acquire_owned() {
             Ok(admission) => Ok(AgentRunQueuePlace {
@@ -243,35 +125,19 @@ impl Default for AgentRunSlots {
     }
 }
 
-/// One admitted agent run, before it holds a slot.
-///
-/// Exists so that a run slot cannot be acquired without first passing the
-/// admission bound: [`AgentRunSlots`] has no public way to wait, so the only
-/// route to an [`AgentRunSlot`] is through a place obtained from
-/// [`AgentRunSlots::enqueue`]. That is the bound made structural rather than
-/// remembered — a future caller that forgets it has nothing to call.
-///
-/// Dropping this without reaching a slot gives the admission back, which is what
-/// makes a caller that gives up mid-wait indistinguishable from one that never
-/// arrived.
+/// A place reserved for one run. Wait for an execution slot or drop the place to
+/// return capacity to the broker.
 #[derive(Debug)]
 pub(crate) struct AgentRunQueuePlace {
-    /// This run's claim on the admission bound. Moved into the [`AgentRunSlot`]
-    /// when a slot is granted, because the claim covers the run's whole life and
-    /// not just the part of it spent waiting.
+    // Move the admission into the slot when execution begins so it lasts until the
+    // run ends.
     admission: tokio::sync::OwnedSemaphorePermit,
     slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl AgentRunQueuePlace {
-    /// Wait for a slot however long it takes, then hold both it and the
-    /// admission until the returned guard is dropped.
-    ///
-    /// Consumes the place and carries its admission into the slot, so a run
-    /// counts against the admission bound from the moment it is accepted to the
-    /// moment it ends — waiting and running alike. On the bounded path above,
-    /// the timeout drops this future instead, which drops the admission and
-    /// leaves the caller having occupied nothing.
+    /// Wait as long as necessary for an execution slot. Cancelling this wait
+    /// releases the reserved place.
     pub(crate) async fn wait_for_slot(self) -> AgentRunSlot {
         let slot = Arc::clone(&self.slots)
             .acquire_owned()
@@ -286,7 +152,8 @@ impl AgentRunQueuePlace {
     }
 }
 
-/// Why a configured limit was refused.
+/// A configured run limit or the combined total exceeds what the broker can
+/// represent.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum AgentRunSlotsError {
     #[error(
@@ -311,14 +178,8 @@ pub enum AgentRunSlotsError {
     },
 }
 
-/// Why an agent run was not queued: writd is already holding as many as it will.
-///
-/// The one thing a caller can be told about capacity, and deliberately the only
-/// one. Once accepted, a run waits for as long as it takes — no caller sets a
-/// start deadline any more, because none of them stay to watch. So "writd would
-/// not take this" is a complete account of refusal: it is decided immediately,
-/// before any ids are handed out, and it means nothing was started and nothing
-/// recorded. Retrying later is exactly the right response.
+/// The broker reached its limit for queued and executing runs. It did not start or
+/// record this run. Try again later.
 #[derive(Debug, thiserror::Error, Eq, PartialEq, Clone, Copy)]
 #[error(
     "writd will not queue this agent run: it is already running up to {limit} \
@@ -332,22 +193,9 @@ pub struct AgentRunQueueFull {
     queue_limit: NonZeroUsize,
 }
 
-/// One in-flight agent run's claim on *both* bounds. Releases both on drop, so
-/// every early return frees them together.
-///
-/// Carrying the admission alongside the slot is what keeps the two counts
-/// consistent: a running run is still an admitted run, so it must go on
-/// occupying admission until it ends. Bundling them here means there is no way
-/// to release one and forget the other — the run's whole claim has exactly one
-/// owner and exactly one `Drop`.
-///
-/// Visible to the agent-VM daemon because a VM run's claim outlives the request
-/// that started it: `StartAgentRun` boots a VM and answers immediately, so the
-/// claim has to live with the session and be released when the session is torn
-/// down, not when the handler returns.
-///
-/// Both fields are held for their `Drop` and never read; the leading underscores
-/// are what says so.
+/// Keep this value for the entire run. Dropping it releases both the execution slot
+/// and the reserved place. For a VM, store it with the running session because the
+/// request handler can return before the VM stops.
 #[derive(Debug)]
 pub(crate) struct AgentRunSlot {
     _slot: tokio::sync::OwnedSemaphorePermit,
@@ -363,28 +211,10 @@ fn run_agent_not_configured(component: &str) -> ServerMessage {
     }
 }
 
-/// Handle a [`ClientMessage::RunAgent`] request end-to-end.
-///
-/// Record the run in the audit log, spawn the configured child with the
-/// prompt on stdin, capture both streams to files under the configured
-/// log root, record the outcome, sign the resulting
-/// [`SignedRunMetadata`](crate::protocol::SignedRunMetadata), wrap
-/// everything in a [`SignedRunEnvelope`](crate::run_envelope::SignedRunEnvelope),
-/// and store the envelope in writ's own bare repo under `output_ref`
-/// keyed on the run id.
-/// The on-the-wire `output_ref` is a ref name inside writ's repo
-/// (bailiff fetches `refs/notes/writ/v1/*` over Git remote, per the
-/// cross-daemon ownership decision pinned in
-/// `docs/plans/2026-05-14-bailiff-split.md`); the request does **not**
-/// name a filesystem path.
-///
-/// `capabilities` is recorded verbatim into the signed metadata so a
-/// verifier sees the full set the run was authorised under.
-/// Capability-set policy enforcement (refusing to spawn if a granted
-/// variant is denied by `policy::*`) is deferred to a follow-up slice —
-/// see the plan doc.
-///
-/// `purpose` is recorded verbatim on the `agent_run` row by both arms.
+/// Handle a synchronous agent request. A workspace selects a dedicated VM.
+/// Otherwise start the configured host command in the caller's open session. Both
+/// paths record the purpose, sign the result with the requested capabilities and
+/// store the output under `output_ref` in Writ's own repository.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_agent<S: SecretStore + Send + Sync + 'static>(
     state: &Arc<BrokerState<S>>,
@@ -687,13 +517,8 @@ pub(super) async fn run_agent<S: SecretStore + Send + Sync + 'static>(
     .await
 }
 
-/// Sign a finished run's envelope and store it in writ's notes repo, the tail
-/// both `RunAgent` arms share once their outcome row is recorded.
-///
-/// Shared so the two arms cannot drift: an envelope's meaning must not depend
-/// on whether the agent ran on the host or in a guest, and the note layout a
-/// verifier fetches is part of that. Returns the wire response directly —
-/// either `RunAgentCompleted` or the `Error` describing which step failed.
+/// Build and sign the finished run's metadata, save its output envelope as a Git
+/// note and return the blob ID and detached signature.
 async fn sign_and_store_run(
     notes_repo: &Arc<crate::notes_repo::NotesRepo>,
     signing_key: &crate::signing::WritSigningKey,
@@ -808,30 +633,10 @@ async fn sign_and_store_run(
     }
 }
 
-/// VM dispatch arm for [`ClientMessage::RunAgent`]: open a per-run agent
-/// VM via [`AgentVmDaemon::start_agent_run_session`], wait for the
-/// guest's outcome row to land, materialise the signed envelope from
-/// the on-disk streams, and persist it to writ's notes repo.
-///
-/// The arm is structurally distinct from the host-spawn path:
-/// * `session_id` is *minted by the VM lifecycle* (the agent VM opens
-///   its own audit session). A caller that passes `session_id: Some(_)`
-///   alongside a `workspace` bootstrap is asking for two contradictory
-///   session bindings; reject up front rather than silently ignoring
-///   one.
-/// * `agent_kind` and `agent_model` must both be present — the VM
-///   lifecycle needs them to record the agent_run row and to build the
-///   guest command. The host path tolerates them being absent because
-///   it doesn't open an audit session; the VM path cannot.
-/// * The 30-minute timeout matches bailiff's flock "30-minute hold per
-///   implement" message so the operator's mental model matches reality
-///   on both sides.
-///
-/// The envelope materialiser is pure-with-IO: no audit writes, no
-/// network. This arm assembles the surrounding context (configuration
-/// checks, prompt hashing, lifecycle start, wait, notes-repo write)
-/// and returns the same `RunAgentCompleted` wire variant the host path
-/// returns, so a verifier consumes both shapes uniformly.
+/// Run the agent in a VM with its own audit session. The caller must supply a
+/// workspace, agent kind and model, and omit the session ID. After startup, wait
+/// for the guest to report its result and stop the VM even if waiting or signing
+/// fails.
 #[allow(clippy::too_many_arguments)]
 async fn run_agent_in_vm<S: SecretStore + Send + Sync + 'static>(
     state: &Arc<BrokerState<S>>,
@@ -970,14 +775,9 @@ async fn run_agent_in_vm<S: SecretStore + Send + Sync + 'static>(
     response
 }
 
-/// Post-start half of the VM dispatch arm: wait for the guest's
-/// outcome row, materialise the signed envelope, write the note.
-///
-/// Split out so the caller can wrap every return path with a single
-/// `stop_session` cleanup — the trust-boundary invariant is that a
-/// finished `RunAgent` returns a guest with no live broker authority
-/// regardless of which step inside the dispatch arm produced the
-/// error.
+/// Wait for the guest's recorded outcome, then sign and store it. A timeout leaves
+/// the launch without an outcome because the broker cannot tell how the guest
+/// finished.
 #[allow(clippy::too_many_arguments)]
 async fn run_agent_in_vm_after_start(
     audit: &crate::audit::AuditLog,
@@ -1017,22 +817,7 @@ async fn run_agent_in_vm_after_start(
     .await
 }
 
-/// Handle a [`ClientMessage::VerifyAgentRun`]: say whether writ's own audit
-/// log corroborates a signed note.
-///
-/// The order is load-bearing. The signature is checked first, and a note that
-/// fails it returns that verdict *alone*: unverified metadata is unattributed
-/// bytes, so comparing its fields against the log would produce findings that
-/// look like evidence about a run while being evidence about nothing.
-///
-/// Only then is the run looked up. The output side of the comparison is not
-/// taken from the caller at all — the caller sends no output bytes — but
-/// re-derived here by rebuilding the envelope from the stream files the
-/// outcome row names, through the same
-/// [`crate::agent_run_envelope`] path that signed it in the first place.
-/// That path re-checks those files against the row as it reads them, so a
-/// stream file altered since the run refuses here rather than quietly
-/// producing a digest that then "disagrees" with the note.
+/// Check the signed run note against this broker's audit log and output files.
 pub(super) async fn verify_agent_run<S: SecretStore + Send + Sync + 'static>(
     state: &Arc<BrokerState<S>>,
     signed_metadata: &crate::protocol::SignedRunMetadata,
@@ -1051,9 +836,7 @@ pub(super) async fn verify_agent_run<S: SecretStore + Send + Sync + 'static>(
     }
 }
 
-/// Refuse a note this daemon did not sign, distinguishing "not ours" from
-/// "ours but altered" — the first is the ordinary answer when a note is shown
-/// to the wrong writ, the second is tampering.
+/// Check that this daemon signed the note before comparing it with the audit log.
 fn check_signature_is_ours(
     signing_key: &crate::signing::WritSigningKey,
     signed_metadata: &crate::protocol::SignedRunMetadata,
@@ -1073,7 +856,8 @@ fn check_signature_is_ours(
         .map_err(|_| RunProvenanceVerdict::SignatureInvalid)
 }
 
-/// The audit half: load the run's rows and compare them with the note.
+/// Compare the signed metadata and output digest with the recorded run and saved
+/// streams.
 async fn audited_verdict<S: SecretStore + Send + Sync + 'static>(
     state: &Arc<BrokerState<S>>,
     signed_metadata: &crate::protocol::SignedRunMetadata,

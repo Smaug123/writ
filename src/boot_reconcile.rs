@@ -1,43 +1,11 @@
-//! Drive state left non-terminal by a prior crash to a state the rest
-//! of the broker can act on. Three independent boot passes live here:
-//! [`reconcile_pending_approve_attempts`] for the approve-attempt state
-//! machine (audit-only); [`reconcile_orphaned_staged_carriers`] for
-//! staged-push carriers stranded without an outcome row (filesystem-
-//! aware, because the bundle bytes live only in the staging store); and
-//! [`reconcile_unpaired_effect_rows`], the durable backstop for the
-//! brokered-effect audit-pair invariant — a report-only scan that flags
-//! any `*_request` row left without its `*_outcome` partner (a crash, or
-//! an unreconciled handler failure, mid-effect). Unlike the first two it
-//! *mutates nothing*: it only alerts, so a table's own recovery sweep or
-//! an operator can resolve the row (fabricating an outcome would corrupt
-//! the log worse than a missing one).
+//! Recover work interrupted by a broker restart. Bind the host socket first, then
+//! run recovery before serving requests. Only one daemon may use an audit database.
 //!
-//! The approve state machine (see `docs/design/approve_state_machine.md`)
-//! has two non-terminal states:
-//!
-//! * `Started` — an attempt was recorded but no PATCH could have been
-//!   issued yet. The broker crashed before TX2 committed, so GitHub is
-//!   provably unchanged. We transition such rows to
-//!   `Resolved(PrePatchFailure { detail = "broker restart" })` so the
-//!   push becomes rejectable / retryable again.
-//!
-//! * `Uncertain` — the broker had committed to issuing a PATCH (TX2
-//!   landed) but never recorded the outcome. GitHub's state is
-//!   uncertain; only manual reconciliation against the remote ref can
-//!   resolve the row. We log the row to `AUDIT_WRITE_FAILURE_TARGET`
-//!   so the operator sees it on the next boot, write a boot-observed
-//!   marker so the reconciliation DAO will accept the row as a valid
-//!   supersession predecessor (see comment on the
-//!   `git_push_approve_attempt_boot_observed` table in migration
-//!   0004), and leave the row itself in place for
-//!   `reject_blocker_for_push` to surface as `AttemptInFlight`.
-//!
-//! The approve-attempt pass consults no filesystem state: for approve
-//! attempts the audit log is the sole system of record. The schema's
-//! forward-only triggers admit the `Started -> Resolved(PrePatchFailure)`
-//! transition; this module is the only caller that does so for the
-//! "broker restart" reason. The carrier pass, by contrast, must read the
-//! staging directory — see [`reconcile_orphaned_staged_carriers`].
+//! [`reconcile_pending_approve_attempts`] separates approvals that can be retried
+//! from those that require an operator to check GitHub.
+//! [`reconcile_orphaned_staged_carriers`] restores missing staging results where
+//! the files and audit record agree. Run [`reconcile_unpaired_effect_rows`] last to
+//! report any gaps that remain.
 
 use crate::audit::{
     AUDIT_WRITE_FAILURE_TARGET, AuditError, AuditLog, GitPushApproveAttemptEntry,
@@ -49,52 +17,35 @@ use crate::git_push_staging::GitPushStagingStore;
 use crate::vm_git::VmGitPushStagedReceipt;
 use writ_core::byte_size::ByteSize;
 
-/// Detail string written to `git_push_approve_attempt.failure_detail`
-/// when boot reconcile transitions a `Started` attempt to
-/// `Resolved(PrePatchFailure)`. The string is part of the audit
-/// surface — operators grep for it to distinguish broker-restart
-/// recoveries from runtime pre-PATCH failures. Do not change without
-/// considering downstream tooling.
+/// Reason recorded for approvals interrupted before a branch update. Operators use
+/// this exact text to find attempts recovered at startup.
 pub const BROKER_RESTART_DETAIL: &str = "broker restart";
 
-/// Summary of one pass of [`reconcile_pending_approve_attempts`].
-/// The counts let the caller emit a single boot log line summarising
-/// what the audit log carried over from the prior process.
+/// Which interrupted approvals the broker could finish and which need an operator's
+/// attention.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ReconcileReport {
-    /// Attempts found in `Started` and transitioned to
-    /// `Resolved(PrePatchFailure { detail = "broker restart" })`.
+    /// Attempts stopped before the branch update. The push can be retried or
+    /// rejected.
     pub recovered_started: Vec<ApproveAttemptId>,
-    /// Attempts found in `Uncertain` and left in place for manual
-    /// reconciliation; emitted to `AUDIT_WRITE_FAILURE_TARGET` so the
-    /// operator sees them on every boot until resolved.
+    /// Attempts where GitHub may have updated the branch. An operator must check
+    /// the result.
     pub flagged_uncertain: Vec<ApproveAttemptId>,
 }
 
 impl ReconcileReport {
+    /// Whether startup recovery found no unfinished approvals.
     pub fn is_empty(&self) -> bool {
         self.recovered_started.is_empty() && self.flagged_uncertain.is_empty()
     }
 }
 
-/// Boot-time scan for brokered-effect request rows with no matching outcome — the
-/// durable backstop for the "complete by construction" audit-pair invariant (see
-/// [`AuditLog::scan_unpaired_effect_rows`]). A dangling row means the process
-/// stopped between the request-row commit and the outcome write: a hard crash, or
-/// a handler that deliberately left the row for reconciliation (the git-push
-/// staging-IO failure). Each affected table is flagged to
-/// [`AUDIT_WRITE_FAILURE_TARGET`] so the operator sees it on every boot until
-/// resolved, and the findings are returned for the caller's boot summary.
+/// Report requests with no matching outcome and return the counts by operation.
+/// This scan leaves the log untouched. A missing result can mean the broker stopped
+/// after performing the operation.
 ///
-/// **Report-only**: the scan writes nothing. Reconciliation — or a table's own
-/// recovery sweep — resolves the rows; fabricating an outcome would corrupt the
-/// log worse than a missing one. Run this *after*
-/// [`reconcile_orphaned_staged_carriers`], so a git-push carrier that the
-/// staged-carrier sweep can still pair is recovered first, leaving only
-/// genuinely-stuck rows for this scan to flag.
-///
-/// Errors abort startup, like the other boot passes: the audit DB is the sole
-/// source of truth, so a read failure here is correctness-fatal.
+/// Run after [`reconcile_orphaned_staged_carriers`] and before accepting requests.
+/// An audit read error should stop startup.
 pub fn reconcile_unpaired_effect_rows(
     audit: &AuditLog,
 ) -> Result<Vec<UnpairedEffectRows>, AuditError> {
@@ -112,30 +63,14 @@ pub fn reconcile_unpaired_effect_rows(
     Ok(findings)
 }
 
-/// Sweep `git_push_approve_attempt` for rows whose state would block
-/// the broker from accepting a fresh approve or reject for the same
-/// push. Called once during daemon startup, *after* the broker socket
-/// is bound (so this process has proven singleton ownership of the
-/// socket path) but *before* any request handler can run (so the first
-/// request to land sees a quiescent state).
+/// Recover approvals after binding the broker socket and before serving requests.
+/// Running this earlier could mark another daemon's active work as interrupted. Use
+/// a dedicated audit database for each daemon.
 ///
-/// Ordering is load-bearing against any other daemon configured
-/// against the same socket: running this before the bind would let a
-/// second `writd` racing the live daemon's startup mutate the shared
-/// DB before its bind fails on `AddrInUse`, potentially resolving the
-/// live process's legitimate in-flight `Started` attempt as a fake
-/// "broker restart" failure. The bind is the singleton claim for the
-/// socket path; this pass must come after it.
-///
-/// Single-writer-ness against the audit DB itself is an operator-config
-/// invariant — "one daemon per `--audit-db`" — shared with the signing
-/// key, agent-VM session ledger, and UI bearer-file writes. See the
-/// matching comment in `src/bin/writd.rs` for the cross-cutting context.
-///
-/// Errors abort startup: the audit DB is the single source of truth,
-/// so a DAO failure here is correctness-fatal — refusing to start
-/// beats limping with stale non-terminal rows that would silently
-/// block every subsequent approve/reject.
+/// A `Started` attempt cannot have updated the branch, so record a failure and
+/// allow a retry. An `Uncertain` attempt may have updated it. Mark that attempt as
+/// seen at startup and alert the operator, who must check GitHub. Stop startup on
+/// an audit error.
 pub fn reconcile_pending_approve_attempts(
     audit: &AuditLog,
     now: UnixMillis,
@@ -229,50 +164,23 @@ fn flag_uncertain(
     audit.mark_attempt_boot_observed(entry.attempt_id, now)
 }
 
-/// Message recorded on the `git_push_outcome` row that
-/// [`reconcile_orphaned_staged_carriers`] writes retroactively for a
-/// carrier orphaned by a crash between staging and the outcome write.
-/// Operators grep for it to distinguish recovered carriers from pushes
-/// staged normally (`"staged for review"`). Part of the audit surface;
-/// do not change without considering downstream tooling.
+/// Message recorded for pushes recovered from staged files. Operators use this
+/// exact text to distinguish recovery from ordinary staging.
 pub const RECOVERED_STAGED_CARRIER_MESSAGE: &str =
     "recovered: staged carrier without outcome row after restart";
 
-/// Repair carriers left on disk without a `staged` outcome row by a
-/// crash between the filesystem staging step and the outcome write in
-/// `vm_http::git_push`.
+/// Restore the staging result if the broker saved a push but stopped before
+/// recording its outcome. Return the IDs recovered in this pass. A receipt must
+/// agree with the audit request and the staged files must be durable before the
+/// broker records success.
 ///
-/// Such a carrier is stuck: `check_approvable_push` refuses it (no
-/// `staged` result) and `git_push_resolution_requires_staged` refuses
-/// any reject, so it can be neither approved nor rejected while sitting
-/// visibly in `promote list`. The push handler commits the request row
-/// *before* staging and writes the carrier with an atomic fsync+rename,
-/// so a carrier present under `staged/` is complete and is backed by a
-/// request row; retroactively recording its `staged` outcome (the
-/// PK-unique slot is still empty) is therefore honest and makes the
-/// carrier resolvable again.
+/// Run after binding the socket and before serving requests. Derive
+/// `max_receipt_bytes` from the configured metadata limit with
+/// [`crate::git_push_staging::recovery_receipt_bound`].
 ///
-/// Returns the request ids recovered this pass. Unlike
-/// [`reconcile_pending_approve_attempts`] this consults the filesystem:
-/// the bundle bytes live only in the staging store, so for push carriers
-/// the filesystem is co-authoritative with the audit log.
-///
-/// Failure policy mirrors the daemon's split between its two durable
-/// stores. A staging-store `list()` IO error (e.g. a malformed sibling
-/// directory) is **best-effort**: it is logged and the sweep returns
-/// `Ok(vec![])`, because failing to sweep is no worse than the
-/// pre-existing stuck-carrier state and a corrupt sibling must not wedge
-/// boot. An audit **write** failure is correctness-fatal and propagates,
-/// matching [`reconcile_pending_approve_attempts`].
-///
-/// Call once at startup, after the broker socket bind and before any
-/// request handler runs — the same ordering constraints that govern
-/// [`reconcile_pending_approve_attempts`].
-///
-/// `max_receipt_bytes` bounds the receipt read during the scan; the
-/// caller derives it from the live `git_push_max_metadata_bytes` via
-/// [`crate::git_push_staging::recovery_receipt_bound`] so it tracks the
-/// receipts the request path actually accepts.
+/// An unreadable staging directory is logged and yields an empty list. A bad entry
+/// is reported and skipped so other pushes can be recovered. An audit error stops
+/// the pass and should stop startup.
 pub fn reconcile_orphaned_staged_carriers(
     audit: &AuditLog,
     staging: &GitPushStagingStore,

@@ -1,101 +1,69 @@
 # writ — architecture (current state)
 
-**This is the canonical map of what writ is *now*.** It supersedes the
-directory-layout and schema sections of the older design docs, which are
-slice-by-slice journals of *how we got here* rather than descriptions of the
-system as it stands. Those journals are retained — see
-[Appendix: design journals](#appendix-design-journals-historical) — but read
-this first.
+Use this guide to find the code that implements each subsystem and the
+guarantees its callers rely on. Start with the [workspace crates](#2-workspace-crates)
+or go straight to [the subsystems](#5-subsystems).
 
-> **Maintaining this doc.** Edit it *in place* when the architecture changes.
-> Do **not** append "and then slice X added…" notes; that idiom is exactly
-> what left the design docs describing the repo's history instead of its
-> shape. If a change alters a subsystem's guarantees, primitives, or
-> invariants, change the relevant subsystem page here in the same PR. Detailed
-> rationale for a change belongs in a dated `docs/plans/` slice; the *result*
-> belongs here.
+Update the relevant section in the same PR as a change to the architecture.
+Keep the reasoning behind a change in a dated plan under `docs/plans/`.
+The [design journals](#appendix-design-journals-historical) describe earlier
+versions. The [refactoring backlog](../plans/2026-07-17-architecture-refactor-backlog.md)
+covers proposed changes to the layout.
 
-The current module layout has real structural debt (a flat ~40-module root
-crate and several 2.5–3.7k-line god-files). That debt is catalogued, with a
-sequenced remediation, in
-[`../plans/2026-07-17-architecture-refactor-backlog.md`](../plans/2026-07-17-architecture-refactor-backlog.md).
-This document describes the system as it *actually behaves* today, using the
-domain subsystems it *should* be organised around, and points at the files
-each subsystem currently spans.
+## 1. What writ does and whom it trusts
 
----
+A coding agent asks `writd` for permission to perform an action. For
+example, it can ask for write access to one GitHub repository. The daemon
+checks policy, requests a short-lived installation token and records what
+it granted in SQLite. The log tells you which credentials an agent
+received. It cannot tell you everything the agent did with them.
 
-## 1. What writ is, in one paragraph
+Two rules apply throughout the broker.
 
-`writ` is a local capability broker for coding agents. `writd` is a daemon; an
-agent asks it for one narrowly-scoped, short-lived credential per action
-("push to `smaug123/writ`"), and every grant is recorded in an append-only
-SQLite audit log. Two invariants give the system its shape:
+1. **Record the request before acting.** For example, if the daemon
+   stops while waiting for GitHub, the log still shows what was requested.
+   A missing outcome leaves the result unknown.
+2. **Treat an agent in a VM as untrusted.** A confined guest has no host
+   mounts or direct internet access. It asks a broker for Git, Nix and
+   model API operations. The broker checks the request even if the guest
+   client already checked it. For a proposed push, that includes the
+   repository, branch, commit ancestry and Git objects.
 
-1. **The audit log is complete by construction.** The *only* way for an agent
-   to affect the outside world is to obtain a grant from the broker, so the
-   broker's log *is* the history. There is no parallel channel that could
-   drift.
-2. **The guest is treated as compromised.** The most capable agents run inside
-   a sandboxed Apple-`container` Linux VM with no host mounts and no network
-   egress. Every external effect (git, Nix substitution, model APIs, signing)
-   crosses a host broker endpoint that **independently re-validates every
-   field** — repo, branch, ancestry, object graph — before spending host
-   authority. Guest-side tooling is ergonomic sugar, never the authority
-   boundary.
+### The host account
 
-Everything below is a consequence of holding those two invariants at once.
+Writ assumes a single operator. The account running `writd` controls the
+configuration, signing key and audit database. Anyone who can open the
+Unix socket can act as a trusted client. Protecting against a hostile
+user on the same host lies outside this model.
 
-**What is *not* in the threat model: another local user on the same machine.**
-writ is single-operator. Its trust boundary runs between the host user account
-that runs `writd` — trusted, since it owns the config, the signing key and the
-audit database outright — and the agent inside the VM, which is not. Containing
-the agent is the whole point; containing a hostile uid on the same host is not a
-goal writ pursues.
+The secret store, socket directory and bearer file checks help catch
+accidental sharing. They check group and other permission bits
+(`mode & 0o077 == 0`). They do not check ownership, walk all ancestor
+directories or account for macOS ACLs. Keep those checks, but don't rely
+on them to isolate local users. Ownership checks, ancestor walks and
+`openat`-anchored descriptors are outside the scope of this design.
 
-This is a decision rather than an oversight, and it settles a question that had
-been reopened per-directory more than once. Nothing validates the ancestor chain
-of writ's durable directories, and the mode checks guarding the secret store,
-the socket parent and the bearer file test `mode & 0o077 == 0` without ever
-consulting `st_uid` — which a macOS ACL (`chmod +a`) sidesteps entirely, since
-`st_mode` cannot express one. Under this threat model those are **known and
-accepted**, not latent bugs. Do not file them again per-root.
-
-The guards stay where they already exist. They cost a few lines each, they keep
-`writd` from silently becoming multi-user-exposed should the single-operator
-assumption ever stop holding, and "if you can open the socket, you are trusted"
-is only a safe thing to say while the socket is unreachable by anyone else. They
-are hygiene and defence-in-depth — not a boundary, and not to be extended into
-one. Ownership checks, ancestor-chain walks and `openat`-anchored descriptors
-are all out of scope.
-
-None of this relaxes the guest boundary. A host path component derived from
-guest-controlled data is still a bug, governed by invariant 2 — which is why
-`MirrorCacheKey`'s slug is a SHA-256 digest rather than a repository name, and
-why `AgentRunId` is a `Uuid` the host minted rather than a string the guest
-chose.
+The host still has to choose paths safely when the input comes from a
+guest. For example, `MirrorCacheKey` uses a SHA-256 digest for its path
+component, and the host creates a UUID for each `AgentRunId`.
 
 ## 2. Workspace crates
 
 | Crate | Role | Depends on |
 |---|---|---|
-| **`writ-core`** (`crates/writ-core/`) | Pure data core: request/decision/grant types, ids, capability sets, the PF/network model, SSHSIG signing types. Also the home for helpers that must have exactly one workspace-wide definition (`git_env`, `process_spawn`), since every other crate can reach here. No dependency on the rest of writ. | — |
-| **`writ-vm-git`** (`crates/writ-vm-git/`) | Host↔guest wire types for VM-mediated git (clone/push request shapes, object-id/branch parsing). | `writ-core` |
-| **`writ-agent-run`** (`crates/writ-agent-run/`) | The managed-agent run contract (prompt/output/correlation-id types) plus the agent process-runner. Shared by host, guest, and bailiff; re-exported as `writ::agent_run`. | `writ-core` |
-| **`writ-vm-client`** (`crates/writ-vm-client/`) | The guest-side `writ-vm` command surface that runs inside the agent VM. Links no host-only dependency — enforced by the crate graph. Re-exported as `writ::vm_client` under the `vm-client` feature. | `writ-core`, `writ-vm-git`, `writ-agent-run` |
-| **`writ-audit`** (`crates/writ-audit/`) | The append-only SQLite audit log: schema/migrations, the typed row DAOs, and two-phase write helpers. Re-exported as `writ::audit` under the `host` feature. | `writ-core`, `writ-agent-run`, `writ-vm-git` |
-| **`writ`** (root) | The imperative shell: the daemon and all host effects. Binaries `writd`, `writ`, `writ-vm`, `writ-agent-vm-runner`, `writ-agent-vm-pf-helper`. | `writ-core`, `writ-vm-git`, `writ-agent-run`, `writ-vm-client` (opt), `writ-audit` (opt) |
-| **`bailiff`** (`crates/bailiff/`) | A plan-workflow product (submit → review → decide → implement) built *on top of* writ. | `writ` |
+| `writ-core` | Shared request, decision, permission and identity types, firewall model and process helpers. | — |
+| `writ-vm-git` | Git and workspace requests exchanged by a guest and the broker. | `writ-core` |
+| `writ-agent-run` | Prompts, output records and the code that runs an agent process. | `writ-core` |
+| `writ-guest-init` | Plans the guest startup sequence. Its Linux executable prepares the VM before releasing the workload. | `writ-core` in tests only |
+| `writ-vm-client` | Implements `writ-vm` commands inside the guest. | `writ-core`, `writ-vm-git`, `writ-agent-run` |
+| `writ-audit` | Stores requests and outcomes in SQLite and upgrades the database schema. | `writ-core`, `writ-agent-run`, `writ-vm-git` |
+| `writ` (root) | Builds `writd`, `writ`, `writ-vm` and the agent VM runner, PF helper and proof tools. | `writ-core`, `writ-agent-run` and, depending on features, `writ-vm-git`, `writ-vm-client`, `writ-guest-init` and `writ-audit` |
+| `bailiff` | Uses writ to submit, review, decide on and implement plans. | `writ` |
 
-Dependency direction is strict: `bailiff` → `writ` → {`writ-vm-git`,
-`writ-agent-run`, `writ-vm-client`, `writ-audit`, `writ-core`}. `writ` never
-depends on `bailiff`; `writ-vm-client` (the guest surface) never depends on
-`writ`.
-
-Almost all of the accretion lives inside the root `writ` crate, which is a flat
-list of ~40 modules gated by `#[cfg(feature = "host")]`. The subsystems in §4
-are the *domain* structure that flat list should be read through; the refactor
-backlog proposes promoting the strongest of these boundaries to real crates.
+All members except the root live under `crates/<package-name>/`.
+Keep dependencies pointing in one direction. Bailiff calls writ. The
+guest client can build without linking the host daemon. Section 5 shows
+where to find each subsystem in the root crate.
 
 ## 3. Feature flags
 
@@ -1126,9 +1094,13 @@ the intent by parsing `pfctl -sr` with `writ-core`'s `pf_readback` grammar
 (rendered per port as pfctl normalises it; pinned to the real pfctl by an
 ignored macOS-only test) and resolving the interfaces again after the load;
 a failure names its phase and whether the anchor may be loaded, and success
-prints `PfHelperInstallReportDoc`). *Guest:* the agent VM, and —
-under `BrokerPlacement::Vm` — a dedicated broker VM running `writd broker` on a
-shared `--internal` network.
+prints `PfHelperInstallReportDoc`).
+
+The agent runs in a guest VM. For new sessions, the broker runs on the
+host. `BrokerPlacement::Vm` describes a second VM running `writd broker`
+on the same `--internal` network as the agent. The daemon refuses to
+start new sessions in this mode because the host firewall can miss IPv6
+traffic switched directly between the two guests.
 
 `process_supervisor.rs` (2069, byte-cap policy in
 `process_supervisor/capture.rs`) is filed under this subsystem for historical
@@ -2004,149 +1976,103 @@ cheap-and-permanently-ineffective.
 
 ### 5.9 Run provenance — envelopes & verification
 
-**Purpose.** The broker's `RunAgent` handler mints a signed envelope per agent
-run (metadata + detached SSHSIG + framed output), stores it as a git note, and
-downstream consumers (bailiff) verify it.
+When `writd` finishes a `RunAgent` request, it stores a signed record
+of the run in a Git note. Bailiff can fetch the note and check it
+offline. An operator can also ask the daemon to compare the note with
+the records it still holds.
 
-**Lives in.** The `writ-agent-run` crate (the run contract + process-runner,
-re-exported as `writ::agent_run`), plus `agent_run_envelope.rs` (builds the
-signed envelope from an outcome row), `run_envelope.rs`, `run_verify.rs`,
-`run_provenance.rs` (the pure log/note cross-check) and `SignedRunMetadata` in
-`protocol/views.rs`. `writ-agent-run`'s contract types are
-always compiled; its runner/hashing sit behind the crate's `vm-client` feature
-(and host-only `AgentPrompt::summary` behind `host`), so both the daemon and the
-guest share it. The `run_envelope`/`run_verify` host modules stay in `writ`.
+#### What the broker signs
 
-**Primitives.** `SignedRunEnvelope` + `OutputEnvelope`
-(`run_envelope.rs:111,68`); `SignedRunMetadata` with `canonical_bytes()`
-(`protocol/views.rs:178`); `AllowedSigners`/`verify_run_envelope`
-(`run_verify.rs:61,265`).
+`writ-agent-run` defines the request and outcome types shared by the
+host and guest. Both ways of running an agent use
+`agent_run_envelope::materialize_signed_run_envelope` to build the
+record from an outcome row and the files it names.
 
-**Two questions, two mechanisms.** `verify_run_envelope` answers "is this note
-internally consistent and signed by a key I trust" — both facts drawn from the
-note itself, so any holder can check it, and bailiff does. It cannot answer
-"did writ actually run this", because that evidence lives in the audit
-database and the stream files, which only the daemon has.
-`ClientMessage::VerifyAgentRun` is the second question:
-`run_provenance::cross_check` compares the note's metadata against the
-`agent_run` / `agent_run_outcome` rows (session, prompt hash, exit code,
-completion time, output digest) and returns a `RunProvenanceVerdict` — a DU, so
-"no such run" cannot be read as "nothing wrong found". Only metadata and
-signature cross the wire: `output_envelope_sha256` already binds the output,
-and writd re-derives that digest from its *own* stream files via §5.9's
-materialiser, which re-checks those files against the rows as it reads. So the
-request stays small however large the run's output was, and the output side of
-the comparison is writ checking its own files rather than agreeing with the
-caller's copy of them.
+The note contains a `SignedRunEnvelope` (`run_envelope.rs`). Its
+`output` field holds the encoded `OutputEnvelope` containing stdout,
+stderr and the point where either stream was cut short. The metadata
+includes a digest of those encoded bytes. The broker signs
+`SignedRunMetadata::canonical_bytes()` (`protocol/views.rs`), using
+the SSH signature namespace `writ.run-agent`. The order of the fields
+in the compact JSON is part of the signed format. Deserialisation
+rejects unknown fields.
 
-The two checks compose in one order only, and a caller that skips the first
-gets a true answer to the wrong question: only metadata and signature travel,
-so an envelope whose *body* was swapped after signing still asks writd about
-authentic metadata, and writd — re-deriving the digest from its own intact
-files — truthfully answers "corroborated" about a note that is not the one the
-caller holds. `run_verify::check_output_digest` is that first half, split out
-of `verify_run_envelope` because it is the one check that needs no keyring and
-the one whose absence is silent; `writ agent verify` runs it before the RPC.
+#### Checking the saved files
 
-This needs no change to the signed format — every compared field already exists
-on both sides. It is also not proof against a determined local attacker: writ
-is single-operator, so whoever can rewrite the database can reach the signing
-key. What it closes is *partial* divergence — a note altered without the log, a
-row altered without the note, a stream file replaced after the fact, or a bug
-in either writer — which is the space where a wrong answer is otherwise
-indistinguishable from a right one.
+A host process could change a file between capture and signing. For
+example, an agent may leave a helper running that keeps appending to
+stdout after the agent exits. The broker checks the length and hash
+of each file against the outcome row before it signs anything. The host
+records those values at capture time. For a guest run the broker
+computes them from the uploaded bytes (§5.6). Both paths use
+`writ_agent_run::Sha256Stream`.
 
-**Guarantees & invariants.** The signature covers only
-`metadata.canonical_bytes()` (compact serde JSON, fixed field order,
-`deny_unknown_fields`); the output is bound transitively via
-`output_envelope_sha256`. Verification runs three ordered checks — output-digest
-re-hash → fingerprint-in-keyring → SSHSIG verify under the `writ.run-agent`
-namespace — so tampered output → `OutputDigestMismatch`, unknown key →
-`UnknownSigner`, tampered metadata → `SignatureInvalid`.
+The broker opens the path with `O_NONBLOCK | O_NOFOLLOW` and checks the
+open descriptor with `fstat`. This avoids blocking while opening a
+named pipe and ensures the check applies to the file it reads.
 
-**Neighbours.** Repo/object types come from `writ-vm-git`; envelopes are minted
-by `agent_run_envelope::materialize_signed_run_envelope` — which **both**
-`RunAgent` arms call, so a host-spawned and a VM-sandboxed run produce
-envelopes that mean the same thing — and verified by bailiff via a notes-ref
-fetch. Its inputs are the `agent_run_outcome` row and the stream files that
-row names, never an in-memory capture, so the signed bytes describe what
-survived the run.
+The broker keeps a bounded prefix for the note but checks the entire
+recorded file. Even a change beyond the prefix must prevent signing.
+The read stops at most one byte past the recorded length. That extra byte
+is enough to detect growth, even if the writer never stops.
 
-Re-reading those files opens a window in which they can change — anything
-running as the daemon's user can rewrite one, including a detached helper left
-behind by the agent whose output it is — so the bytes are checked against the
-row before they are signed, and a mismatch refuses rather than vouches. The
-recorded hash is writ's own: computed by the host arm's capture, or re-derived
-by the broker from the guest's upload before writing it (§5.6 checks the
-guest's claim against the bytes at that point). The check is total — length and
-hash of the *whole* file, not of the prefix that gets signed. That costs
-nothing extra: the read already has to continue past the envelope cap (the only
-way to know the file ran over it), so hashing what it reads is the whole of the
-additional work, and checking only the prefix would let a tamperer who keeps
-the length above the cap buy a signature the row contradicts.
+#### Verifying a copy of the note
 
-The read ends one byte past the length the row records, rather than at EOF: a
-file that keeps growing has no EOF, and a host-spawned agent that leaves a
-helper appending to its own stream file would otherwise choose how long writ
-reads and hashes for it. That one byte is all a mismatch needs. So the row's
-length bounds the read in time the way the envelope cap bounds it in memory.
+`run_verify::verify_run_envelope` needs the note and an `AllowedSigners`
+keyring. It checks the following in order.
 
-The file is also opened `O_NONBLOCK|O_NOFOLLOW` and `fstat`ed for "regular
-file" before any of it is read — a path is not a file, and the host-spawn arm's
-agent runs as writd's own user, so it can leave a FIFO where its log used to
-be; opening one blocks before any check could run. Checking the descriptor
-rather than the path is what makes that a check rather than a race.
+1. Hash the output and compare it with `output_envelope_sha256`.
+   A difference gives `OutputDigestMismatch`.
+2. Look up the fingerprint in the keyring. An absent key gives
+   `UnknownSigner`.
+3. Check the metadata signature with that key. A failure gives
+   `SignatureInvalid`.
 
-Both crates hash a stream through one `writ_agent_run::Sha256Stream`, so the
-capture's digest and this re-read's are comparable by construction.
+The first check also matters when asking the daemon to verify a note.
+Suppose a file contains the original signed metadata but someone has
+replaced the output. The daemon only receives the metadata and signature,
+so it could confirm its own record without noticing that your copy had
+changed. `writ agent verify` calls `run_verify::check_output_digest`
+locally before sending `ClientMessage::VerifyAgentRun`.
+
+The daemon verifies the signature, looks up the run and reconstructs the
+output digest from its own files. `run_provenance::cross_check` compares
+the session ID, prompt hash, exit code, completion time and output digest.
+The daemon reports missing requests and outcomes separately. Only a
+completed comparison with no differences counts as corroboration.
+
+This comparison can catch an edit to the note, a changed stream file or
+a mistake in either writer. It assumes the host account is trusted (§1).
+That account controls both the signing key and the audit log.
 
 ### 5.10 Clients & UI
 
-**Purpose.** The non-daemon surfaces:
-- **`writ-vm-client`** crate (re-exported as `writ::vm_client`) — the guest-side
-  `writ-vm` command surface. Runs *inside* the VM, consumes daemon-injected
-  `WRIT_BROKER_URL`/`WRIT_BROKER_TOKEN`, and does git clone/push, workspace
-  init/warm, session fetch, and agent-run exchange against the §5.6 HTTP surface.
-  Never touches GitHub credentials, and — as its own crate — links no host dep.
-- **`writ_client.rs`** (1288) — the *bailiff→writ* async client over the
-  Unix-socket RPC (today exposes `run_agent`). Named `writ_client` for accretion
-  reasons; it is not the operator CLI.
-- **`cli/`** — pure, testable helpers lifted out of the `writ` binary (clap
-  parsers, operator identity, workspace bootstrap, record output).
-- **`ui_http/`** — a read-only loopback JSON API, single-bearer-token gated,
-  GET-only, joining broker/audit state for a UI/TUI/MCP/curl. Routes
-  `/v1/health`, `/v1/agent-vms`, `/v1/agent-vms/<id>`,
-  `/v1/agent-runs/<run_id>`. The run resource is keyed by run id rather
-  than nested under the session, because a run outlives its VM: the audit
-  rows survive `close_agent_vm_session`, so nesting would shrink the
-  reachable set as sessions end. Follow `current_run_id` from a VM row to
-  reach it. The VM routes join audit state through one batched
-  `sessions_with_latest_run` rather than per-row lookups, so query count
-  is bounded by chunk size rather than by fleet size, and list and detail
-  cannot drift into answering differently about the same session.
-- **`crates/writ-vm-git/`** — the shared host↔guest wire-types crate.
+Choose a client according to where it runs and what it needs to do.
 
-**Guarantees & invariants.** The guest client is an ergonomic wrapper, **not an
-authority boundary**: it re-asserts local invariants (branch-head/bundle-head
-mismatch, bundle-size cap) for fast failure, but the broker re-validates every
-request server-side. The `writ-vm-client` crate depends only on `writ-core`,
-`writ-vm-git`, `writ-agent-run`, `reqwest`, `base64` — no host crate — so the
-crate graph, not a feature flag, is what keeps the guest surface host-dep-free.
-The UI is read-only over audit: GET-only, 405 on writes. Wire boundaries
-parse-don't-validate (bearer-token byte check, broker-URL rejects
-query/fragment/non-http). Every UI response is a *projection* of audit rows
-with nothing recomputed — `/v1/agent-runs/<id>` reports the `sha256_hex` the
-outcome row recorded and does not re-hash the stream files, because
-corroborating a recorded digest against bytes on disk is §5.9's job and a
-read endpoint that silently did both would make a verification result look
-like a field.
+| Caller | Interface | Code |
+| --- | --- | --- |
+| Operator on the host | `writ` commands over the Unix socket | `src/bin/writ.rs` and `src/cli/` |
+| Bailiff | Open a session, run an agent or close a session over the Unix socket | `src/writ_client.rs` |
+| Agent in a VM | `writ-vm` commands over the broker's per-session HTTP API (§5.6) | `crates/writ-vm-client/`, re-exported as `writ::vm_client` |
+| Local dashboard or script | Read-only JSON over loopback HTTP | `src/ui_http/` |
 
-**Neighbours.** `vm_client` → §5.6; `writ_client` → the daemon; `ui_http` →
-audit; `writ-vm-git` shared with the git pipeline and run provenance.
+The guest gets `WRIT_BROKER_URL` and `WRIT_BROKER_TOKEN` when the VM
+starts. The broker holds the GitHub credentials. The guest checks for
+obvious problems, such as a branch that points at a different commit
+from the one proposed for a push. The broker independently checks each
+request. The shared message types live in `writ-vm-git`.
 
-**Current-state note.** `broker.md` lists "Web UI" and "MCP wrapping" as v1
-non-goals; both now exist in read-only form via `ui_http` (see the
-`2026-05-12-ui-data-api.md` plan).
+The UI requires a bearer token and accepts only GET requests. It returns
+405 for writes. Check `/v1/health` for service health and
+`/v1/agent-vms` for the VM list. A request to
+`/v1/agent-vms/{session_id}` returns the same fields for one VM. Both
+routes use `sessions_with_latest_run` to read session and run records
+together. The list batches lookups to limit database calls.
+
+Use the `current_run_id` from a VM entry to query
+`/v1/agent-runs/{run_id}`. You can still use that ID after the session
+closes. The response reports the hashes recorded at completion. To
+compare those hashes with files on disk, use the checks in §5.9.
 
 ### 5.11 bailiff — workflow on top of writ
 

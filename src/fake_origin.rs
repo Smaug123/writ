@@ -1,27 +1,11 @@
-//! A locally-served git origin for pipeline tests (test-only).
+//! Serve a Git repository on the loopback interface for tests of staged pushes.
 //!
-//! `prepare_staging_repo` runs a real `git fetch <url> <sha>` to pull
-//! the staged push's prerequisite commit from "GitHub". This module
-//! stands that origin up on `127.0.0.1`: a bare repo with a
-//! deterministic two-commit chain, served over **git's dumb HTTP
-//! protocol** — `git update-server-info` after every mutation plus
-//! verbatim static file service of `info/refs` and `objects/**`. Dumb
-//! HTTP needs no `http-backend` CGI and no upload-pack configuration;
-//! the client walks loose objects by SHA directly, which is exactly
-//! the fetch-by-SHA shape the prepare step issues. (If a future git
-//! version drops dumb-protocol support, swap the serving strategy
-//! behind this same API for a CGI shim — the stage oracle in
-//! `git_push_approve` is protocol-independent.)
+//! The repository starts with a base commit. A matching bundle contains the
+//! proposed change. Use [`FakeOrigin::prereq`] for the expected remote head and
+//! [`FakeOrigin::tip`] for the proposed head. These tests require Git.
 //!
-//! The fixture also produces the matching staged **bundle** (real
-//! `git bundle create` of the commits past the prerequisite), so a
-//! test holds the full staged-push triple: `expected_remote_head` (the
-//! prerequisite), `new_head` (the bundle tip), and the bundle bytes.
-//!
-//! Repos are built with the same hardened, identity-pinned `git`
-//! invocations the walker tests use, so SHAs are deterministic across
-//! runs and machines. Callers must skip when `git` is absent (the
-//! constructor returns `None`), matching the `find_in_path("git")` precedent.
+//! The staging code fetches a commit by ID. Git's static HTTP protocol can serve
+//! the loose objects directly once `git update-server-info` has written the refs.
 
 use crate::test_support::{required_tool, rev_parse, run_git};
 use std::convert::Infallible;

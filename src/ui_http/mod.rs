@@ -1,15 +1,11 @@
-//! Read-only JSON HTTP transport for external UIs.
+//! Read VM and agent run details over HTTP.
 //!
-//! Distinct from the host Unix socket (the primary control plane,
-//! line-delimited JSON, all reads and writes) and the per-VM HTTP
-//! listeners (guest-to-host, bearer-and-subnet-gated, exposes
-//! authority-bearing operations to a managed VM). This listener is
-//! bound to a loopback address, authenticated with a single bearer
-//! token written to a 0600 file at daemon start, and exposes only GET
-//! endpoints that join broker state into JSON suitable for a web UI,
-//! TUI, MCP wrapper, or ad-hoc `curl`.
+//! The daemon listens on a loopback address. Send the bearer token from its UI
+//! token file with each GET request. For example, use `/v1/agent-vms` to find a
+//! session, then follow its `current_run_id` to `/v1/agent-runs/{run_id}`.
 //!
-//! See `docs/plans/2026-05-12-ui-data-api.md` for the design.
+//! These routes only read data. Use the Unix socket client to start a run or
+//! change a session.
 
 mod agent_runs;
 mod agent_vms;
@@ -40,17 +36,11 @@ pub use agent_vms::{AgentVmDetailResponse, AgentVmListResponse, AgentVmRow};
 const UI_HTTP_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 const MAX_UI_HTTP_CONNECTIONS: usize = 64;
 
-/// Bearer token guarding the UI HTTP listener.
-///
-/// Format mirrors [`crate::vm_http::VmHttpBearerToken`]: a `writ-ui-`
-/// prefix followed by two UUID-simple hex strings (64 hex chars = 128
-/// bits each, 256 bits total). The format is incidental — what
-/// matters is that the wire syntax is a single token of unreserved
-/// ASCII characters and that the token is generated from the kernel
-/// CSPRNG.
+/// The secret a UI sends in the `Authorization: Bearer …` header.
 #[derive(Clone, Eq, PartialEq)]
 pub struct UiHttpBearerToken(String);
 
+/// Why a string cannot serve as a UI bearer token.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum UiHttpBearerTokenError {
     #[error("UI HTTP bearer token must not be empty")]
@@ -60,6 +50,7 @@ pub enum UiHttpBearerTokenError {
 }
 
 impl UiHttpBearerToken {
+    /// Generate a fresh UI token for this daemon startup.
     pub fn generate() -> Self {
         Self(format!(
             "writ-ui-{}{}",
@@ -68,6 +59,8 @@ impl UiHttpBearerToken {
         ))
     }
 
+    /// Check that the token is nonempty and contains only bytes allowed in a
+    /// bearer token.
     pub fn new(raw: impl Into<String>) -> Result<Self, UiHttpBearerTokenError> {
         let raw = raw.into();
         if raw.is_empty() {
@@ -79,6 +72,7 @@ impl UiHttpBearerToken {
         Ok(Self(raw))
     }
 
+    /// The token itself, without the `Bearer ` prefix.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -90,6 +84,7 @@ impl std::fmt::Debug for UiHttpBearerToken {
     }
 }
 
+/// Why the daemon could not save its UI token.
 #[derive(Debug, thiserror::Error)]
 pub enum UiHttpBearerWriteError {
     #[error("cannot create UI HTTP bearer parent directory {path:?}: {source}")]
@@ -115,37 +110,12 @@ pub enum UiHttpBearerWriteError {
     },
 }
 
-/// Write `token` to `path` (0600), replacing any prior contents. The
-/// write goes via a sibling temp file followed by `rename`, so a
-/// reader either sees the previous bearer or the new one — never a
-/// half-written body.
+/// Replace the token file atomically with a private file (mode `0600`). Readers
+/// see either the previous token or the complete new token.
 ///
-/// If the parent directory does not exist it is created with mode
-/// `0700`: this directory holds runtime secrets and shares the same
-/// invariant as the socket parent (writ's other startup code refuses
-/// to bind a socket inside a parent with group/world bits). The
-/// parent is then re-stat'd regardless of which branch ran and
-/// rejected if it carries any group/world access bits, because a
-/// shared-writable parent lets a local attacker pre-create the
-/// `.tmp` file as a symlink and observe or substitute the token
-/// before `rename` lands. The post-create re-check closes a TOCTOU
-/// in which a peer races us to `mkdir(parent, 0o777)` between our
-/// `exists()` probe and `DirBuilder::create()` (with `recursive`
-/// set, `create` no-ops on an existing dir without chmod'ing it).
-/// An existing parent is not chmod'd — we don't silently loosen or
-/// tighten a directory the operator already created.
-///
-/// These are hygiene rather than a boundary: a hostile local uid is
-/// out of writ's threat model (`docs/design/architecture.md` §1), and
-/// on macOS an ACL defeats every mode check here anyway. Worth keeping
-/// at this cost; not worth extending.
-///
-/// We unlink any pre-existing `.tmp` (left behind by a previous
-/// crash, or planted by an attacker if the parent's privacy
-/// invariant ever lapses) before opening with `O_CREAT | O_EXCL`,
-/// which refuses to follow symlinks. Combined with the parent
-/// privacy check, this means a successful open returns a fresh
-/// file in our trusted directory.
+/// The parent directory must have no group or other access bits. If it is missing,
+/// this function creates it with mode `0700`. It leaves an existing directory's
+/// permissions unchanged.
 pub fn write_bearer_file(
     path: &Path,
     token: &UiHttpBearerToken,
@@ -166,6 +136,9 @@ pub fn write_bearer_file(
                     source,
                 })?;
         }
+        // Another process could have created the directory since the
+        // existence check. Inspect its actual mode in either case. Mode
+        // bits alone don't account for ACLs (see architecture.md §1).
         let meta =
             std::fs::metadata(parent).map_err(|source| UiHttpBearerWriteError::ParentDir {
                 path: parent.to_path_buf(),
@@ -225,12 +198,7 @@ pub fn write_bearer_file(
     Ok(())
 }
 
-/// Holds the joined data sources that UI HTTP routes read.
-///
-/// `audit` is the SQLite audit log: always present. `agent_vm` is the
-/// running VM daemon: optional, because a broker started without
-/// `agent_vm` configured has no VM listing to expose. The `bearer` is
-/// the token that gates every request.
+/// The audit log, optional VM daemon and token used to answer UI requests.
 #[derive(Clone)]
 pub struct UiHttpService {
     audit: Arc<AuditLog>,
@@ -239,6 +207,8 @@ pub struct UiHttpService {
 }
 
 impl UiHttpService {
+    /// Use `None` for `agent_vm` when the broker runs without VM support. The VM
+    /// list will be empty and recorded runs will still be available.
     pub fn new(
         audit: Arc<AuditLog>,
         agent_vm: Option<Arc<AgentVmDaemon>>,
@@ -251,6 +221,7 @@ impl UiHttpService {
         }
     }
 
+    /// The token clients need for this service.
     pub fn bearer(&self) -> &UiHttpBearerToken {
         &self.bearer
     }
@@ -264,6 +235,7 @@ impl UiHttpService {
     }
 }
 
+/// Why the UI listener could not start.
 #[derive(Debug, thiserror::Error)]
 pub enum UiHttpRuntimeError {
     #[error("cannot bind UI HTTP listener on {addr}: {source}")]
@@ -273,13 +245,15 @@ pub enum UiHttpRuntimeError {
     },
 }
 
+/// Bind the UI listener. Pass a loopback address from the validated configuration.
 pub async fn bind_ui_http_listener(addr: SocketAddr) -> Result<TcpListener, UiHttpRuntimeError> {
     TcpListener::bind(addr)
         .await
         .map_err(|source| UiHttpRuntimeError::Bind { addr, source })
 }
 
-/// Accept-loop entry point. Returns when `shutdown` fires `true`.
+/// Serve UI requests until `shutdown` becomes true or the sender closes. Wait for
+/// active handlers to finish before returning on shutdown.
 pub async fn run_ui_http_until_shutdown(
     listener: TcpListener,
     service: UiHttpService,

@@ -1,34 +1,14 @@
-//! Lock-driven functional core for flake-input provisioning.
+//! Decide whether the broker may fetch the inputs in a committed `flake.lock`.
 //!
-//! The broker provisions a repo's *committed, locked* flake inputs into a
-//! binary cache the no-egress guest can substitute from (see the
-//! flake-input-provisioning plan). Before shelling out to `nix flake
-//! archive`, this module parses `flake.lock`, enumerates the transitive
-//! input graph, and decides — purely, from the lock alone — whether the
-//! provisioning is admissible:
+//! [`FlakeLock::parse`] lists the inputs, including dependencies of dependencies.
+//! [`FlakeProvisionPlan::new`] checks the count and rejects the whole plan if any
+//! input falls outside the public sources the broker supports.
 //!
-//!   * the lock must be present and a supported version (parse, don't
-//!     validate: a stale or missing lock is the caller's to handle, but a
-//!     malformed one fails closed here);
-//!   * the input count must be within the configured bound (a hostile or
-//!     pathological lock cannot make the host fetch unboundedly many
-//!     sources); and
-//!   * every input must be a *public network source*. v1 brokers only
-//!     public inputs, so an input whose locked source statically requires
-//!     credentials (an `ssh`/`git+ssh` transport, or a URL with embedded
-//!     userinfo) is rejected with a clear message rather than handed to a
-//!     fetch that would either prompt or leak; and a *local-filesystem*
-//!     source — a `path` input or a `file://` URL — is rejected too,
-//!     because the lock comes from an untrusted repo and could name a
-//!     broker-local path (`/etc/...`, `~/.ssh/...`) that `nix flake
-//!     archive` would copy into the cache the guest substitutes from.
-//!
-//! Whether a `github:`/`https:` input is *actually* public cannot be known
-//! from the lock — a private GitHub repo locks identically to a public one.
-//! Those are admitted here and fail (clearly) at the fetch if they turn out
-//! to need credentials; this core rejects only what is *statically*
-//! auth-requiring. The output is a [`FlakeProvisionPlan`]: an inert
-//! description of the `nix flake archive` invocation for the edge to run.
+//! For example, a lock that names a local directory could ask Nix to copy files
+//! from the broker into the guest's cache. The broker can reject that request
+//! from the lock alone. A private GitHub repository, on the other hand, looks
+//! just like a public one in the lock. The host must take care to run Nix without
+//! credentials. See [`crate::flake_provision`] for the limits of that isolation.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -38,48 +18,38 @@ use writ_core::byte_size::ByteSize;
 
 use serde::Deserialize;
 
-/// Lock-format versions whose `nodes` graph this module understands. Nix
-/// has used the v5–v7 shape (the node map keyed by id, each non-root node
-/// carrying `locked`/`original`) for years; a version outside this set is
-/// rejected rather than parsed on a guess.
+/// Nix lock formats that describe inputs in a `nodes` map with a `locked` source
+/// for each non-root node.
 const SUPPORTED_LOCK_VERSIONS: &[u64] = &[5, 6, 7];
 
-/// A parsed, structurally-valid `flake.lock` of a supported version: the
-/// classified transitive input graph (every node except the root).
+/// The inputs named in a lock file, including those the broker would refuse.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FlakeLock {
     inputs: Vec<FlakeLockInput>,
 }
 
-/// One node of the input graph, identified by its key in the lock's `nodes`
-/// map, carrying how its locked source would be fetched.
+/// A node in `flake.lock` and the broker's assessment of its source.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FlakeLockInput {
     node_id: String,
     class: FlakeInputClass,
 }
 
-/// How an input's *locked* source is fetched, classified for brokerability.
+/// What the broker can tell about a source before trying to fetch it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FlakeInputClass {
-    /// Fetchable from a public network source without credentials: a public
-    /// forge shorthand (`github`/`gitlab`/`sourcehut`) or an `http(s)` URL
-    /// with no embedded userinfo.
+    /// The broker may try to fetch this source without credentials. The named
+    /// repository could still be private.
     Public { source_type: String },
-    /// Statically needs credentials: an `ssh`/`git+ssh` transport or a URL
-    /// carrying embedded `user[:pass]@` userinfo.
+    /// The URL specifies credentials or uses a transport such as SSH.
     RequiresCredentials { reason: String },
-    /// A source this version does not provision: a local-filesystem source (a
-    /// `path` input or a `file://` URL, which an untrusted lock could point at
-    /// broker-local files to copy into the guest-visible cache), an unresolved
-    /// `indirect` registry reference, an unknown type, or a URL input with no
-    /// URL.
+    /// The broker refuses this input. For example, it may name a local path or
+    /// lack a hash that fixes the contents.
     Unsupported { reason: String },
 }
 
-/// Bounds enforced fail-closed on a provisioning run. `max_input_count` is
-/// enforced here in the functional core (from the lock); `max_total_bytes`
-/// and `timeout` are enforced at the edge that runs `nix`.
+/// Limits on the number of inputs, archive size and time Nix may run for one
+/// request.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct FlakeProvisionBounds {
     max_input_count: usize,
@@ -87,10 +57,8 @@ pub struct FlakeProvisionBounds {
     timeout: Duration,
 }
 
-/// An inert description of the `nix flake archive` invocation that provisions
-/// a flake's locked inputs into a broker-local binary cache. Built only from
-/// an already-validated lock and absolute paths, so constructing one is the
-/// pre-flight gate: if `new` returns `Ok`, the run is admissible.
+/// A proposed `nix flake archive` command for a lock that passed the broker's
+/// checks. Building the plan leaves the filesystem and network untouched.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FlakeProvisionPlan {
     nix_program: PathBuf,
@@ -100,6 +68,7 @@ pub struct FlakeProvisionPlan {
     bounds: FlakeProvisionBounds,
 }
 
+/// A malformed lock or a reason the broker cannot fetch its inputs.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum FlakeLockError {
     #[error("flake.lock is empty; v1 requires a committed flake.lock")]
@@ -129,6 +98,7 @@ pub enum FlakeLockError {
     UnsupportedInput { node: String, reason: String },
 }
 
+/// Which limit was set to zero.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum FlakeProvisionBoundsError {
     #[error("maximum flake input count must be greater than zero")]
@@ -139,6 +109,7 @@ pub enum FlakeProvisionBoundsError {
     EmptyTimeout,
 }
 
+/// A directory or lock that prevents the broker from planning an archive.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum FlakeProvisionPlanError {
     #[error("flake directory must be an absolute path: {0}")]
@@ -184,10 +155,9 @@ struct RawLocked {
 }
 
 impl FlakeLock {
-    /// Parse and structurally validate `flake.lock` bytes, classifying every
-    /// input by how its locked source is fetched. Does *not* apply bounds or
-    /// the public-only policy — that is [`FlakeProvisionPlan::new`], so the
-    /// "what the lock says" and "is it admissible" concerns stay separate.
+    /// Read a lock in format 5, 6 or 7 and classify each non-root node. A
+    /// successful parse can include unsupported inputs. Call
+    /// [`Self::check_provisionable`] before asking Nix to fetch them.
     pub fn parse(bytes: &[u8]) -> Result<Self, FlakeLockError> {
         if bytes.iter().all(u8::is_ascii_whitespace) {
             return Err(FlakeLockError::Empty);
@@ -231,18 +201,18 @@ impl FlakeLock {
         Ok(Self { inputs })
     }
 
+    /// All non-root nodes in order by node ID.
     pub fn inputs(&self) -> &[FlakeLockInput] {
         &self.inputs
     }
 
+    /// Number of non-root nodes, counting a shared dependency once per node.
     pub fn input_count(&self) -> usize {
         self.inputs.len()
     }
 
-    /// Check the lock against a bound and the public-only policy, returning
-    /// the first offending input as a clear error. Used by
-    /// [`FlakeProvisionPlan::new`]; exposed for callers that want the gate
-    /// without building a plan.
+    /// Check the total input count first, then report the first source the broker
+    /// refuses in node ID order.
     pub fn check_provisionable(&self, max_input_count: usize) -> Result<(), FlakeLockError> {
         let count = self.inputs.len();
         if count > max_input_count {
@@ -273,10 +243,12 @@ impl FlakeLock {
 }
 
 impl FlakeLockInput {
+    /// The key of this input in the lock file's `nodes` map.
     pub fn node_id(&self) -> &str {
         &self.node_id
     }
 
+    /// Whether the broker may try to fetch this input and why.
     pub fn class(&self) -> &FlakeInputClass {
         &self.class
     }
@@ -290,11 +262,8 @@ fn classify_locked(node_id: &str, locked: &RawLocked) -> Result<FlakeInputClass,
         });
     };
     let class = match source_type {
-        // Public forge shorthands fetch credential-free for public repos.
-        // A private repo locks identically; that surfaces at the fetch, not
-        // here (see the module docs). Require the rev + narHash content pins
-        // so an unpinned (stale/hostile) node cannot pass as a locked input,
-        // and SSRF-check any self-hosted `host` override.
+        // A forge can be self-hosted. Check a custom host as well as the revision
+        // and content hash, even when the type is simply `github`.
         "github" | "gitlab" | "sourcehut" => {
             if let Some(reason) = unpinned_reason(node_id, source_type, locked, true) {
                 FlakeInputClass::Unsupported { reason }
@@ -313,18 +282,15 @@ fn classify_locked(node_id: &str, locked: &RawLocked) -> Result<FlakeInputClass,
                 }
             }
         }
-        // Local filesystem source. It needs no network, but the lock comes
-        // from an untrusted repo and could name a broker-local path; archiving
-        // it would copy broker files into the cache the guest substitutes
-        // from. v1 provisions only public network inputs, so reject it.
+        // A local path in the repository's lock could copy broker files into the
+        // guest's cache.
         "path" => FlakeInputClass::Unsupported {
             reason: format!(
                 "local `path` input {node_id:?} is not provisioned in v1 \
                  (a host-local path could copy broker files into the guest-visible cache)"
             ),
         },
-        // URL-bearing fetchers: brokerable only over a credential-free
-        // transport, when locked, to a public host.
+        // Check the transport and destination for sources specified by URL.
         "tarball" | "file" | "git" | "mercurial" => {
             classify_url_source(node_id, source_type, locked)
         }
@@ -438,14 +404,12 @@ fn classify_url_source(node_id: &str, source_type: &str, locked: &RawLocked) -> 
     }
 }
 
-/// True if the host in `{scheme}://{rest}` is one an untrusted lock must not
-/// steer a host-side fetch at. `rest` is everything after `://`; re-serialising
-/// with the bare `scheme` (`http`/`https`) lets the url crate apply WHATWG
-/// special-host canonicalisation — the same normalisation libcurl/Nix do — so
-/// integer/hex/octal IPv4 aliases (`2130706433`, `0x7f000001`) and
-/// query/fragment-smuggled authorities resolve to their real host before the
-/// range check. A parse failure or hostless URL fails closed.
+/// Return true if the URL is malformed, lacks a host, or names a host the broker
+/// refuses. Pass the part following `://` as `rest`.
 fn disallowed_url_host(scheme: &str, rest: &str) -> bool {
+    // Parse with the plain HTTP(S) scheme so the URL parser normalises unusual
+    // spellings of IP addresses and separates the query and fragment before we
+    // check the host.
     match reqwest::Url::parse(&format!("{scheme}://{rest}")) {
         Ok(url) => url.host_str().is_none_or(is_disallowed_host),
         Err(_) => true,
@@ -515,6 +479,7 @@ fn is_unique_local_v6(v6: std::net::Ipv6Addr) -> bool {
 }
 
 impl FlakeProvisionBounds {
+    /// Set the limits for one run. Each must be greater than zero.
     pub fn new(
         max_input_count: usize,
         max_total_bytes: ByteSize,
@@ -536,23 +501,26 @@ impl FlakeProvisionBounds {
         })
     }
 
+    /// Maximum number of non-root nodes in the lock.
     pub fn max_input_count(&self) -> usize {
         self.max_input_count
     }
 
+    /// Maximum size of one completed archive before publication.
     pub fn max_total_bytes(&self) -> ByteSize {
         self.max_total_bytes
     }
 
+    /// How long the broker lets `nix flake archive` run.
     pub fn timeout(&self) -> Duration {
         self.timeout
     }
 }
 
 impl FlakeProvisionPlan {
-    /// Build the provisioning plan, gating on absolute paths and the lock's
-    /// admissibility (bound + public-only). An `Ok` result is the proof that
-    /// the run may proceed.
+    /// Require absolute paths for both directories and check the lock against the
+    /// input limit and source policy. The caller supplies the lock from the
+    /// checkout in `flake_dir`.
     pub fn new(
         nix_program: PathBuf,
         flake_dir: PathBuf,
@@ -576,47 +544,43 @@ impl FlakeProvisionPlan {
         })
     }
 
+    /// The Nix executable supplied by the caller.
     pub fn nix_program(&self) -> &Path {
         &self.nix_program
     }
 
+    /// Checkout containing the flake and its committed lock.
     pub fn flake_dir(&self) -> &Path {
         &self.flake_dir
     }
 
+    /// Shared binary cache where the broker will publish the archive.
     pub fn cache_dir(&self) -> &Path {
         &self.cache_dir
     }
 
+    /// Number of inputs declared in the lock.
     pub fn input_count(&self) -> usize {
         self.input_count
     }
 
+    /// Resource limits for this run.
     pub fn bounds(&self) -> FlakeProvisionBounds {
         self.bounds
     }
 
-    /// The argv (excluding the program) for `nix flake archive`, targeting
-    /// `archive_to` via `--to`.
+    /// Arguments for `nix flake archive`, excluding the executable. Supply an
+    /// absolute staging directory as `archive_to`. Publish its contents to
+    /// [`Self::cache_dir`] only after checking the archive.
     ///
-    /// The target is a parameter rather than `cache_dir` so the edge can
-    /// archive into a staging directory and publish atomically into the final
-    /// `cache_dir` only after the run is verified and audited — `nix` must
-    /// never write straight into the guest-visible cache.
-    ///
-    /// `--no-update-lock-file` is load-bearing: with it, a `flake.nix` and
-    /// `flake.lock` that disagree fail closed instead of letting Nix resolve
-    /// and archive an *updated* lock graph in memory — provisioning inputs
-    /// that are not in the committed, reviewed lock. The experimental-feature
-    /// flags make the command work on a host whose `nix.conf` has not opted
-    /// into flakes; `allow-import-from-derivation=false` keeps input
-    /// discovery from triggering a build on hostile input.
+    /// Nix must refuse a flake that requires changes to the committed lock.
     pub fn nix_archive_args(&self, archive_to: &Path) -> Vec<OsString> {
         vec![
             OsString::from("--extra-experimental-features"),
             OsString::from("nix-command"),
             OsString::from("--extra-experimental-features"),
             OsString::from("flakes"),
+            // Input discovery must never trigger builds on the host.
             OsString::from("--option"),
             OsString::from("allow-import-from-derivation"),
             OsString::from("false"),
@@ -624,6 +588,7 @@ impl FlakeProvisionPlan {
             OsString::from("archive"),
             OsString::from("--to"),
             OsString::from(file_url(archive_to)),
+            // Even an in-memory update could fetch inputs we didn't check.
             OsString::from("--no-update-lock-file"),
             self.flake_dir.as_os_str().to_os_string(),
         ]

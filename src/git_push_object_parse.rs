@@ -1,25 +1,12 @@
-//! Pure parsers for the on-disk byte format of git commit and tree
-//! objects, plus their inverses.
+//! Decode the commit and tree bytes Git returns for a staged bundle.
 //!
-//! The walker that replays a staging repo onto GitHub never sees git
-//! objects directly: it asks a [`crate::git_push_walker::GitObjectSource`]
-//! for typed `StagingCommit` / `StagingTree` values and lets the
-//! source decide how to decode the raw bytes a `git cat-file` (or
-//! similar) returns. This module contains the byte → struct half of
-//! that decoder, isolated from any I/O so the same code is shared
-//! between the production source, dry-run oracles, and property
-//! tests.
+//! A [`crate::git_push_walker::GitObjectSource`] reads the raw bytes and calls
+//! these parsers before replay. The guest supplied the bundle. Reject invalid
+//! fields such as unusable tree names or malformed time-zone offsets so replay
+//! cannot silently change their meaning.
 //!
-//! Each `parse_*` function has a `serialize_*` inverse, and a
-//! property test asserts `parse(serialize(x)) == x` over a large
-//! generator-supplied population. That oracle is the main correctness
-//! lever here: the staging repo is untrusted (it is materialised
-//! inside the guest VM from data the agent controls), so a parser
-//! that silently re-shapes invalid input could let an attacker
-//! launder a different valid object out of an invalid one. We
-//! therefore validate aggressively at the boundary — see
-//! [`validate_tree_entry_name`] and [`parse_tz_offset`] for two
-//! concrete examples — and reject anything `git fsck` would.
+//! The parsers run without a repository or a Git process. Tests serialise
+//! generated objects and check that parsing recovers the same values.
 
 use std::num::ParseIntError;
 

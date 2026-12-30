@@ -1,10 +1,5 @@
-//! Test scaffolding shared by this crate's tests and, through the
-//! `test-support` feature, by downstream crates' tests (bailiff).
-//!
-//! Nothing here is compiled into a production build. Each item exists because
-//! the same helper had been re-typed in several test modules, and copies drift:
-//! one PATH lookup accepted non-executable files, one `create_dir` was
-//! recursive and another was not. One definition, one behaviour.
+//! Set up a local broker, Git repository or sample request for a test. Downstream
+//! tests can enable the `test-support` feature to use these helpers.
 
 mod broker;
 mod fixtures;

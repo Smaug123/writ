@@ -1,43 +1,14 @@
-//! Production [`GitObjectSource`] backed by a long-lived
-//! `git cat-file --batch` subprocess against the staging repo.
+//! Read staged Git objects through one `git cat-file --batch` process.
 //!
-//! Each [`CatFileObjectSource`] owns one child. Trait calls serialise
-//! through an interior [`tokio::sync::Mutex`] so the request/response
-//! framing on the child's pipes is never interleaved between
-//! concurrent callers. The walker uses this source serially in
-//! practice, but the trait gives `&self`, so the mutex is the only
-//! way to keep the framing invariant locally checkable.
+//! Open a [`CatFileObjectSource`] for each staging repository and use
+//! [`GitObjectSource`] to read commits, trees and blobs. Calls share a process
+//! and run one at a time, so each caller receives the response to its own
+//! request.
 //!
-//! ## Functional core
-//!
-//! The bytes-to-objects translation lives in
-//! `crate::git_push_object_parse` — pure functions over
-//! `&[u8]` so property tests can drive them without any I/O. This
-//! module is purely the imperative shell that hands them the bytes a
-//! `git cat-file --batch` reply produced.
-//!
-//! ## Cat-file batch protocol
-//!
-//! `git cat-file --batch` reads SHA-per-line requests on stdin and
-//! emits one of:
-//!
-//! * `<sha> SP <type> SP <size> LF` followed by exactly `<size>` raw
-//!   bytes and a single trailing LF, when the object exists.
-//! * `<sha> SP missing LF` when the SHA is not in the object
-//!   database.
-//! * `<sha> SP ambiguous LF` when an abbreviated SHA matches more
-//!   than one object. We never pass abbreviated SHAs so this is
-//!   treated as a malformed response rather than a normal case.
-//!
-//! ## Cancellation
-//!
-//! Dropping a future that is partway through `read_*` while the
-//! child is mid-response leaves the framing out of sync: the next
-//! request would read the leftover bytes as a response header. We
-//! do not attempt to recover; the walker runs to completion before
-//! the source is dropped, and a cancellation in that path indicates
-//! a bug elsewhere. The mutex guard releases on cancel, so the type
-//! is sound — just unusable thereafter.
+//! If you cancel an in-flight read, discard the source. Part of the reply could
+//! still be in the pipe and be mistaken for the next header. A timeout also makes
+//! the reader unusable. Call [`CatFileObjectSource::close`] when finished to
+//! check the child’s exit status.
 
 use std::ffi::OsString;
 use std::io;
@@ -59,38 +30,17 @@ use crate::process_supervisor::{
 };
 use crate::vm_git::GitObjectId;
 
+/// A single Git process and the pipes used for its requests and replies.
 pub struct CatFileObjectSource {
-    /// Process group id of the cat-file leader. The child is spawned
-    /// with `process_group(0)`, so this equals the leader's pid and is
-    /// inherited by any helper the leader forks (or by anything inside
-    /// the configured `git_program` if it is a wrapper script). Stored
-    /// at the top level so [`Drop`] can `killpg` the whole group
-    /// without needing access to the child through the mutex.
+    /// The leader’s PID is also the process group ID. Keep it outside the mutex
+    /// so cleanup can signal helpers even if the lock is held.
     pgid: libc::pid_t,
-    /// Hard cap on the declared (uncompressed) size of any single
-    /// `cat-file` response payload. The staging repo is built from
-    /// an untrusted bundle, so the size field in a cat-file header
-    /// is attacker-controlled; without this cap a small compressed
-    /// pack could declare a multi-gigabyte object and OOM the
-    /// broker on the pre-allocation in `read_object_raw`. The first
-    /// header that exceeds this cap poisons the source: subsequent
-    /// reads return [`GitObjectSourceError::Poisoned`] and the
-    /// cat-file process group is killed, because the wire framing
-    /// is no longer recoverable (the declared payload bytes never
-    /// came out of stdout).
+    /// Maximum uncompressed bytes to accept for one object. The guest controls
+    /// the bundle, so check the declared size before allocating space for the
+    /// reply.
     max_object_bytes: u64,
-    /// Per-object ceiling on the `git cat-file --batch`
-    /// request/response exchange. The child reads a *local* object DB,
-    /// so a healthy reply is effectively instantaneous; a read that
-    /// blocks past this bound means the child has wedged mid-response
-    /// (a git bug, a stuck disk, a hostile wrapper behind
-    /// `git_program`). Because [`read_object_raw`](Self::read_object_raw)'s
-    /// pipe awaits are otherwise unbounded, this is the only thing that
-    /// stops a stalled child from parking its caller — and, up the
-    /// stack, an approve that is holding an active grant — forever.
-    /// Deliberately *per object*, not per traversal: the walker's
-    /// GitHub uploads carry their own (larger) budgets and must not be
-    /// folded into this one.
+    /// Time limit for a single object request and response. A stalled read must
+    /// not leave approval waiting indefinitely.
     read_timeout: Duration,
     /// `None` once [`close`](Self::close) has consumed the child. Drop
     /// uses this discriminator to decide whether to send SIGKILL: a
@@ -111,6 +61,7 @@ struct CatFileChild {
     poisoned: bool,
 }
 
+/// Why the Git object reader could not start.
 #[derive(Debug, thiserror::Error)]
 pub enum OpenError {
     /// The `git` program could not be located or canonicalized under
@@ -129,10 +80,7 @@ pub enum OpenError {
     MissingStdout,
 }
 
-/// Failures from [`CatFileObjectSource::close`].
-///
-/// `NonZeroExit` is the only one that says anything about the child's
-/// own behaviour; the rest are the reaping sequence failing under us.
+/// A failure to collect the Git process’s status or an unsuccessful exit.
 #[derive(Debug, thiserror::Error)]
 pub enum CloseError {
     #[error("`git cat-file --batch` could not be reaped: {0}")]
@@ -142,18 +90,9 @@ pub enum CloseError {
 }
 
 impl CatFileObjectSource {
-    /// Spawn `git -C <staging_repo> cat-file --batch` under the
-    /// hardened clean-Git environment.
-    ///
-    /// The child runs from `/`, has its environment cleared down to
-    /// the `CLEAN_GIT_CONFIG_ENV` entries, and is placed in a
-    /// fresh process group so a runaway helper cannot outlive its
-    /// leader. The source's [`Drop`] impl sends SIGKILL to the
-    /// *process group* (`killpg`), not just the leader pid; this is
-    /// the only thing that catches a helper Git forks (or anything a
-    /// wrapper script behind `git_program` spawns) before the source
-    /// is dropped. `kill_on_drop(true)` is left on so tokio reaps the
-    /// leader after our `killpg` runs and avoids a zombie.
+    /// Start Git against `staging_repo` in a clean environment. Limit each object
+    /// to `max_object_bytes` uncompressed bytes and each exchange to
+    /// `read_timeout`.
     pub async fn open(
         staging_repo: &Path,
         git_program: &Path,
@@ -201,24 +140,8 @@ impl CatFileObjectSource {
         })
     }
 
-    /// Close the child gracefully: drop stdin to signal EOF, wait
-    /// for the leader to exit without reaping, SIGKILL anything
-    /// else in the process group, then reap the leader. Returns
-    /// the exit status as an error if the child exited non-zero.
-    ///
-    /// The waitid-then-killpg-then-wait ordering keeps the leader's
-    /// pid claimed by the leader (un-reaped) while we send
-    /// `killpg`, which is the only way to avoid a pid-recycle race
-    /// where the kernel could reuse the leader's pid for an
-    /// unrelated process group between `wait()` and `killpg`. Both
-    /// steps come from `crate::process_supervisor`; that ordering
-    /// subtlety cannot afford a second implementation.
-    ///
-    /// Cancellation safety: from the moment we take ownership of
-    /// the child the source's outer [`Drop`] is disarmed (`inner`
-    /// is `None`), so a local `ProcessGroupCleanupGuard` takes
-    /// over and SIGKILLs the process group if anything between here
-    /// and the final `disarm()` panics or has its await cancelled.
+    /// Finish reading, stop the process group and check the exit status of the
+    /// Git process. An unsuccessful exit returns [`CloseError::NonZeroExit`].
     pub async fn close(mut self) -> Result<(), CloseError> {
         let pgid = self.pgid;
         let mutex = self
@@ -233,23 +156,13 @@ impl CatFileObjectSource {
         } = mutex.into_inner();
         drop(stdin);
         drop(stdout);
-        // IMPORTANT: declare `guard` AFTER `child`. Locals drop in
-        // reverse declaration order, so this ordering ensures that
-        // on any panic or future-cancellation between here and
-        // `guard.disarm()` below, `guard` is dropped first — its
-        // `killpg(pgid, SIGKILL)` runs while the leader pid is still
-        // un-reaped (so the pgid still belongs to our group), and
-        // only afterwards does `child` drop, with tokio's
-        // `kill_on_drop(true)` reaping the leader. Reversing this
-        // order would let `child` drop first: the kernel would free
-        // the leader's pid (and therefore the pgid), and `guard`'s
-        // later `killpg` could then hit an unrelated process group
-        // that recycled the pid.
+        // Declare the guard after the child so it drops first on cancellation or
+        // panic. It must signal the process group while the leader’s PID is still
+        // reserved. Otherwise Tokio could reap the child first and allow the
+        // kernel to reuse the ID.
         let mut guard = ProcessGroupCleanupGuard::new(pgid);
 
-        // Observe the leader's exit without reaping. While its pid
-        // remains claimed, the pgid is stable, so the subsequent
-        // killpg cannot hit an unrelated recycled group.
+        // Keep the leader unreaped until the group signal has been sent.
         if wait_for_pid_exit_no_reap(pgid).await? {
             guard.tolerate_empty_group();
         }
@@ -326,11 +239,8 @@ impl CatFileObjectSource {
             return Err(GitObjectSourceError::Poisoned);
         }
 
-        // Bound the whole request/response exchange for this one
-        // object. `read_object_body`'s pipe awaits are individually
-        // unbounded, so a child that wedges mid-response would block
-        // here forever; the deadline is the source's only liveness
-        // guarantee. See [`read_timeout`](Self::read_timeout).
+        // Time the whole exchange. A stalled response body must count against the
+        // same limit as its header.
         let outcome = tokio::time::timeout(
             self.read_timeout,
             read_object_body(
@@ -366,16 +276,9 @@ impl CatFileObjectSource {
     }
 }
 
-/// The pipe I/O for a single `git cat-file --batch` object read,
-/// factored out of [`CatFileObjectSource::read_object_raw`] so the
-/// caller can wrap the entire exchange in a single per-object deadline.
-///
-/// Every `await` in here is an unbounded pipe operation; the caller is
-/// responsible for the timeout and for the poison-plus-kill cleanup a
-/// timeout demands. The one cleanup this function owns itself is the
-/// over-limit case, which corrupts the framing synchronously (we refuse
-/// to drain a payload we just told the child to send) and so must
-/// poison + kill before it can return.
+/// Exchange one object ID for one Git reply. A successful header names the ID,
+/// type and size, followed by exactly that many bytes and a newline. A missing
+/// object has no body. We send full IDs, so an ambiguous reply is an error.
 async fn read_object_body(
     child: &mut CatFileChild,
     sha: &GitObjectId,

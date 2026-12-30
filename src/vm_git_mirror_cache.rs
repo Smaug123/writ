@@ -1,31 +1,14 @@
-//! A `(repo, rev)`-keyed on-disk cache of bare `git clone --mirror`
-//! repositories.
+//! Reuse a bare Git mirror when the VM asks the broker for a flake’s locked
+//! inputs.
 //!
-//! The broker already clones every requested repo into a bare mirror to build
-//! the guest's bundle, then discards it. Flake-input provisioning needs that
-//! same checkout again — to read `flake.lock` and run `nix flake archive` — so
-//! this cache retains the mirror under a key derived from the repository and
-//! the resolved commit, letting a later provision step reuse it without a
-//! second fetch. Keying by `(repo, rev)` lets many concurrent VMs that clone
-//! the same flake at the same commit share one mirror, while a moved branch
-//! gets a fresh entry (so a still-running VM's older revision stays available).
+//! The broker already needs a mirror to build a clone bundle. Keep it under a key
+//! made from the repository and resolved commit. If another VM requests the same
+//! revision, the broker can reuse the mirror. If the branch advances, the new
+//! commit gets a separate entry.
 //!
-//! The store is just a directory on disk: there is no shared in-memory state,
-//! so concurrent broker tasks coordinate purely through atomic filesystem
-//! operations — each insert stages a complete entry in a private temp
-//! directory and publishes it with a single `rename`, deduping clones of the
-//! same key. A crash mid-publish can only leave a discardable `.staging-*`
-//! directory, which a later insert sweeps.
-//!
-//! Eviction ([`MirrorCache::evict_to_bounds`]) is bounded by both an entry
-//! count and a total-byte budget, evicting oldest-first. It coordinates with
-//! in-flight provisions through an in-memory [`MirrorPins`] registry: a
-//! provision pins an entry's slug for the duration of its `git clone --local`
-//! materialise, and eviction skips any pinned slug, so GC can never delete a
-//! mirror out from under a running clone. The pin check and the entry's
-//! atomic rename-aside happen under the same lock, so a pin taken after the
-//! rename simply finds the entry gone (the provision then sees a cache miss and
-//! degrades) rather than racing a half-deleted mirror.
+//! Share one [`MirrorPins`] registry between callers. Pin the key before looking
+//! up a mirror and keep the guard until the local clone finishes. Eviction skips
+//! pinned entries.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -55,13 +38,11 @@ const DELETING_PREFIX: &str = ".deleting-";
 /// belong to a live insert; the margin is generous to tolerate slow disks.
 const STALE_STAGING_AGE: Duration = Duration::from_secs(3600);
 
-/// A resolved Git commit hash (the output of `git rev-parse`). Parsed, not
-/// validated: an interior value is always 40 (SHA-1) or 64 (SHA-256) lowercase
-/// hex characters, so it is safe to embed in a cache key without further
-/// sanitising.
+/// A full Git commit ID suitable for a cache key.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct GitCommitSha(String);
 
+/// The supplied text could not be parsed as a full lowercase Git commit ID.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum GitCommitShaError {
     #[error("git commit sha must be 40 or 64 lowercase hex characters, got {0:?}")]
@@ -69,10 +50,8 @@ pub enum GitCommitShaError {
 }
 
 impl GitCommitSha {
-    /// Parse `git rev-parse` output (or any candidate commit hash). Trims
-    /// surrounding whitespace — `git` appends a newline — then requires exactly
-    /// 40 or 64 lowercase hex characters. `git` always prints lowercase, so
-    /// requiring it keeps the canonical form unambiguous for keying.
+    /// Strip surrounding whitespace, including the newline from `git rev-parse`,
+    /// then require 40 or 64 lowercase hexadecimal digits.
     pub fn parse(raw: &str) -> Result<Self, GitCommitShaError> {
         let trimmed = raw.trim();
         let len_ok = trimmed.len() == 40 || trimmed.len() == 64;
@@ -86,21 +65,21 @@ impl GitCommitSha {
         }
     }
 
+    /// The full ID without surrounding whitespace.
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-/// The filesystem-safe key for a cached mirror, derived from the case-folded
-/// repository identity and the resolved commit. The slug is a SHA-256 hex
-/// digest, so it can never escape the cache root via a crafted repository name
-/// and two distinct `(repo, rev)` pairs never collide in practice.
+/// A directory key for one repository at one resolved commit.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct MirrorCacheKey {
     slug: String,
 }
 
 impl MirrorCacheKey {
+    /// Build a key that treats `Owner/Repo` and `owner/repo` as the same
+    /// repository.
     pub fn new(repo: &RepoRef, rev: &GitCommitSha) -> Self {
         // The canonical (case-folded) repo identity matches GitHub's own
         // resolution, so `Owner/Repo` and `owner/repo` at the same commit share
@@ -118,7 +97,7 @@ impl MirrorCacheKey {
     }
 }
 
-/// Outcome of an [`MirrorCache::insert`].
+/// Whether [`MirrorCache::insert`] installed or reused a mirror.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum MirrorCacheInsertion {
     /// The mirror was moved into the cache and now backs this key.
@@ -130,16 +109,8 @@ pub enum MirrorCacheInsertion {
     AlreadyPresent,
 }
 
-/// In-memory record of which cache entries (by slug) an in-flight provision is
-/// mid-materialising, so [`MirrorCache::evict_to_bounds`] never deletes a mirror
-/// out from under a running `git clone --local`. Shared (cheap `Arc` clone)
-/// between the clone handler that runs eviction and the provision path that
-/// pins; broker-wide, since a clone in one session may evict while another
-/// session provisions the same `(repo, rev)`.
-///
-/// The map holds a *reference count* per slug: two VMs provisioning the same
-/// commit concurrently both pin it, and the entry stays protected until the
-/// last guard drops.
+/// Tracks mirrors in use across the broker’s sessions. If two VMs pin the same
+/// mirror, eviction must wait until both guards are dropped.
 #[derive(Clone, Default)]
 pub struct MirrorPins {
     pinned: Arc<Mutex<HashMap<String, usize>>>,
@@ -150,21 +121,21 @@ pub struct MirrorPins {
     gc: Arc<Mutex<()>>,
 }
 
-/// Holds a pin on one slug for its lifetime; dropping it releases the pin.
+/// Protects one mirror from eviction until this guard is dropped.
 pub struct MirrorPinGuard {
     pins: MirrorPins,
     slug: String,
 }
 
 impl MirrorPins {
+    /// Create an empty registry to share across sessions.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Pin `slug` until the returned guard is dropped. Acquire this *before*
-    /// [`MirrorCache::get`] and hold it across the materialise, so eviction
-    /// (which checks the pin set under the same lock) cannot remove the entry
-    /// while the clone reads it.
+    /// Protect the entry named `slug` from eviction. Pin before
+    /// [`MirrorCache::get`] and keep the guard until the local clone finishes. A
+    /// pin does not guarantee that the entry is already present.
     pub fn pin(&self, slug: &str) -> MirrorPinGuard {
         *self.pinned_lock().entry(slug.to_string()).or_insert(0) += 1;
         MirrorPinGuard {
@@ -197,9 +168,7 @@ impl Drop for MirrorPinGuard {
     }
 }
 
-/// The size budget an eviction pass holds the mirror store under: an entry
-/// count *and* a total-byte ceiling. Eviction removes oldest-first until the
-/// store is at or under both (skipping pinned entries).
+/// Maximum entry count and total size to aim for when evicting unused mirrors.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct MirrorCacheBounds {
     max_entries: usize,
@@ -207,6 +176,7 @@ pub struct MirrorCacheBounds {
 }
 
 impl MirrorCacheBounds {
+    /// Set both limits. The cache may exceed them while entries remain pinned.
     pub fn new(max_entries: usize, max_bytes: ByteSize) -> Self {
         Self {
             max_entries,
@@ -222,56 +192,45 @@ pub struct MirrorEvictionOutcome {
     pub evicted: usize,
     /// Total bytes the removed entries occupied.
     pub bytes_freed: u64,
-    /// Entries that would have been evicted but were pinned by an in-flight
-    /// provision, so they were left in place — the store may stay over budget
-    /// until they are unpinned.
+    /// Mirrors kept because callers still held pins. These can leave the cache
+    /// over budget.
     pub retained_pinned: usize,
 }
 
-/// A `(repo, rev)`-keyed cache of bare mirrors rooted at a directory. Cheap to
-/// clone (just a path); all on-disk state lives under the root, and the only
-/// in-memory coordination — pins for eviction — is passed in explicitly via
-/// [`MirrorPins`] rather than held here, so the cache stays a comparable value.
+/// Bare mirrors stored on disk under a shared root, keyed by repository and
+/// commit.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MirrorCache {
     root: PathBuf,
 }
 
 impl MirrorCache {
+    /// Choose the cache directory without creating it.
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
     }
 
+    /// The configured cache root.
     pub fn root(&self) -> &Path {
         &self.root
     }
 
-    /// Return the path to the retained bare mirror for `key`, if one is cached.
-    /// The caller should materialise an *independent* tree from it promptly (see
-    /// [`crate::flake_materialize`]) rather than hold the path: bounded eviction
-    /// (`evict_to_bounds`) or an external GC pass can reclaim the mirror, and a
-    /// local clone is unaffected by that whereas the returned path is not.
+    /// Find the bare mirror for `key`. Keep a [`MirrorPinGuard`] while making an
+    /// independent local clone. An unprotected path can disappear during
+    /// eviction.
     pub fn get(&self, key: &MirrorCacheKey) -> Option<PathBuf> {
         let mirror = self.root.join(key.slug()).join(MIRROR_DIR_NAME);
         mirror.is_dir().then_some(mirror)
     }
 
-    /// Publish a freshly-cloned bare mirror into the cache under `key`. A
-    /// *complete* entry is staged in a private temp directory and published with
-    /// a single atomic `rename`, so concurrent clones of the same `(repo, rev)`
-    /// resolve to one winner and a crash or lost race can only leave a
-    /// discardable `.staging-*` directory — never a half-built slot that would
-    /// shadow the key. Losers (and the fast-path case where a complete entry
-    /// already exists) see [`MirrorCacheInsertion::AlreadyPresent`].
+    /// Publish a complete mirror atomically. If another caller already stored the
+    /// same key, keep its entry and return
+    /// [`MirrorCacheInsertion::AlreadyPresent`].
     ///
-    /// `src_mirror` is moved, and on the race-loser path may be consumed even
-    /// though the existing entry is kept — so the caller must clean up its own
-    /// work directory regardless of the outcome rather than rely on
-    /// `src_mirror` surviving. When `src_mirror` is on the cache root's
-    /// filesystem the move is an atomic rename; when it is on a different
-    /// filesystem (a separate cache volume), the stage falls back to a
-    /// recursive copy. The staging-to-entry publish is always same-filesystem
-    /// and atomic either way.
+    /// Clean up the source working directory regardless of the result. A
+    /// concurrent insertion can win after this call has already moved
+    /// `src_mirror`. Across filesystems the cache copies the files before
+    /// publishing them.
     pub fn insert(
         &self,
         key: &MirrorCacheKey,
@@ -324,19 +283,9 @@ impl MirrorCache {
         }
     }
 
-    /// Evict oldest-first until the store is at or under `bounds`, skipping any
-    /// entry pinned by an in-flight provision. The whole pass runs under the
-    /// `pins` GC lock, so concurrent passes serialize rather than each acting on
-    /// the same stale over-budget snapshot and over-evicting. Each victim is
-    /// claimed under the `pins` map lock — renamed aside to a `.deleting-*` slot
-    /// atomically with the pin check — and removed afterwards, so the map lock is
-    /// held only for fast metadata operations and a pin taken after the claim
-    /// finds the entry gone (its provision then sees a cache miss and degrades)
-    /// rather than racing a half-deleted mirror. If every over-budget candidate
-    /// is pinned the store stays over budget until they unpin; the
-    /// [`MirrorEvictionOutcome`] reports that so the caller can log it.
-    /// Best-effort: a stale-leftover sweep runs first, and unreadable or racing
-    /// entries are skipped.
+    /// Remove the oldest unpinned mirrors until both limits are met. Pass the
+    /// same registry used by callers reading mirrors. This is best effort. Pinned
+    /// or unreadable entries can leave the cache over budget.
     pub fn evict_to_bounds(
         &self,
         pins: &MirrorPins,

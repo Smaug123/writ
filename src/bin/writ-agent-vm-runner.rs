@@ -1,7 +1,5 @@
-//! Manual unprivileged runner for Apple-container agent VM sessions.
-//!
-//! The runner owns lifecycle ordering around Apple `container`; privileged PF
-//! changes still go through `writ-agent-vm-pf-helper`.
+//! Start and stop agent VMs with Apple’s `container` command. This runner
+//! calls `writ-agent-vm-pf-helper` for operations that require root.
 
 use std::path::PathBuf;
 
@@ -20,12 +18,9 @@ use writ::core::{
 };
 
 #[derive(Parser)]
-#[command(
-    name = "writ-agent-vm-runner",
-    about = "writ agent VM lifecycle runner"
-)]
+#[command(name = "writ-agent-vm-runner", about = "Start and stop writ agent VMs")]
 struct Cli {
-    /// Path to Apple container CLI.
+    /// Path to Apple’s container command.
     #[arg(long, default_value = "container", env = "WRIT_CONTAINER")]
     container: PathBuf,
 
@@ -33,7 +28,8 @@ struct Cli {
     #[arg(long, default_value = "sudo", env = "WRIT_SUDO")]
     sudo: PathBuf,
 
-    /// Path to writ-agent-vm-pf-helper. Defaults to a sibling of this binary.
+    /// Path to writ-agent-vm-pf-helper. Defaults to the copy beside this
+    /// runner.
     #[arg(long, env = "WRIT_AGENT_VM_PF_HELPER")]
     pf_helper: Option<PathBuf>,
 
@@ -43,13 +39,16 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Create network, validate inspect output, install firewall, and start VM.
+    /// Set up a network and firewall and start the agent VM.
+    ///
+    /// Keep the session ID, network settings and IPv6 mode for the stop
+    /// command. To save them automatically, use managed-start.
     Start(StartArgs),
-    /// Remove VM, firewall, and network for one session.
+    /// Remove the VM and clean up the network and firewall it owns.
     Stop(StopArgs),
-    /// Start a VM session and persist the cleanup facts needed for managed stop.
+    /// Start a VM and save the details needed to stop it.
     ManagedStart(ManagedStartArgs),
-    /// Stop a VM session using only its persisted state record.
+    /// Stop a VM using its saved session details.
     ManagedStop(ManagedStopArgs),
 }
 
@@ -58,15 +57,15 @@ struct StartArgs {
     #[command(flatten)]
     session: SessionArgs,
 
-    /// Broker port to allow from the VM. May be supplied more than once.
+    /// Port the VM may use to reach the broker. Repeat for each port.
     #[arg(long = "broker-port", required = true)]
     broker_ports: Vec<u16>,
 
-    /// Minimum allowed broker listener port.
+    /// Lowest permitted broker port, inclusive.
     #[arg(long, default_value_t = 49152)]
     broker_port_min: u16,
 
-    /// Maximum allowed broker listener port.
+    /// Highest permitted broker port, inclusive.
     #[arg(long, default_value_t = 65535)]
     broker_port_max: u16,
 
@@ -82,15 +81,16 @@ struct StartArgs {
     #[arg(long, default_value_t = 512)]
     memory_mib: u32,
 
-    /// IPv6 isolation posture required before the guest command is released.
+    /// Which IPv6 checks must pass before the guest command runs.
     #[arg(long, value_enum, default_value = "dual-stack-required")]
     ipv6_mode: Ipv6ModeArg,
 
-    /// Print commands instead of executing them.
+    /// Print the planned commands without running them. For the locked
+    /// profile, only the initial host checks can be predicted.
     #[arg(long)]
     dry_run: bool,
 
-    /// Optional command appended after the image. Use `--` before it.
+    /// Command to run in the VM. Put -- before the command and its arguments.
     #[arg(last = true)]
     guest_command: Vec<String>,
 }
@@ -104,13 +104,12 @@ struct StopArgs {
     #[arg(long, value_enum)]
     ipv6_mode: Ipv6ModeArg,
 
-    /// Broker placement used when the session was started. `vm` sessions own no
-    /// host PF and share a broker-owned network, so their teardown removes the
-    /// agent VM only.
+    /// Where the broker ran. A session with a separate broker VM shares that
+    /// broker’s network, so stop removes only the agent VM.
     #[arg(long, value_enum, default_value = "host")]
     broker_placement: BrokerPlacementArg,
 
-    /// Print commands instead of executing them.
+    /// Print the cleanup commands without running them.
     #[arg(long)]
     dry_run: bool,
 }
@@ -120,54 +119,55 @@ struct ManagedStartArgs {
     #[command(flatten)]
     start: StartArgs,
 
-    /// Directory for managed session state records.
+    /// Directory in which to save session details for managed-stop.
     #[arg(long, env = "WRIT_AGENT_VM_STATE_DIR")]
     state_dir: Option<PathBuf>,
 }
 
 #[derive(Args)]
 struct ManagedStopArgs {
-    /// Session UUID whose persisted state should drive cleanup.
+    /// UUID printed by managed-start.
     #[arg(long)]
     session_id: String,
 
-    /// Directory for managed session state records.
+    /// Directory where managed-start saved the session details.
     #[arg(long, env = "WRIT_AGENT_VM_STATE_DIR")]
     state_dir: Option<PathBuf>,
 
-    /// Print commands instead of executing them.
+    /// Read the saved session and print the cleanup commands without running
+    /// them.
     #[arg(long)]
     dry_run: bool,
 }
 
 #[derive(Args)]
 struct SessionArgs {
-    /// Session UUID used in VM/network names and PF anchors.
+    /// UUID used to name the VM, its network and its firewall rules.
     #[arg(long)]
     session_id: String,
 
-    /// Broker-owned IPv4 pool.
+    /// IPv4 address pool managed by the broker.
     #[arg(long)]
     ipv4_pool: String,
 
-    /// Broker-owned IPv6 pool.
+    /// IPv6 address pool managed by the broker.
     #[arg(long)]
     ipv6_pool: String,
 
-    /// Session subnet index inside both pools.
+    /// Which subnet to allocate from each pool for this session.
     #[arg(long)]
     subnet_index: u16,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
 enum Ipv6ModeArg {
-    /// Require Apple network inspect to report and match the planned IPv6 subnet.
+    /// Require the runtime to report the planned IPv6 subnet.
     DualStackRequired,
-    /// Allow missing Apple IPv6 inspect data only after proving the guest has no routable IPv6.
+    /// Start the guest command only after checking that the guest has no
+    /// routable IPv6.
     Ipv4OnlyNoGuestIpv6,
-    /// The intended replacement for the above, in which the workload cannot
-    /// reverse the deny. Named here so `stop` and `start` refuse it for the
-    /// right reason rather than as an unknown flag value.
+    /// Require a verified host and guest image for locked IPv4-only
+    /// operation. The shipped list of verified platforms is empty.
     Ipv4OnlyLockedV1,
 }
 
@@ -182,13 +182,8 @@ impl From<Ipv6ModeArg> for ConfiguredIpv6Profile {
 }
 
 impl Ipv6ModeArg {
-    /// The active mode a session already running was started in.
-    ///
-    /// Separate from admission, and deliberately still accepting the legacy
-    /// mode: this is how `stop` is told what to tear down, and refusing it here
-    /// would strand exactly the sessions the profile is kept for. There is
-    /// nothing to return for the locked profile, because no session has ever
-    /// been started in it.
+    /// Recover the mode used for an existing session. Cleanup must remain
+    /// possible even when that mode is no longer available for new sessions.
     fn started_in(self) -> Result<Ipv6IsolationMode, String> {
         match self {
             Self::DualStackRequired => Ok(Ipv6IsolationMode::DualStackRequired),
@@ -204,9 +199,9 @@ impl Ipv6ModeArg {
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
 enum BrokerPlacementArg {
-    /// In-process host broker (today's default).
+    /// The broker ran on the host.
     Host,
-    /// Dedicated broker VM; teardown removes the agent VM only.
+    /// The broker ran in a separate VM.
     Vm,
 }
 
@@ -227,9 +222,7 @@ async fn main() {
     }
 }
 
-/// A single-threaded runtime, because the only thing awaited here is
-/// admission — five host probes, run one after another. The work this
-/// command exists to do stays synchronous.
+// Only the host checks need an async runtime. They run one at a time.
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     writ::telemetry::init("warn")?;
     let cli = Cli::parse();
@@ -242,15 +235,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     match cli.cmd {
         Cmd::Start(args) => {
             if args.dry_run {
-                // Before admission, not after: for one profile admission *is*
-                // five commands, and a dry run runs none.
+                // Even checking whether a host supports the locked profile
+                // runs commands.
                 print_start_dry_run(args, &tools).await?;
             } else {
                 let plan = build_start_plan(args, tools).await?;
-                // Ownership is guarded inside start_agent_vm_session itself: its
-                // ProbeNetworkAbsent / ProbeVmAbsent steps refuse to start (and
-                // later tear down) infrastructure this call did not create. This
-                // covers the raw path too, and appears in --dry-run.
+                // The start routine checks for existing VMs and networks
+                // before creating anything it might later have to remove.
                 start_agent_vm_session(&plan)?;
                 println!("session_id={}", plan.session_id());
                 println!("network={}", plan.names().network());
@@ -309,14 +300,9 @@ fn resolve_state_dir(state_dir: Option<PathBuf>) -> Result<PathBuf, Box<dyn std:
     })
 }
 
-/// Show what a start would run, without running any of it.
-///
-/// For a profile admission decides on its spelling, that is the start's own
-/// invocations, as it always was. For the locked profile it cannot be: the
-/// decision is five commands, and what follows them depends on their answers,
-/// so the preview is those commands. They are the honest answer — they are
-/// the first thing the real start would run, and the only part of it a dry
-/// run can know.
+/// Preview the commands a start would run. For the locked profile the result
+/// of the host checks determines the remaining steps, so the preview ends
+/// with those checks.
 async fn print_start_dry_run(
     args: StartArgs,
     tools: &AgentVmToolPaths,
@@ -339,15 +325,9 @@ async fn build_start_plan(
 ) -> Result<AgentVmSessionPlan, Box<dyn std::error::Error>> {
     let parsed = parse_session(&args.session)?;
     let image = ContainerImage::new(args.image)?;
-    // The same door the daemon comes through, with the same allowlist, so
-    // this command cannot start a session on a host `writd` would refuse. It
-    // is the *whole* of the parity: there is one function, and both callers
-    // are it.
-    //
-    // Note that the storeless `start` refuses the locked profile regardless
-    // (it has no store to mint a release signal with). Parity here is about
-    // not acquiring a profile through a second front door, not about this
-    // path gaining a capability it structurally cannot have.
+    // Use the same host checks and platform list as writd. Passing those
+    // checks alone doesn’t let a start without saved state release a locked
+    // guest.
     let admitted =
         admit_on_this_host(ConfiguredIpv6Profile::from(args.ipv6_mode), &tools, &image).await?;
     let broker_ports = BrokerPorts::new(
@@ -363,9 +343,8 @@ async fn build_start_plan(
         args.session.subnet_index,
         broker_ports,
         broker_port_range,
-        // A plan carries the mode; the rest of the decision — the locked
-        // profile's admitted image digest — is for a start path with a state
-        // store, which this is not.
+        // The plan needs the selected mode. Only the daemon’s locked startup
+        // path also uses the image digest.
         admitted.ipv6_mode(),
         image,
         args.guest_command,
@@ -409,10 +388,8 @@ fn parse_session_id(raw: &str) -> Result<SessionId, Box<dyn std::error::Error>> 
         .map_err(|e| format!("invalid session ID: {e}").into())
 }
 
-/// The invocations a `managed-stop` will run, for `--dry-run`. The agent VM /
-/// firewall / network teardown from the stop plan, plus — for vm placement — the
-/// broker VM and its two networks the real managed stop also reaps, so the dry
-/// run reflects exactly what the stop does.
+/// List the cleanup commands for this saved session, including any broker VM
+/// it owns.
 fn managed_stop_dry_run_invocations(
     state: &AgentVmSessionState,
     tools: AgentVmToolPaths,

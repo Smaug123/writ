@@ -1,18 +1,11 @@
-//! Broker-VM launch/teardown planning.
-//!
-//! [`BrokerVmPlan`](super::BrokerVmPlan) turns the host-side facts about a
-//! session (paths, networks, container tool, mounts) into the ordered
-//! `ProcessInvocation`s that create the broker VM's networks, launch it, and
-//! inspect/stop it. This module holds only that construction logic (an inherent
-//! `impl` block); the struct and the types it references live in the parent
-//! module.
+//! Build the commands that create the networks, launch the broker VM and
+//! inspect it once it’s running.
 
 use super::*;
 
 impl BrokerVmPlan {
-    /// Build the plan from the host-side facts. `staging_dir`, `secret_store_dir`
-    /// and `audit_dir` are *host* paths the executor has materialised; they are
-    /// mounted at the well-known guest targets above.
+    /// Plan the mounts and networks for a broker. Supply host paths for the
+    /// staging, secrets and audit directories.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         session_id: SessionId,
@@ -53,19 +46,10 @@ impl BrokerVmPlan {
         }
     }
 
-    /// Bind-mount the host's pre-warm cache dir read-only at
-    /// [`BROKER_VM_PREWARM_DIR`], so the in-VM broker serves the pre-warmed
-    /// devShell closure local-first (both `/v1/nix/cache` and the strict
-    /// `/v1/nix/prewarm` views). A no-op given `None`.
-    ///
-    /// This is a pure data-plan builder: it mounts whatever path it is given and
-    /// does no filesystem check. The caller (`materialize_broker_vm_session_inner`)
-    /// owns the effectful decision — it passes `Some` only for a dir that exists,
-    /// since virtiofs would fail `container run` on a missing source and a
-    /// configured-but-absent pre-warm dir is a tolerated state. [`broker_config_json`]
-    /// re-points `nix_prewarm_cache_dir` at this same guest target when the host
-    /// set it; if the dir is absent the mount is skipped and the broker serves an
-    /// empty pre-warm cache (`NotFound` tolerated), matching host placement.
+    /// Add a read-only mount for the host’s prebuilt Nix environment at
+    /// [`BROKER_VM_PREWARM_DIR`]. Pass `None` to leave the plan unchanged.
+    /// The caller checks that the host directory exists before requesting the
+    /// mount.
     #[must_use]
     pub fn with_prewarm_cache_mount(mut self, host_prewarm_dir: Option<PathBuf>) -> Self {
         if let Some(source) = host_prewarm_dir {
@@ -78,17 +62,14 @@ impl BrokerVmPlan {
         self
     }
 
+    /// The VM and outbound network names for this session.
     pub fn names(&self) -> &BrokerVmNames {
         &self.names
     }
 
-    /// The `writd broker` argument vector. **Frozen** to the three bootstrap
-    /// paths needed to locate and authenticate the session spec; everything else
-    /// the broker uses (its ready-file target, its log sink) is carried *in* the
-    /// spec (see [`broker_guest_ready_file`] / [`broker_guest_log_file`]), so a
-    /// future host→broker parameter can never clap-crash a stale broker image the
-    /// way `--log-file` did in #251. See
-    /// `docs/plans/2026-07-02-broker-params-into-session-spec.md`.
+    // Keep the arguments limited to three file paths. Put new settings in the
+    // versioned session file so an incompatible image can report its version
+    // before trying to read them.
     fn broker_command(&self) -> Vec<String> {
         vec![
             "writd".to_string(),
@@ -102,11 +83,8 @@ impl BrokerVmPlan {
         ]
     }
 
-    /// `container network create --internal --subnet <cidr> <shared-net>` — the
-    /// **shared** internal network the broker and agent both attach to. The
-    /// broker arm owns it: it starts first (so it must create the network the
-    /// agent later joins) and removes it on teardown. No NAT (`--internal`), so
-    /// the agent has no egress by topology.
+    /// Create the internal network shared by the broker and agent. Start the
+    /// broker first so this network exists when the agent joins it.
     pub fn create_internal_network_invocation(&self) -> ProcessInvocation {
         ProcessInvocation::new(
             self.container_tool.clone(),
@@ -121,9 +99,7 @@ impl BrokerVmPlan {
         )
     }
 
-    /// `container network create <egress>` — no `--internal`, so the broker VM
-    /// gets NAT egress on this interface. No `--subnet`: the address space is
-    /// irrelevant (nothing else attaches), so let `container` assign one.
+    /// Create the broker’s outbound network. The runtime chooses its subnet.
     pub fn create_egress_network_invocation(&self) -> ProcessInvocation {
         ProcessInvocation::new(
             self.container_tool.clone(),
@@ -135,14 +111,7 @@ impl BrokerVmPlan {
         )
     }
 
-    /// `container run …` for the broker VM: dual-homed (egress + internal),
-    /// secrets/audit/session bind-mounted, running `writd broker` behind the
-    /// route-fix prologue.
-    ///
-    /// The egress network is attached **first**: Apple `container` puts the
-    /// default route on the first-attached network, so this keeps the broker's
-    /// outbound traffic on the NAT interface rather than the no-egress internal
-    /// one (the prologue then demotes any stray internal default as backup).
+    /// Launch the broker with both networks and the session’s mounts.
     pub fn run_invocation(&self) -> ProcessInvocation {
         let mut args = vec![
             "run".to_string(),
@@ -165,8 +134,9 @@ impl BrokerVmPlan {
         }
         args.push("-d".to_string());
         args.push(self.image.as_str().to_string());
-        // Wrap the broker command in the route-fix prologue (egress default
-        // route), passing the internal subnet so it can identify that interface.
+        // The outbound network goes first because the runtime uses it for the
+        // default route. The script also removes any default route on the
+        // internal network.
         args.extend([
             "sh".to_string(),
             "-c".to_string(),
@@ -178,9 +148,8 @@ impl BrokerVmPlan {
         ProcessInvocation::new(self.container_tool.clone(), args)
     }
 
-    /// `container inspect <broker vm>` — its JSON carries the broker's address on
-    /// the internal network once running (see [`parse_broker_ipv4_on_network`])
-    /// and its lifecycle state (see [`parse_broker_state`]).
+    /// Inspect the running broker to discover its address on the shared
+    /// network.
     pub fn inspect_invocation(&self) -> ProcessInvocation {
         ProcessInvocation::new(
             self.container_tool.clone(),
@@ -188,12 +157,7 @@ impl BrokerVmPlan {
         )
     }
 
-    /// `container logs -n <tail> <broker vm>` — the last `BROKER_LOG_TAIL_LINES`
-    /// lines of the broker process's output, used to salvage the crash reason when
-    /// the VM exits before publishing readiness (e.g. a stale image rejecting a
-    /// broker CLI flag at argument parsing). The `-n` tail bounds what the host
-    /// buffers, so a broker that emitted a large log before crashing cannot force
-    /// an unbounded host allocation.
+    /// Request recent broker logs for diagnosing a failed start.
     pub fn logs_invocation(&self) -> ProcessInvocation {
         ProcessInvocation::new(
             self.container_tool.clone(),
@@ -206,8 +170,7 @@ impl BrokerVmPlan {
         )
     }
 
-    /// The shared internal network this broker attaches to; used to pick the
-    /// right attachment out of `container inspect` output.
+    /// The network the agent uses to reach this broker.
     pub fn internal_network(&self) -> &str {
         &self.internal_network
     }

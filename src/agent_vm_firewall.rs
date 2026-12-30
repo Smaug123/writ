@@ -1,8 +1,9 @@
-//! Manual PF helper for Apple-container agent VM sessions.
+//! Install and check packet filter (PF) rules for a single agent VM.
 //!
-//! The pure constructors validate that a requested session firewall belongs to
-//! broker-owned network and port ranges. The executor is intentionally small:
-//! it interprets those validated descriptions as scoped `pfctl` calls.
+//! A [`SessionFirewallSpec`] restricts the network and broker ports to the
+//! configured ranges. [`install_session_firewall`] discovers any required
+//! interfaces on the host, loads the rules and checks what PF actually
+//! installed.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -51,21 +52,17 @@ pub enum BridgeDiscoveryError {
     Discovery(#[from] GuestBridgeDiscoveryError),
 }
 
-/// Discover the agent VM's host bridge and `vmenet` members by running
-/// `ifconfig` and matching the session gateway — the privileged boundary's
-/// *independent* source of truth for which interfaces the attached anchor may
-/// scope its rules to.
-///
-/// The helper never trusts caller-supplied interface names: it derives them here
-/// from the (pool-validated) session gateway, so a direct malicious invocation
-/// cannot make it load a PF rule on an unrelated host interface (e.g. `en0`).
-/// Retries while the bridge/members are still coming up and fails closed
-/// otherwise (see [`parse_bridge_for_gateway`] for the per-attempt rules).
+/// Find the bridge that has the session’s gateway address and at least
+/// `min_members` attached `vmenet` interfaces. Retry while the devices come
+/// up. See [`parse_bridge_for_gateway`] for which names and addresses
+/// qualify.
 pub fn discover_session_bridge_interfaces(
     ifconfig: &Path,
     gateway: Ipv4Addr,
     min_members: usize,
 ) -> Result<GuestBridgeDiscovery, BridgeDiscoveryError> {
+    // Derive interfaces from the validated gateway. The caller must never get
+    // to name an arbitrary host interface for these rules.
     let mut last: Option<BridgeDiscoveryError> = None;
     for attempt in 0..BRIDGE_DISCOVERY_ATTEMPTS {
         let err: BridgeDiscoveryError = match capture_output(Command::new(ifconfig)) {
@@ -107,32 +104,27 @@ pub fn discover_session_bridge_interfaces(
 
 pub const SESSION_BOOTSTRAP_ANCHOR: &str = r#"anchor "writ/session/*""#;
 
-/// The executables the helper runs. Production pins `/sbin/pfctl` and
-/// `/sbin/ifconfig` in the privileged binary; tests inject recorders here, at
-/// the unprivileged library, never through the CLI.
+/// Paths to the host tools. The privileged helper always uses `/sbin/pfctl`
+/// and `/sbin/ifconfig`.
 #[derive(Copy, Clone, Debug)]
 pub struct SessionFirewallTools<'a> {
     pub pfctl: &'a Path,
     pub ifconfig: &'a Path,
 }
 
-/// Ask the helper to discover the agent VM's bridge and members from the
-/// session gateway and replace the bootstrap anchor with the attached one:
-/// every rule scoped to those interfaces, with the IPv4 allow for the broker
-/// tuple, an IPv4 deny of everything else, and the IPv6 deny of everything
-/// (the `Ipv4OnlyNoGuestIpv6` backstop) on each. `min_members` is how many
-/// `vmenet` members the bridge must have attached before discovery counts as
-/// complete: one for host placement (the agent's), two for vm placement (the
-/// broker's and the agent's).
+/// Replace the initial address-based rules once the VM joins its network. On
+/// the bridge and each member, allow IPv4 traffic to the specified broker
+/// endpoint, block all other IPv4 traffic and block IPv6.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct DenyGuestIpv6 {
+    /// Wait for one member when the broker runs on the host, or two when the
+    /// broker and the agent each have a VM.
     pub min_members: usize,
 }
 
-/// A session firewall request validated against the broker's bounds but not
-/// yet resolved to interfaces: what the helper knows before it has run
-/// anything. [`install_session_firewall`] resolves it (when
-/// `deny_guest_ipv6` asks for that) and loads the result.
+/// A request whose network and ports fall within the allowed ranges.
+/// [`install_session_firewall`] finds the interfaces if the request includes
+/// [`DenyGuestIpv6`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SessionFirewallSpec {
     session_id: SessionId,
@@ -142,16 +134,17 @@ pub struct SessionFirewallSpec {
     deny_guest_ipv6: Option<DenyGuestIpv6>,
 }
 
+/// The network and rules to install once the helper has identified any
+/// required interfaces.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SessionFirewallInstall {
     network: AgentFirewallNetwork,
     ruleset: PfRuleset,
 }
 
-/// What a successful install proved: the anchor whose readback matched the
-/// intended ruleset exactly, and the interfaces the attached anchor was
-/// resolved to (empty for the pre-attach install) and re-resolved to after
-/// the load.
+/// The session whose loaded rules matched the request. The interface list is
+/// empty for an initial install. For a later install, it names the interfaces
+/// that the helper found both before and after loading the rules.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SessionFirewallReport {
     session_id: SessionId,
@@ -159,6 +152,9 @@ pub struct SessionFirewallReport {
 }
 
 impl SessionFirewallReport {
+    /// Describe the result of a verified install. This constructor only
+    /// packages the observations. Call [`install_session_firewall`] to apply
+    /// and check rules.
     pub fn new(session_id: SessionId, interfaces: Vec<PfInterface>) -> Self {
         Self {
             session_id,
@@ -179,10 +175,10 @@ impl SessionFirewallReport {
     }
 }
 
-/// The phases of [`install_session_firewall`], in order. An error names the
-/// phase it happened in, because the phases after `Load` fail with the anchor
-/// already loaded: the daemon must then treat the session as unreleasable
-/// (it is fail-closed on any helper error) and tear the anchor down.
+/// The steps in [`install_session_firewall`]. An error names the step that
+/// failed. Never release the guest after a failure. Check
+/// [`Self::anchor_may_be_loaded`] to decide whether the session’s rules may
+/// need removal.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum PfInstallPhase {
     /// PF enabled, session anchor first, no `pass` translation rules.
@@ -263,6 +259,8 @@ pub enum PfInstallFailure {
     },
 }
 
+/// The failed installation step and its cause. Consult
+/// [`PfInstallPhase::anchor_may_be_loaded`] before deciding what to remove.
 #[derive(Debug, thiserror::Error)]
 #[error(
     "session firewall install failed in phase {phase} ({}): {source}",
@@ -278,12 +276,15 @@ pub struct SessionFirewallInstallError {
     pub source: PfInstallFailure,
 }
 
+/// The network whose connection state to clear and the session anchor whose
+/// rules to remove.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SessionFirewallRemoval {
     network: AgentFirewallNetwork,
     anchor: PfAnchorName,
 }
 
+/// Arguments for a single `pfctl` command. The helper chooses the executable.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PfctlInvocation {
     args: Vec<String>,
@@ -402,6 +403,10 @@ fn claim_session_network(
 }
 
 impl SessionFirewallSpec {
+    /// Check the requested subnets and broker ports against the policy. An
+    /// explicit broker address must be inside the IPv4 subnet. A session with
+    /// an IPv6 subnet cannot override the broker address or block all guest
+    /// IPv6 traffic.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         session_id: SessionId,
@@ -491,6 +496,7 @@ impl SessionFirewallInstall {
         &self.ruleset
     }
 
+    /// Render the rules as text for a `pfctl` rules file.
     pub fn rendered_rules(&self) -> String {
         render_pf(&self.ruleset)
     }
@@ -500,6 +506,8 @@ impl SessionFirewallInstall {
         PfctlInvocation::new(["-a", self.ruleset.anchor().as_str(), "-sr"])
     }
 
+    /// Build a command that checks the rules file’s syntax without loading
+    /// it.
     pub fn validate_invocation(&self, rules_file: &Path) -> PfctlInvocation {
         PfctlInvocation::new(vec![
             "-n".to_string(),
@@ -508,6 +516,8 @@ impl SessionFirewallInstall {
         ])
     }
 
+    /// Build a command to replace the session’s rules. Pass the same file you
+    /// checked with [`Self::validate_invocation`].
     pub fn load_invocation(&self, rules_file: &Path) -> PfctlInvocation {
         PfctlInvocation::new(vec![
             "-a".to_string(),
@@ -519,6 +529,8 @@ impl SessionFirewallInstall {
 }
 
 impl SessionFirewallRemoval {
+    /// Plan removal for the session’s original subnets. Reject a subnet
+    /// outside the configured pool or with the wrong prefix length.
     pub fn new(
         session_id: SessionId,
         pool: AgentNetworkPool,
@@ -540,6 +552,9 @@ impl SessionFirewallRemoval {
         &self.anchor
     }
 
+    /// List the commands to clear connection state for each subnet and then
+    /// flush the session’s rules. Use [`remove_session_firewall`] to run them
+    /// and confirm that the anchor is empty.
     pub fn invocations(&self) -> Vec<PfctlInvocation> {
         let mut invocations = vec![PfctlInvocation::new(vec![
             "-k".to_string(),
@@ -618,28 +633,7 @@ const PF_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 /// and bounds a malfunctioning binary.
 const PF_COMMAND_STDOUT_CAP: usize = 1024 * 1024;
 
-/// Run `command` to completion under the shared supervisor and collect its
-/// output.
-///
-/// Goes through [`process_supervisor::run_supervised_blocking`] rather than
-/// `process_spawn::output` for a specific reason: `process_spawn::output` drains
-/// two piped streams by spawning a reader thread, and that `thread::Builder`
-/// spawn is *not* covered by the spawn-refusal retry. Under thread/process
-/// exhaustion it fails **after** `pfctl` has already run, so the caller would see
-/// "cannot run pfctl" for a command that may have just installed or flushed
-/// firewall rules — the worst possible misreport for this subsystem. The
-/// supervisor drains both pipes from one non-blocking `poll(2)` loop, so no
-/// thread is involved and that window does not exist.
-///
-/// Supervision also gets `pfctl` a timeout and a process-group kill.
-/// `Stdio::null()` on stdin is deliberate: neither
-/// binary reads stdin here, and inheriting the parent's would let a misinvocation
-/// block on the terminal.
-///
-/// The spawn retry inside the supervisor never fires in production —
-/// `/sbin/ifconfig` and `/sbin/pfctl` are stable system binaries, not files writ
-/// writes — but it keeps the pfctl unit tests, which write a fake `pfctl` and
-/// immediately exec it alongside other process-spawning tests, robust under load.
+/// Run a command with a deadline and a limit on captured output.
 fn capture_output(mut command: Command) -> std::io::Result<Output> {
     capture_output_with_timeout(&mut command, PF_COMMAND_TIMEOUT)
 }
@@ -650,7 +644,11 @@ fn capture_output_with_timeout(
     command: &mut Command,
     timeout: Duration,
 ) -> std::io::Result<Output> {
+    // Neither tool needs input. Avoid waiting on the parent’s terminal.
     command.stdin(std::process::Stdio::null());
+    // The supervisor reads both pipes in one thread. Starting a reader thread
+    // after spawning `pfctl` could fail after the command had already changed
+    // the firewall, making a successful load look like a failure to start.
     let outcome = process_supervisor::run_supervised_blocking(
         command,
         timeout,
@@ -692,22 +690,14 @@ fn capture_output_with_timeout(
     }
 }
 
-/// Where the bootstrap anchor sits in the main ruleset, as `pfctl -sr` prints
-/// it.
+/// Whether PF consults Writ’s session rules before any other filter anchor or
+/// `quick` pass. A matching `quick` rule stops evaluation, and an earlier
+/// anchor could contain such a rule. An ordinary pass can be superseded by a
+/// later rule.
 ///
-/// PF consults the main ruleset top to bottom. A `quick` rule that matches
-/// ends evaluation, and a filter anchor's rules are evaluated in place, so a
-/// `quick` pass inside `anchor "com.apple/*"` is just as final as one written
-/// in `pf.conf`, and a main-ruleset readback shows only the anchor line, not
-/// what it holds. The only placement this check can therefore vouch for is
-/// the writ anchor ahead of every other filter anchor and every `quick` pass.
-/// Translation anchors (`scrub-anchor`, `nat-anchor`, `rdr-anchor`,
-/// `dummynet-anchor`) do not filter, and a non-`quick` pass is overridden by
-/// a later match, so both may precede it.
-///
-/// Placement is necessary, not sufficient: a translation rule with the `pass`
-/// modifier bypasses the filter stage altogether, from any anchor and in any
-/// position. [`ensure_no_pass_translation_rules`] covers that separately.
+/// Check translation rules separately with
+/// [`ensure_no_pass_translation_rules`]. A translation rule with `pass` skips
+/// filtering altogether.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SessionAnchorPlacement {
     /// Present, and nothing ahead of it can pass a packet first.
@@ -733,9 +723,8 @@ fn line_can_preempt_session_anchor(line: &str) -> bool {
     words.next() == Some("pass") && words.any(|w| w == "quick")
 }
 
-/// Classify a `pfctl -sr` dump of the main ruleset by where the bootstrap
-/// anchor sits. Blank lines are ignored; nothing else is validated, because
-/// the question is only what precedes the anchor.
+/// Find the Writ anchor in the main ruleset printed by `pfctl -sr`. This
+/// checks its position only.
 pub fn session_anchor_placement(rules: &str) -> SessionAnchorPlacement {
     let mut preceding = Vec::new();
     for line in rules.lines().map(str::trim).filter(|l| !l.is_empty()) {
@@ -803,6 +792,8 @@ pub fn listed_anchors(listing: &str) -> Vec<String> {
         .collect()
 }
 
+/// Look for an enabled status in the output of `pfctl -s info`. An
+/// unrecognised status returns `false`.
 pub fn pf_info_says_enabled(info: &str) -> bool {
     info.lines().any(|line| {
         let line = line.trim();
@@ -825,6 +816,8 @@ pub fn pf_enabled(pfctl: &Path) -> Result<bool, PfctlError> {
     )))
 }
 
+/// Require PF to report that it is enabled. This check leaves PF settings
+/// unchanged.
 pub fn ensure_pf_enabled(pfctl: &Path) -> Result<(), PfctlError> {
     if pf_enabled(pfctl)? {
         Ok(())
@@ -841,6 +834,9 @@ pub fn loaded_session_anchor_placement(pfctl: &Path) -> Result<SessionAnchorPlac
     )))
 }
 
+/// Check that the main ruleset contains Writ’s session anchor before any
+/// filter anchor or `quick` pass. On failure, report a missing anchor or the
+/// lines that could accept traffic first.
 pub fn ensure_session_bootstrap_anchor(pfctl: &Path) -> Result<(), PfctlError> {
     match loaded_session_anchor_placement(pfctl)? {
         SessionAnchorPlacement::First => Ok(()),
@@ -851,16 +847,10 @@ pub fn ensure_session_bootstrap_anchor(pfctl: &Path) -> Result<(), PfctlError> {
     }
 }
 
-/// Every loaded translation rule carrying the `pass` modifier, in order.
-///
-/// PF runs translation before filtering, and `pass` on a `nat`/`rdr`/`binat`
-/// rule passes matching packets without consulting the filter rules at all,
-/// so such a rule bypasses the session anchor wherever the anchor sits. The
-/// main ruleset readback shows only the translation *anchor* calls, not what
-/// the anchors hold, so this reads the main translation ruleset and then every
-/// anchor `pfctl -v -sA` lists. Whether a given rule could match an agent VM's
-/// packets is not reasoned about: any `pass` translation rule is reported,
-/// because the operator can always drop the modifier and keep the translation.
+/// List all translation rules with `pass` in the main ruleset and every
+/// anchor. Include rules even if they appear unrelated to the VM. PF applies
+/// translation before filtering, so any packet that matches one of these
+/// rules skips the session firewall.
 pub fn loaded_pass_translation_rules(pfctl: &Path) -> Result<Vec<PassTranslationRule>, PfctlError> {
     let mut found = Vec::new();
     let main = PfctlInvocation::new(["-sn"]).run(pfctl)?;
@@ -898,12 +888,9 @@ pub fn ensure_no_pass_translation_rules(pfctl: &Path) -> Result<(), PfctlError> 
     }
 }
 
-/// The host-local PF facts every session install is conditional on, read
-/// without loading anything. The helper's `preflight` command reports this
-/// document, and [`install_session_firewall`]'s first phase refuses on
-/// exactly the same facts ([`PfPreflightReport::require_clean`]), so the
-/// report the daemon reads as admission evidence and the check that guards
-/// the load cannot disagree.
+/// The host firewall settings that determine whether a session can start. The
+/// helper’s `preflight` command reads them without changing the rules. The
+/// helper checks them again before installing rules.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PfPreflightReport {
     pub pf_enabled: bool,
@@ -911,13 +898,9 @@ pub struct PfPreflightReport {
     pub pass_translation_rules: Vec<PassTranslationRule>,
 }
 
-/// Why a [`PfPreflightReport`] does not permit an install.
-///
-/// The one definition of "not clean", so the install precheck
-/// ([`PfPreflightReport::require_clean`]) and the locked profile's admission
-/// evidence cannot disagree about what the same report means. The operator
-/// wording lives in [`PfctlError`], which this converts into; nothing here
-/// restates it.
+/// Why the host firewall is unsuitable for starting a session. Both the
+/// daemon and the helper use [`PfPreflightReport::unclean`] to interpret a
+/// report.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PfPreflightUnclean {
     /// PF is not enabled, so no rule of any anchor is consulted.
@@ -1000,15 +983,11 @@ pub fn pf_preflight(pfctl: &Path) -> Result<PfPreflightReport, PfctlError> {
     })
 }
 
-/// Read back the session anchor and fail if it still lists rules. A flush that
-/// exits 0 but leaves rules (a wrong anchor name, a pfctl edge case) would
-/// otherwise leak this session's rules under the catch-all `writ/session/*`
-/// bootstrap anchor — and the guest-side egress gate cannot catch it, since the
-/// VM is gone by the time we tear down.
+/// Check that PF lists no rules for this session after removal. A successful
+/// flush alone cannot establish that the rules are gone.
 pub fn ensure_session_anchor_empty(pfctl: &Path, anchor: &PfAnchorName) -> Result<(), PfctlError> {
-    // `.output()`, not `.run()`: pfctl may exit non-zero on an empty/absent
-    // anchor while still printing the (empty) ruleset, so key off stdout
-    // content — never the exit code — exactly as the proof does.
+    // An empty or absent anchor can make `pfctl` exit with an error. Inspect
+    // the rules it printed regardless of its exit status.
     let output = PfctlInvocation::new([
         "-a".to_string(),
         anchor.as_str().to_string(),
@@ -1026,10 +1005,8 @@ pub fn ensure_session_anchor_empty(pfctl: &Path, anchor: &PfAnchorName) -> Resul
     }
 }
 
-/// Read the session anchor back and require it to be exactly the intended
-/// ruleset: every rule present, none extra, none on another interface, in
-/// order. A dump the readback grammar cannot parse is a failure too, because
-/// then what PF loaded is unknown.
+/// Require PF to list exactly the expected rules, in order and on the right
+/// interfaces. Reject output that cannot be parsed.
 pub fn verify_session_anchor_readback(
     pfctl: &Path,
     install: &SessionFirewallInstall,
@@ -1061,6 +1038,8 @@ pub struct SessionCounterQuery {
 }
 
 impl SessionCounterQuery {
+    /// Build a counter query for this session’s anchor after checking that
+    /// the subnets belong to the configured pool.
     pub fn new(
         session_id: SessionId,
         pool: AgentNetworkPool,
@@ -1098,12 +1077,13 @@ pub fn read_session_counters(
     })
 }
 
-/// Install one session's firewall, phase by phase ([`PfInstallPhase`]):
-/// precheck the host's PF state, resolve the VM's interfaces if asked,
-/// syntax-check the rendered rules, load them into the session anchor, read
-/// the anchor back and require it to equal the intent exactly, and resolve
-/// the interfaces again and require the same names. The rules are held in a
-/// private temporary file for the two `pfctl -f` calls only.
+/// Install a session’s rules after checking the host firewall and rule
+/// syntax. Verify the loaded rules and, if the request names a minimum number
+/// of members, check that the same interfaces still carry the session’s
+/// traffic.
+///
+/// A failure can leave rules loaded. See [`PfInstallPhase`] before cleaning
+/// up.
 pub fn install_session_firewall(
     tools: SessionFirewallTools<'_>,
     spec: &SessionFirewallSpec,
@@ -1138,6 +1118,8 @@ pub fn install_session_firewall(
     let install = spec.resolved(&interfaces);
 
     let rules_file = TempRulesFile::create(&install.rendered_rules()).map_err(fail(SyntaxCheck))?;
+    // Keep a private temporary file so the syntax check and the load read the
+    // same rules.
     install
         .validate_invocation(rules_file.path())
         .run(tools.pfctl)
@@ -1164,6 +1146,9 @@ pub fn install_session_firewall(
     Ok(SessionFirewallReport::new(spec.session_id, interfaces))
 }
 
+/// Once the VM is gone, clear its connection state and remove the session’s
+/// rules. Try every command even if one fails, then return the first error.
+/// If all commands succeed, check that the anchor is empty.
 pub fn remove_session_firewall(
     pfctl: &Path,
     removal: &SessionFirewallRemoval,

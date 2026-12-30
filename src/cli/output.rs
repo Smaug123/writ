@@ -1,16 +1,11 @@
-//! Key=value writers for CLI subcommands that print structured records.
-//!
-//! Every writer takes a `&mut dyn Write` rather than printing to stdout
-//! directly so the renderers stay testable with an in-memory buffer.
-//! Section headers and `<none>` placeholders are emitted unconditionally
-//! — operators consuming the output rely on the section layout being
-//! parallel to the wire shape, so a missing field shows as
-//! `field=<none>` rather than being silently elided.
+//! Write records as `key=value` lines, with a blank line between records.
 
 use std::io::Write;
 
 use crate::protocol::{AgentVmSessionInfo, StagedPushDetail, StagedPushSummary};
 
+/// List proposed pushes. A proposal to create a branch prints
+/// `expected_remote_head=<branch_creation>`.
 pub fn write_staged_push_summaries(
     out: &mut dyn Write,
     pushes: &[StagedPushSummary],
@@ -22,9 +17,6 @@ pub fn write_staged_push_summaries(
         writeln!(out, "push_request_id={}", push.push_request_id)?;
         writeln!(out, "repo={}", push.repo)?;
         writeln!(out, "branch={}", push.branch.as_str())?;
-        // `expected_remote_head` absent is the "branch creation" signal —
-        // surface it explicitly rather than silently omitting the line so
-        // operators don't mistake a missing field for a missing OID.
         match &push.expected_remote_head {
             Some(oid) => writeln!(out, "expected_remote_head={}", oid.as_str())?,
             None => writeln!(out, "expected_remote_head=<branch_creation>")?,
@@ -35,6 +27,8 @@ pub fn write_staged_push_summaries(
     Ok(())
 }
 
+/// Show a proposal, its bundle size and its audit record. If no outcome has been
+/// recorded, this prints `audit_result=<none>`.
 pub fn write_staged_push_detail(
     out: &mut dyn Write,
     push: &StagedPushDetail,
@@ -45,13 +39,12 @@ pub fn write_staged_push_detail(
     writeln!(out, "received_at={}", push.audit.received_at.as_millis())?;
     match push.audit.result {
         Some(result) => writeln!(out, "audit_result={}", result.as_str())?,
-        // `<none>` matches the staged-vs-unknown distinction in the wire
-        // protocol: an audit row exists but no outcome has been recorded.
         None => writeln!(out, "audit_result=<none>")?,
     }
     Ok(())
 }
 
+/// List VM sessions, including whether each session still has a runtime attached.
 pub fn write_agent_vm_sessions(
     out: &mut dyn Write,
     sessions: &[AgentVmSessionInfo],

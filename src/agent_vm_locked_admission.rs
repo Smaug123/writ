@@ -1,41 +1,17 @@
-//! Admission evidence for the `ipv4_only_locked_v1` IPv6 profile: the facts
-//! the *host* observes about its own platform, and the pure decision over
-//! them.
+//! Check whether this host can start an agent VM with the requested IPv6
+//! settings. The daemon and command-line runner both use
+//! [`admit_on_this_host`].
 //!
-//! Stages D and E2c-3c of `docs/plans/2026-09-01-ipv4-only-locked-v1.md`.
-//! [`admit_on_this_host`] is the one door both front doors come through, and
-//! the locked profile is the one arm of it that reads anything off the host.
-//! What keeps the profile shut today is not the code but the evidence:
-//! [`ProvenPlatforms::shipped`] is empty, so no host's facts are in the
-//! record and none admits.
+//! The locked profile requires five host checks. They establish which
+//! firewall helper is installed, whether the firewall is ready, which image
+//! and initializer would run, and which versions of macOS and Apple’s
+//! `container` command are present. A missing result prevents startup.
 //!
-//! Why evidence at all: the design (`docs/design/ipv4-only-network-confinement.md`,
-//! "Persistence and compatibility") admits the profile on what the host *is*,
-//! not on what the operator spelled. Six facts, each read by the host from a
-//! tool it runs itself:
-//!
-//! | fact | probe | what it rules out |
-//! | --- | --- | --- |
-//! | PF helper protocol version | `pf-helper protocol-version` | a helper that still takes its bounds from its caller (below Stage C2) |
-//! | PF preflight report | `pf-helper preflight` | a main ruleset in which writ's session anchor never decides a packet |
-//! | image isolation-ABI label | `container image inspect` | an image built before the guest initializer's handoff contract |
-//! | image manifest digest | `container image inspect` | an image the proof has not been run against |
-//! | Apple `container` CLI version | `container --version` | a runtime whose guest kernel and vmnet behaviour are unproven |
-//! | macOS build | `sw_vers -buildVersion` | an OS whose PF and vmnet behaviour are unproven |
-//!
-//! The last three are pinned as *whole records* against
-//! [`ProvenPlatforms`]: a host enters that list only in the change that
-//! records the vertical proof passing on it, so a platform update closes the
-//! profile until the proof is re-run. The first three are absolute
-//! requirements with no allowlist: no host, however proven, may start a
-//! locked session behind a helper that cannot bound it or an anchor that
-//! cannot confine it.
-//!
-//! The label and the CLI line are *self-asserted*, so they are compatibility
-//! signals rather than identity — any image can stamp the label. Identity is
-//! the resolved manifest digest, which is also what Stage E2's `container
-//! run` is given in place of the tag, so the image inspected here is the
-//! image started there.
+//! The runtime, macOS build and image digest must have passed the isolation
+//! tests together. For example, an operating system update can require a new
+//! test run even if the image is unchanged. The shipped list of verified
+//! combinations is empty, so no host currently qualifies for
+//! `ipv4_only_locked_v1`.
 
 use std::path::Path;
 use std::time::Duration;
@@ -55,15 +31,7 @@ use crate::agent_vm_pf_helper_protocol::{
 
 // --- observation -----------------------------------------------------------
 
-/// A fact the host tried to read from one of its own tools, or the reason it
-/// could not.
-///
-/// Every probe is fallible in ways that are not distinguishable from the
-/// outside — a wedged tool, a chatty one, a missing one — so "unreadable" is
-/// a value rather than an error: the gatherer always produces a complete
-/// [`LockedV1RuntimeEvidence`], and the pure decision refuses on it, naming
-/// the fact it could not read. There is deliberately no "assume fine when the
-/// probe fails" path.
+/// The value read by a host check, or the reason it couldn’t be read.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Observed<T> {
     Read(T),
@@ -87,17 +55,8 @@ impl<T> Observed<T> {
     }
 }
 
-/// Why a probe yielded no fact.
-///
-/// [`ProbeRunFailure`]'s variants plus [`ProbeFailure::Unparseable`]. The
-/// shared runner reports only how the *run* went, because a tool that ran,
-/// succeeded, and printed something this host cannot read is a fact about the
-/// output; admission refuses on either, so it names them together.
-///
-/// The detail behind [`ProbeFailure::Spawn`] (the `std::io::Error`) is logged
-/// by the runner rather than carried here: this type is part of the pure
-/// decision, and an admission refusal names *which* fact was unreadable, not
-/// the errno behind it.
+/// Why a host check produced no usable result. A command can run successfully
+/// but return text the host can’t parse.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum ProbeFailure {
     /// The tool could not be started at all.
@@ -116,9 +75,8 @@ pub enum ProbeFailure {
     /// host reads.
     #[error("the probe's output is not a document this host can read")]
     Unparseable,
-    /// The tool started, but the host lost the ability to supervise it — it
-    /// could not be waited on, or its process group could not be killed. The
-    /// run's outcome is unknown, which is not a fact.
+    /// The host couldn’t supervise the command to completion. Its outcome is
+    /// unknown.
     #[error("the probe could not be supervised to completion")]
     Unsupervised,
 }
@@ -137,12 +95,9 @@ impl From<ProbeRunFailure> for ProbeFailure {
 
 // --- the individual facts ---------------------------------------------------
 
-/// The Apple `container` CLI's self-reported identity, parsed from the one
-/// line `container --version` prints.
-///
-/// Three components rather than one string because the pin is on all three:
-/// a rebuild of the same version from a different commit is a different
-/// runtime, and the proof was run against exactly one of them.
+/// The version, build and commit reported by Apple’s `container --version`.
+/// Two builds with the same release number may use different code, so all
+/// three fields must match.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ContainerCliVersion {
     version: String,
@@ -174,9 +129,7 @@ fn component(
 }
 
 impl ContainerCliVersion {
-    /// Parse the exact line the CLI prints, with or without its trailing
-    /// newline. Nothing else is accepted: a line whose shape changed is a
-    /// runtime this host has no pin for, which is a refusal and not a guess.
+    /// Read one complete version line, optionally followed by a newline.
     pub fn parse(stdout: &str) -> Result<Self, ContainerCliVersionParseError> {
         let line = stdout.strip_suffix('\n').unwrap_or(stdout);
         let rest = line
@@ -215,12 +168,8 @@ impl std::fmt::Display for ContainerCliVersion {
     }
 }
 
-/// A macOS build identifier as `sw_vers -buildVersion` prints it, e.g.
-/// `25G72`.
-///
-/// The build, not the product version: macOS updates change vmnet and PF
-/// behaviour without changing the marketing version, and this subsystem's
-/// journal records exactly that happening to router-advertisement behaviour.
+/// The macOS build identifier, such as `25G72`, used when matching an
+/// isolation test to the current host.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MacOsBuild(String);
 
@@ -242,13 +191,9 @@ fn run_of(bytes: &[u8], at: &mut usize, ok: impl Fn(&u8) -> bool) -> usize {
 }
 
 impl MacOsBuild {
-    /// Parse the single line `sw_vers -buildVersion` prints, with or without
-    /// its trailing newline.
-    ///
-    /// The grammar is Apple's: the darwin major, one capital, the build
-    /// number, and a lowercase suffix on a seed build — `25G72`, `23A5301h`.
-    /// Nothing else, so a `sw_vers` that started printing a sentence is an
-    /// unreadable fact rather than a build nobody proved anything about.
+    /// Parse a single line from `sw_vers -buildVersion`, with or without the
+    /// final newline. Seed builds may have a lowercase suffix, as in
+    /// `23A5301h`.
     pub fn parse(stdout: &str) -> Result<Self, MacOsBuildParseError> {
         let text = stdout.strip_suffix('\n').unwrap_or(stdout);
         if text.is_empty() || text.len() > MACOS_BUILD_MAX {
@@ -277,12 +222,9 @@ impl std::fmt::Display for MacOsBuild {
     }
 }
 
-/// A resolved OCI manifest digest, the identity of the image the host will
-/// start.
-///
-/// `sha256` only, lowercase, exactly 64 hex digits: that is what Apple
-/// `container` resolves a tag to, and a pin that accepted other spellings of
-/// the same bytes would be a pin with slack in it.
+/// The digest of the resolved OCI image manifest. A tag can change between
+/// checking an image and creating a container, so the host checks this digest
+/// again before startup.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ImageDigest(String);
 
@@ -295,6 +237,8 @@ const IMAGE_DIGEST_PREFIX: &str = "sha256:";
 const IMAGE_DIGEST_HEX_LEN: usize = 64;
 
 impl ImageDigest {
+    /// Require `sha256:` followed by exactly 64 lowercase hexadecimal digits.
+    /// Leading or trailing whitespace is an error.
     pub fn parse(text: &str) -> Result<Self, ImageDigestParseError> {
         let hex = text
             .strip_prefix(IMAGE_DIGEST_PREFIX)
@@ -320,13 +264,9 @@ impl std::fmt::Display for ImageDigest {
     }
 }
 
-/// The isolation ABI an image declares through its [`ISOLATION_ABI_LABEL`]
-/// label.
-///
-/// [`ImageIsolationAbi::Absent`] is its own value rather than an unreadable
-/// probe because it has its own meaning and its own remedy: an image built
-/// before the guest initializer existed, which is refused as *too old* rather
-/// than as unreadable.
+/// The isolation ABI version declared by the image variants. [`Self::Absent`]
+/// means the image lacks the required label even though the inspection
+/// succeeded.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum ImageIsolationAbi {
     /// No variant of the image carries the label.
@@ -346,30 +286,26 @@ impl std::fmt::Display for ImageIsolationAbi {
 
 // --- the evidence -----------------------------------------------------------
 
-/// Everything the host observed about itself, gathered before any decision.
-///
-/// A flat record of six independent observations. It is not a proof of
-/// anything: [`ConfiguredIpv6Profile::admit_locked`] is the only thing that
-/// reads it, and only it can produce a [`LockedV1Admission`].
-///
-/// The two image facts come from one `container image inspect` run but are
-/// separate observations, because they fail separately: a label whose value
-/// is not a decimal version leaves the digest perfectly readable, and only
-/// the label unreadable.
+/// Six observations used to decide whether the locked profile can run. A
+/// single image inspection supplies both the ABI label and the digest. A
+/// malformed label can leave the digest readable.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LockedV1RuntimeEvidence {
+    /// Protocol implemented by the installed PF helper.
     pub helper_protocol: Observed<PfHelperProtocolDoc>,
+    /// Policy limits and firewall settings reported by the helper.
     pub preflight: Observed<PfHelperPreflightDoc>,
+    /// Version of the guest initializer’s isolation protocol.
     pub image_isolation_abi: Observed<ImageIsolationAbi>,
+    /// Manifest digest of the selected image.
     pub image_digest: Observed<ImageDigest>,
+    /// Version, build and commit of Apple’s container tool.
     pub container_cli: Observed<ContainerCliVersion>,
+    /// Operating system build on the host.
     pub macos_build: Observed<MacOsBuild>,
 }
 
-/// Which of the six facts an admission refusal is about.
-///
-/// Every [`LockedV1Refused`] names exactly one, so an operator reading the
-/// refusal knows which probe to go and fix.
+/// The part of the host or image that prevented startup.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum LockedV1Fact {
     /// Not a fact about the host at all: the configured profile is another
@@ -467,11 +403,8 @@ impl LockedV1Refused {
 
 // --- the allowlist ----------------------------------------------------------
 
-/// One platform the locked profile's vertical proof has been run against.
-///
-/// A whole record, not three independent pins: the proof is an experiment on
-/// one combination, and two facts that were each proven separately were never
-/// proven together.
+/// A combination of container runtime, macOS build and guest image that
+/// passed the isolation tests together.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProvenPlatform {
     container_cli: ContainerCliVersion,
@@ -491,9 +424,8 @@ pub enum ProvenPlatformParseError {
 }
 
 impl ProvenPlatform {
-    /// Build a record from the three lines a proof run records, parsed by
-    /// exactly the parsers the probes use — so an entry the probes could
-    /// never produce cannot be written down.
+    /// Parse the three values recorded during a successful isolation test
+    /// using the same rules as the host checks.
     pub fn parse(
         container_cli: &str,
         macos_build: &str,
@@ -519,48 +451,32 @@ impl ProvenPlatform {
     }
 }
 
-/// The platforms the proof has been run against.
-///
-/// Read as a trie keyed (CLI, macOS build, image digest): a refusal names the
-/// level at which the observed platform left it, so "the CLI is unproven" and
-/// "this proven CLI was never proven with that image" are different
-/// sentences.
+/// Combinations of runtime, macOS build and guest image that passed the
+/// isolation tests. Matching each value in a different record is
+/// insufficient.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ProvenPlatforms(Vec<ProvenPlatform>);
 
-/// One entry of the shipped allowlist: a platform, and where to read what was
-/// run on it.
-///
-/// The fourth field is the forcing function. A platform admitted on somebody's
-/// recollection of having tested it is exactly what this list exists to
-/// prevent, so "where is the proof?" is a field rather than a convention:
-/// there is no way to add a platform without being asked, at the point of
-/// adding, and `every_shipped_platform_names_a_proof_run` refuses an answer
-/// that does not name a date.
+// Require the location and date of a successful run alongside each platform
+// so the combination can be checked against its original results.
 struct ShippedPlatform {
     container_cli: &'static str,
     macos_build: &'static str,
     image_digest: &'static str,
-    /// When the vertical proof was run on this platform, and where its record
-    /// is. Dated, because a proof is a statement about a moment: a platform
-    /// proven two years ago on an OS that has shipped forty updates since has
-    /// not been proven.
+    /// Where to find the dated isolation test results.
     proof_run: &'static str,
 }
 
-/// The proof records shipped with this binary.
-///
-/// Empty. Stage E3 adds the first entry in the same change that records its
-/// proof passing on that platform, so the code that *can* admit the profile
-/// lands before the profile admits anywhere — and a host that updates its OS,
-/// its runtime, or its guest image drops out of the list until the proof is
-/// re-run there.
+// Only add a combination after testing all three components together.
 const SHIPPED_PROVEN_PLATFORMS: &[ShippedPlatform] = &[];
 
 impl ProvenPlatforms {
-    /// The shipped allowlist. Panics if a literal in
-    /// `SHIPPED_PROVEN_PLATFORMS` does not parse, which is a bug in this
-    /// source file rather than anything about the host.
+    /// The platforms supported by this build. An empty list prevents all new
+    /// locked sessions.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a platform compiled into the binary can’t be parsed.
     pub fn shipped() -> Self {
         Self(
             SHIPPED_PROVEN_PLATFORMS
@@ -572,10 +488,8 @@ impl ProvenPlatforms {
                         entry.image_digest,
                     )
                     .unwrap_or_else(|error| {
-                        // Named by its proof run as well as its facts: a
-                        // literal that does not parse is a typo somebody made
-                        // while writing a record down, and the run is what
-                        // points at what it should have said.
+                        // Include the test run so the malformed value can be
+                        // checked against it.
                         panic!(
                             "shipped proof record from {}: ({:?}, {:?}, {:?}): {error}",
                             entry.proof_run,
@@ -589,6 +503,8 @@ impl ProvenPlatforms {
         )
     }
 
+    /// Use these verified combinations of host tools, OS build and image
+    /// digest for admission. An empty list admits no locked sessions.
     pub fn new(records: impl IntoIterator<Item = ProvenPlatform>) -> Self {
         Self(records.into_iter().collect())
     }
@@ -598,28 +514,17 @@ impl ProvenPlatforms {
     }
 }
 
-/// Proof that a host may start a session under `ipv4_only_locked_v1`.
-///
-/// Only [`ConfiguredIpv6Profile::admit_locked`] constructs one; there is no
-/// other constructor and no bypass, so the locked start path (Stage E2)
-/// cannot be reached except through the evidence. It carries the proven
-/// platform because the start path needs the image *digest* — `container run`
-/// is given that, never the tag, so the image admitted here is the image
-/// started there.
+/// Approval to start a locked session on one platform. The caller must check
+/// that the created container uses the approved image digest before starting
+/// it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LockedV1Admission {
     platform: ProvenPlatform,
 }
 
 impl LockedV1Admission {
-    /// Claim an admission for a platform without gathering the evidence for
-    /// it.
-    ///
-    /// `#[cfg(test)]`, so the production guarantee is intact: nothing outside
-    /// a test build can name this, and [`ConfiguredIpv6Profile::admit_locked`]
-    /// remains the only way to a `LockedV1Admission`. It exists so the tests
-    /// of what a locked session *does* need not first stand up six host
-    /// probes' worth of fixtures to reach the code under test.
+    // Supply a known platform directly so tests can exercise startup on an
+    // unlisted host.
     #[cfg(test)]
     pub(crate) fn claimed_for_test(platform: ProvenPlatform) -> Self {
         Self { platform }
@@ -635,23 +540,17 @@ impl LockedV1Admission {
     }
 }
 
-/// What a new session may start as, once admission has decided.
-///
-/// The answer [`admit_on_this_host`] gives, of which
-/// [`Ipv6IsolationMode`] is only the part a plan carries. The locked profile
-/// needs more than a mode to start under: its launch reads the created
-/// container back and refuses any image but the admitted one, so the digest
-/// that was admitted has to travel with the decision. Keeping it inside the
-/// variant is what stops a locked session being started against an image no
-/// evidence named — there is no second way to name one.
-///
-/// This mirrors [`Ipv6IsolationMode`] variant for variant rather than pairing
-/// a mode with an optional admission, so a locked decision without its
-/// evidence, or a legacy decision carrying some, cannot be written down.
+/// The profile the host accepted for a new session. For the locked profile,
+/// keep the attached evidence until the created container’s image has been
+/// checked against it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AdmittedProfile {
+    /// Require an IPv6 subnet matching the session plan.
     DualStackRequired,
+    /// Require IPv4-only operation and check for usable IPv6 before release.
     Ipv4OnlyNoGuestIpv6,
+    /// Require the locked initializer and the image verified for this
+    /// platform.
     Ipv4OnlyLockedV1(LockedV1Admission),
 }
 
@@ -665,10 +564,8 @@ impl AdmittedProfile {
         }
     }
 
-    /// The evidence this session starts under, for the locked profile alone.
-    ///
-    /// The start path dispatches on this rather than on the mode, so the arm
-    /// that runs the locked sequence is the arm that holds the admission.
+    /// The platform and image approved for a locked session, or `None` for
+    /// either other mode.
     pub fn locked(&self) -> Option<&LockedV1Admission> {
         match self {
             Self::DualStackRequired | Self::Ipv4OnlyNoGuestIpv6 => None,
@@ -678,21 +575,13 @@ impl AdmittedProfile {
 }
 
 impl ConfiguredIpv6Profile {
-    /// Decide whether a new session may start under `ipv4_only_locked_v1` on
-    /// the host these observations came from.
+    /// Decide whether `evidence` supports starting a locked session on a
+    /// platform in `allowlist`. This runs no commands. To check the machine
+    /// you’re using, call [`admit_on_this_host`].
     ///
-    /// Pure, and total over the evidence: every unreadable fact is a refusal
-    /// naming that fact, and there is no combination of failures that admits.
-    /// Facts are checked in a fixed order — the two that say "this host
-    /// cannot confine a VM at all" first, then the image's self-assertion,
-    /// then the proof record — so a host with several problems is told about
-    /// the most fundamental one.
-    ///
-    /// The pure half of [`admit_on_this_host`], which is this plus the
-    /// gathering. A caller with evidence in hand — a test sweeping the grid,
-    /// or a proof run — asks this directly; anything deciding for a *host*
-    /// goes through the door, so that what the probes read is what the
-    /// decision reads.
+    /// Returns the first failed check. The helper protocol and PF preflight
+    /// are checked first, followed by the image ABI and then the combination
+    /// of runtime, OS build and image digest.
     pub fn admit_locked(
         self,
         evidence: &LockedV1RuntimeEvidence,
@@ -775,14 +664,10 @@ impl ConfiguredIpv6Profile {
 
 // --- the probes, as data ----------------------------------------------------
 
-/// Where `sw_vers` lives on macOS. Not configurable: it is part of the OS
-/// whose build it reports, and a `sw_vers` found on `PATH` would be a fact
-/// about the daemon's environment rather than about the platform.
+/// The system command that reports the macOS build.
 pub const SW_VERS_PATH: &str = "/usr/bin/sw_vers";
 
-/// Byte cap on `container image inspect` output. Generous next to the ~2 KiB
-/// a single-variant image prints, and still a bound: the daemon parses this
-/// document, so it must not be able to grow without limit.
+/// Maximum number of bytes to read from `container image inspect`.
 pub const IMAGE_INSPECT_MAX_BYTES: usize = 256 * 1024;
 
 /// Byte cap on the two one-line probes (`container --version`,
@@ -796,9 +681,7 @@ pub const FAST_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// which resolves an image and can be slow on a cold start.
 pub const CONTAINER_PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// The five commands the gatherer runs, projected as data before any of them
-/// runs — so what the daemon will execute as root is inspectable, and the
-/// tests can assert it without a host.
+/// The five host checks a locked session needs before it can start.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LockedV1ProbePlan {
     pub helper_protocol: BoundedProbe,
@@ -809,11 +692,8 @@ pub struct LockedV1ProbePlan {
 }
 
 impl LockedV1ProbePlan {
-    /// Build the plan for one host.
-    ///
-    /// The helper is invoked through `sudo`, exactly as the install and
-    /// removal are: the point of the probe is to learn about the helper the
-    /// daemon will actually use, and that is the privileged one.
+    /// Build the checks for the given image and tools. Use [`Self::for_host`]
+    /// for the system copy of `sw_vers`.
     pub fn new(tools: &AgentVmToolPaths, sw_vers: &Path, image: &ContainerImage) -> Self {
         let helper = |subcommand: &str| {
             ProcessInvocation::new(
@@ -886,25 +766,12 @@ impl LockedV1ProbePlan {
     }
 }
 
-/// Decide what a new session may start as on this host, against `allowlist`.
+/// Check a requested profile using the supplied commands and list of verified
+/// platforms. Only the locked profile needs to run commands. A refusal leaves
+/// the host without a new VM, network or session record.
 ///
-/// **The one door.** Both front doors — the daemon and
-/// `writ-agent-vm-runner` — come through here, so a profile cannot be
-/// acquired through a door that asks a different question. Exhaustive on the
-/// configured profile, so a profile added later has to say here what deciding
-/// it costs.
-///
-/// Two of the three profiles are decided on their spelling and run nothing.
-/// The locked one is a claim about the host, so deciding it means going and
-/// looking: five probes, then [`ConfiguredIpv6Profile::admit_locked`] over
-/// what they observed. A refusal therefore runs those probes and nothing
-/// else — no network, no VM, no state record — which is what makes refusing
-/// cheap enough to do before a session has an identity.
-///
-/// The plan and the allowlist are parameters so a test can drive the whole
-/// path — probes, evidence, decision — against tools it controls and a record
-/// that names them. Production goes through [`admit_on_this_host`], which
-/// supplies the host's own plan and [`ProvenPlatforms::shipped`].
+/// Use [`admit_on_this_host`] for normal starts. This function also lets
+/// tests provide tools and a matching test platform.
 pub async fn admit_probing(
     profile: ConfiguredIpv6Profile,
     plan: &LockedV1ProbePlan,
@@ -922,13 +789,8 @@ pub async fn admit_probing(
     }
 }
 
-/// [`admit_probing`] for this host, against the shipped allowlist.
-///
-/// What a daemon and the runner actually call. The shipped list is empty
-/// until a vertical proof run adds to it, so today this admits the locked
-/// profile on no host at all — the profile is open in the code and closed by
-/// the evidence, which is the state Stage E3 changes with a record of the
-/// proof passing.
+/// Check a profile against this host and the platforms shipped with writ.
+/// With an empty platform list, the locked profile is refused on every host.
 pub async fn admit_on_this_host(
     profile: ConfiguredIpv6Profile,
     tools: &AgentVmToolPaths,
@@ -944,18 +806,12 @@ pub async fn admit_on_this_host(
 
 // --- the gatherer -----------------------------------------------------------
 
-/// Run every probe and return what was observed.
-///
-/// Infallible by construction: a probe that cannot be spawned, hangs, floods
-/// its cap, exits non-zero, or prints something unreadable contributes an
-/// [`Observed::Unreadable`] and nothing else. The decision that follows is
-/// then a pure function of a complete record, and there is no path on which a
-/// failed probe is treated as a satisfied one.
-///
-/// Sequential, not concurrent: two of the five go through `sudo` to a helper
-/// that reads PF state, and five host tools racing for a decision that runs
-/// once per session start buys nothing worth the interleaving.
+/// Run all five commands and report the six observations. A failed or
+/// unreadable check produces [`Observed::Unreadable`] for the affected
+/// fields. The other checks still run.
 pub async fn gather_locked_v1_evidence(plan: &LockedV1ProbePlan) -> LockedV1RuntimeEvidence {
+    // Run these in sequence. Two checks use the same privileged helper to
+    // inspect PF.
     let helper_protocol = run_probe(&plan.helper_protocol)
         .await
         .and_then(|stdout| parse_or_unreadable(&stdout, PfHelperProtocolDoc::parse));
@@ -1004,13 +860,8 @@ fn parse_or_unreadable<T, E>(text: &str, parse: impl FnOnce(&str) -> Result<T, E
     }
 }
 
-/// Run one probe and record what it said, or why it said nothing.
-///
-/// The run policy — process group, deadline, byte cap, what counts as
-/// success — is [`run_bounded_probe`]'s, shared with the guest record
-/// channel. All this adds is the vocabulary the decision is written in:
-/// a failed run is an [`Observed::Unreadable`] fact rather than an error,
-/// because the gatherer always produces a complete evidence record.
+/// Run a bounded command and retain why it failed if it produced no usable
+/// output.
 async fn run_probe(probe: &BoundedProbe) -> Observed<String> {
     match run_bounded_probe(probe, "locked-profile admission probe").await {
         Ok(stdout) => Observed::Read(stdout),
@@ -1023,12 +874,12 @@ async fn run_probe(probe: &BoundedProbe) -> Observed<String> {
 /// What the host reads out of one `container image inspect` document.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ImageInspection {
-    /// `None` when the variants disagree about the label, or one carries a
-    /// value that is not a decimal version — neither of which names a single
-    /// ABI, so neither is a fact.
+    /// `None` if variants disagree about the label or a value can’t be
+    /// parsed. A consistently missing label gives
+    /// `Some(ImageIsolationAbi::Absent)`.
     pub isolation_abi: Option<ImageIsolationAbi>,
-    /// The resolved manifest digest: the image's identity, and what a later
-    /// `container run` is given in place of the tag.
+    /// The manifest digest to check against the created container before
+    /// starting it.
     pub digest: ImageDigest,
 }
 
@@ -1088,12 +939,9 @@ mod wire {
 }
 
 impl ImageInspection {
-    /// Parse the document `container image inspect <image>` prints.
-    ///
-    /// The label must agree across every architecture variant: a multi-arch
-    /// image whose arm64 variant is current and whose amd64 variant is stale
-    /// declares no single ABI, and picking one of them would be choosing
-    /// which half of the image to believe.
+    /// Read one image from `container image inspect`. Require a usable
+    /// manifest digest and at least one variant. A missing or inconsistent
+    /// isolation label is reported separately in [`Self::isolation_abi`].
     pub fn parse(stdout: &str) -> Result<Self, ImageInspectParseError> {
         let images: Vec<wire::Image> =
             serde_json::from_str(stdout).map_err(|_| ImageInspectParseError::Malformed)?;

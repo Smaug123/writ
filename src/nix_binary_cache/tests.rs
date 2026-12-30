@@ -1,6 +1,5 @@
-//! Unit + property tests for the Nix binary-cache value types and narinfo
-//! parsing. Split out of `nix_binary_cache.rs` (an inline `#[cfg(test)]`
-//! module) to keep the production file readable; the tests are unchanged.
+//! Test how the broker reads Nix cache metadata and checks it against the
+//! requested store path and trusted keys.
 
 use super::*;
 use proptest::prelude::*;
@@ -670,15 +669,9 @@ fn signed_narinfo_rejects_mutated_signed_fields() {
     }
 }
 
-/// A real cache.nixos.org narinfo for a reference-free fixed-output source
-/// path. cache.nixos.org omits the `References:` line entirely when a path
-/// has no references (it does not emit an empty `References: `), and signs
-/// the fingerprint over an empty reference set. The broker must read the
-/// absent line as zero references and verify the signature.
-///
-/// Reading it as a missing field instead surfaces to a no-egress guest as a
-/// generic 502 "nix cache upstream failed" (audit label
-/// "missing upstream narinfo References"), which says nothing about the cause.
+/// This entry from `cache.nixos.org` has no dependencies. The cache omits the
+/// `References` line and signs the entry with an empty reference list. The broker
+/// must use the same empty list to verify the signature.
 #[test]
 fn real_reference_free_cache_narinfo_parses_and_verifies() {
     const CACHE_NIXOS_ORG_KEY: &str =

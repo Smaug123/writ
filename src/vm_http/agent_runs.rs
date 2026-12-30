@@ -1,15 +1,8 @@
-//! Agent runs: serves the in-VM `/v1/agent-runs/{id}/config` and
-//! `/v1/agent-runs/{id}/outcome` endpoints. The config route delivers the
-//! one-shot prompt and model to the guest; the outcome route ingests the
-//! terminal status, exit code, and stdout/stderr stream summaries, persists
-//! the retained bytes to disk, and records the run's audit outcome.
+//! Give a guest its prompt and model once, then record how the run finished.
 //!
-//! The outcome route is the *outcome-only* effect shape: the run's `agent_run`
-//! request row was minted when the run was **launched**, so this endpoint
-//! [resumes](crate::audit::AuditLog::resume_effect) that row through the
-//! `broker_effect` driver rather than beginning a second one. Resuming also
-//! claims the run id, so two concurrent uploads for one run cannot both write
-//! logs and then race for the outcome row's primary key.
+//! The guest reads `/v1/agent-runs/{id}/config` and sends the exit status and
+//! captured output to `/v1/agent-runs/{id}/outcome`. The broker saves the
+//! retained bytes under the run ID and finishes the audit entry opened at launch.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -36,6 +29,8 @@ use super::{VmHttpDispatch, VmHttpResponse, VmHttpStatus};
 // intentionally not trusted for truncated-stream audit rows.
 const MAX_AGENT_RUN_STREAM_AUDIT_BYTES: u64 = 1024 * 1024 * 1024;
 
+/// Serves pending run configurations and records outcomes. Clones share the same
+/// pending configurations.
 pub struct VmHttpAgentRunService<S: SecretStore> {
     broker_state: Arc<BrokerState<S>>,
     run_configs: Arc<Mutex<HashMap<AgentRunId, AgentRunInflight>>>,
@@ -67,6 +62,8 @@ struct AgentRunInflight {
 }
 
 impl<S: SecretStore> VmHttpAgentRunService<S> {
+    /// Store retained stdout and stderr beneath `log_root`, one directory per
+    /// run.
     pub fn new(broker_state: Arc<BrokerState<S>>, log_root: impl Into<PathBuf>) -> Self {
         Self {
             broker_state,
@@ -75,6 +72,8 @@ impl<S: SecretStore> VmHttpAgentRunService<S> {
         }
     }
 
+    /// Make this prompt and model available for one retrieval. Inserting the same
+    /// run ID again replaces any pending configuration.
     pub fn insert_run_config(
         &self,
         run_id: AgentRunId,
@@ -109,6 +108,7 @@ impl<S: SecretStore> VmHttpAgentRunService<S> {
     }
 }
 
+/// Extract the run ID from an exact configuration path.
 pub(super) fn parse_agent_run_config_target(target: &str) -> Option<AgentRunId> {
     let suffix = target
         .strip_prefix(VM_AGENT_RUN_PATH_PREFIX)?
@@ -120,6 +120,7 @@ pub(super) fn parse_agent_run_config_target(target: &str) -> Option<AgentRunId> 
     raw_id.parse().ok()
 }
 
+/// Extract the run ID from an exact outcome path.
 pub(super) fn parse_agent_run_outcome_target(target: &str) -> Option<AgentRunId> {
     let suffix = target
         .strip_prefix(VM_AGENT_RUN_PATH_PREFIX)?
@@ -131,6 +132,7 @@ pub(super) fn parse_agent_run_outcome_target(target: &str) -> Option<AgentRunId>
     raw_id.parse().ok()
 }
 
+/// Consume the pending configuration. A second request receives 404.
 pub(super) fn route_agent_run_config_request<S: SecretStore>(
     run_id: AgentRunId,
     service: &VmHttpAgentRunService<S>,
@@ -144,11 +146,9 @@ pub(super) fn route_agent_run_config_request<S: SecretStore>(
     )
 }
 
-/// Drive an outcome upload through the `broker_effect` guard: everything that
-/// answers *without* recording an outcome runs first
-/// ([`AgentRunOutcomeEffect::admit`]), and only an admitted upload reaches the
-/// driver, which resumes the run's launch row, materialises the streams, and
-/// completes the outcome.
+/// Record the outcome of a run owned by this session. A retry after completion
+/// succeeds without rewriting the logs. If another upload is still writing them,
+/// return 409 so the guest can retry.
 pub(super) async fn route_agent_run_outcome_request<S: SecretStore>(
     run_id: AgentRunId,
     authenticated_session_id: SessionId,
@@ -208,13 +208,9 @@ impl AgentRunOutcomeEffect {
                 ));
             }
         }
-        // An outcome already recorded is an idempotent retry: answer as though
-        // this upload had produced it, and record nothing. This check is an
-        // early-out, not the authority — it runs outside the run's claim, so a
-        // concurrent upload can complete between here and `acquire`. The
-        // authoritative check is `resume_effect`'s, made under the claim; this
-        // one exists so a retry after completion is answered without parsing
-        // (and so a malformed retry body still gets the `200` it always did).
+        // A completed run gets a 200 even if the retry body is malformed. Another
+        // upload could finish after this lookup, so `resume_effect` checks again
+        // when it claims the run.
         match audit.get_agent_run_outcome(run_id) {
             Ok(Some(_)) => return AgentRunOutcomeAdmission::Answered(ok()),
             Ok(None) => {}
@@ -259,15 +255,13 @@ impl BrokeredEffect for AgentRunOutcomeEffect {
         self.run_id
     }
 
-    /// Unreachable: [`acquire`](Self::acquire) resumes the launch row instead of
-    /// beginning a new one, so the driver never asks for a request row. Building
-    /// one here would be the double-insert `resume_effect` exists to prevent.
+    /// A launch already has a request row. [`Self::acquire`] resumes it, so the
+    /// driver must never ask for a second row.
     fn request_row(&self) -> AgentRunAuditRecord {
         unreachable!("agent-run outcomes resume the launch row; they never begin one")
     }
 
-    /// Resume the `agent_run` row minted when the run was launched, claiming the
-    /// run id for the guard's lifetime.
+    /// Claim the run before writing logs so only one upload can complete it.
     fn acquire(
         &self,
         audit: &Arc<AuditLog>,
@@ -278,18 +272,11 @@ impl BrokeredEffect for AgentRunOutcomeEffect {
                 // The run vanished between the ownership check and here. Same
                 // answer as an unknown run: never an ID oracle.
                 ResumeEffectError::NotBegun => AcquireFailure::Answered(not_found()),
-                // Another upload completed this run's outcome between the
-                // admission check above and this claim. That is an idempotent
-                // retry — the outcome *is* recorded — so it gets the same `200`
-                // a sequential retry gets, without performing the effect a
-                // second time. This is the authoritative check: the one in
-                // `admit` runs outside the claim and can be stale.
+                // Another upload finished during admission. The outcome is
+                // durable, so this retry can succeed without writing it again.
                 ResumeEffectError::AlreadyCompleted => AcquireFailure::Answered(ok()),
-                // Another upload for this run is in flight. Refuse rather than
-                // return the idempotent `200`: the in-flight upload may yet
-                // fail, and claiming an outcome was recorded when none was is
-                // the one answer this endpoint must never give. A retry gets
-                // either `200` (the outcome landed) or another `409`.
+                // A concurrent upload may yet fail. Tell the guest to retry
+                // instead of promising that the result has been recorded.
                 ResumeEffectError::AlreadyClaimed => {
                     AcquireFailure::Answered(VmHttpResponse::text(
                         VmHttpStatus::Conflict,
@@ -560,22 +547,11 @@ mod tests {
         assert_eq!(second.status, VmHttpStatus::NotFound);
     }
 
-    /// A guest capture that stopped at its drain deadline must reach the audit
-    /// row saying so.
-    ///
-    /// Raised in review. The first version of this hardcoded `false` here, on
-    /// the reasoning that only a run *given* a timeout can stop at a deadline
-    /// and the guest never sets one. That reasoning was wrong: the guest runs
-    /// the same `run_agent_process`, which arms the drain deadline after **every**
-    /// process-group sweep, timeout or no timeout. So a guest agent that exits
-    /// while an escaped descendant holds stdout open past the grace produces
-    /// exactly this — and hardcoding `false` made the broker record, and then
-    /// sign, a partial stream as the run's complete output.
-    ///
-    /// The stream here is deliberately below every cap and `truncated: false`,
-    /// so this flag is the only thing distinguishing a cut stream from a short
-    /// one. Nothing else in the upload implies it, which is why it has to be
-    /// carried rather than re-derived.
+    /// A short stream can be incomplete even when it fits the byte limit. For
+    /// example, an agent can exit while a descendant still holds stdout open.
+    /// Once the drain deadline expires the guest stops reading, even if the agent
+    /// itself had no timeout. The deadline flag is the only evidence of that
+    /// cutoff in this upload.
     #[tokio::test]
     async fn a_guest_stream_cut_at_its_deadline_is_recorded_as_cut() {
         let github = MockServer::start().await;

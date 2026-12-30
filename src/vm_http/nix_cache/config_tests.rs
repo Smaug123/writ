@@ -1,5 +1,5 @@
-//! Example tests for [`VmHttpNixCacheConfig`] URL normalisation and the
-//! unsafe-shape rejections its constructor enforces.
+//! Check how the broker normalises an upstream cache URL and which URLs it
+//! refuses.
 
 use super::*;
 use crate::upstream_base_url::UpstreamBaseUrlError;

@@ -1,17 +1,13 @@
-//! Nix cache: serves the binary-cache protocol on the broker's VM-facing HTTP
-//! endpoint, forwarding `nix-cache-info`, `*.narinfo`, and NAR fetches to a
-//! configured upstream while admitting only signed narinfos and verifying NAR
-//! bodies before they reach the guest.
+//! Serve Nix store objects to guests. Both endpoints check the broker's local
+//! archives first. A miss on `/v1/nix/cache` can go upstream. A miss on
+//! `/v1/nix/prewarm` returns 404 so the guest can tell whether the prepared
+//! packages are sufficient.
 //!
-//! Two views over the same service: `/v1/nix/cache` serves the local archives
-//! local-first and falls through to the upstream proxy, while `/v1/nix/prewarm`
-//! serves the local archives *only* (a miss is a `404`, never an upstream
-//! fetch) so the devShell warm can be pinned to the pre-warmed closure.
-//!
-//! This module is the imperative shell that wires the request-classification
-//! (`route`), config validation (`config`), NAR verification (`nar_verify`) and
-//! local-archive file IO (`local_cache`) submodules into the proxy service and
-//! its audit trail.
+//! A guest first asks for `<hash>.narinfo`, then for the Nix archive (NAR) named
+//! in that file. For local entries the broker checks the content address or a
+//! trusted signature. For upstream entries it requires a trusted signature and
+//! verifies the downloaded archive before forwarding it. The guest checks the
+//! archive before adding it to its own store.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -68,19 +64,18 @@ mod route_tests;
 #[cfg(test)]
 mod test_support;
 
+/// Serves one guest's cache requests. Clones share the set of archives that the
+/// guest may fetch.
 pub struct VmHttpNixCacheService<S: SecretStore> {
     broker_state: Arc<BrokerState<S>>,
     config: VmHttpNixCacheConfig,
     client: reqwest::Client,
-    // This service is constructed once per prepared VM HTTP session. Admission
-    // state is intentionally kept for that session runtime lifetime. Entries
-    // are small, and eviction would risk turning a valid NAR follow-up request
-    // into an order-dependent cache miss.
+    // Retain each accepted filename and its metadata for the session. Evicting
+    // one between requests could turn a valid download into a cache miss.
     admitted_nars: Arc<Mutex<HashMap<NixCacheNarFileName, VmHttpNixCacheNarEntry>>>,
 }
 
-/// The one of the two methods the cache serves that a request carries; the
-/// route handler answers 405 to anything else before any fetch runs.
+/// Supported methods. The handler rejects other methods before fetching anything.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum NixCacheMethod {
     Get,
@@ -104,11 +99,8 @@ impl NixCacheMethod {
     }
 }
 
-/// An upstream reply the proxy goes on to read: [`open_upstream`] has
-/// already turned a transport failure, a 404 and any other status into the
-/// finished fetch, so `response` is a 200.
-///
-/// [`open_upstream`]: VmHttpNixCacheService::open_upstream
+/// A 200 response ready to read. Other upstream results already have a response
+/// for the guest.
 struct UpstreamOk {
     upstream_url: String,
     response: reqwest::Response,
@@ -123,24 +115,16 @@ struct VmHttpNixCacheProxyFetch {
     error: Option<&'static str>,
 }
 
-/// Where an admitted NAR is fetched from. The source is decided when the
-/// *narinfo* is admitted and pins where the matching NAR comes from, so a NAR
-/// admitted from the signed upstream is never shadowed by a same-named file in
-/// the local archive (and vice-versa).
+/// Where to look for an archive after accepting its metadata.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum VmNixCacheNarSource {
-    /// Admitted from the broker's local archive at
-    /// `local_cache_dirs()[dir_index]`; the NAR is served authoritatively from
-    /// that same dir's `nar/<file>` (so a NAR is never served from a different
-    /// local dir than the one whose narinfo admitted it).
+    /// The directory in `local_cache_dirs` that supplied the metadata.
     Local { dir_index: usize },
-    /// Admitted from the signed upstream; the NAR is fetched from the upstream.
+    /// The upstream cache that signed the entry.
     Upstream,
 }
 
-/// An admitted NAR plus where it is served from. Equality of the admission
-/// (content metadata) alone gates the conflict check; the source is bookkeeping
-/// for routing the NAR fetch.
+/// The expected contents of a NAR and the source to use for its download.
 #[derive(Clone, Debug)]
 struct VmHttpNixCacheNarEntry {
     admission: VmHttpNixCacheAdmittedNar,
@@ -166,6 +150,8 @@ enum VmHttpNixCacheNarAdmissionError {
 }
 
 impl<S: SecretStore> VmHttpNixCacheService<S> {
+    /// Create a service for a fresh session. A guest must request metadata before
+    /// it can download the corresponding NAR.
     pub fn new(broker_state: Arc<BrokerState<S>>, config: VmHttpNixCacheConfig) -> Self {
         Self {
             broker_state,
@@ -187,6 +173,8 @@ impl<S: SecretStore> Clone for VmHttpNixCacheService<S> {
     }
 }
 
+/// Handle a cache request. With no service configured, only `nix-cache-info` is
+/// available.
 pub(super) async fn route_nix_cache_request<S: SecretStore>(
     session: &VmHttpSession,
     request: &VmHttpRequest,
@@ -222,12 +210,9 @@ pub(super) async fn route_nix_cache_request<S: SecretStore>(
     };
 
     let request_id = RequestId::new();
-    // The audit row is written coalesced with the outcome *after* the fetch (a
-    // cache serve grants no authority, so its request row need not be durable
-    // before the action — one commit beats two on the audit-write `fsync`
-    // path). But refuse a closed/unknown session *before* doing any cache I/O
-    // on its behalf: the coalesced write re-checks inside its transaction, yet
-    // only after the fetch has run. This read-only check adds no commit.
+    // A cache fetch grants no authority, so we can commit both audit rows
+    // together afterwards. Check the session here too, before doing any I/O for a
+    // session that may already have closed.
     if let Err(err) = service
         .broker_state
         .audit
@@ -243,9 +228,7 @@ pub(super) async fn route_nix_cache_request<S: SecretStore>(
         return VmHttpResponse::text(VmHttpStatus::InternalServerError, "audit write failed")
             .into();
     }
-    // Stamp arrival before the fetch so `received_at` still reflects when the
-    // request came in; the request row is written together with its outcome in
-    // one commit after the fetch (see `record_nix_cache_request_and_outcome`).
+    // Record arrival time before waiting for a possibly slow fetch.
     let received_at = UnixMillis::now();
     let fetch = service.fetch_route(method, view, &route).await;
     if let Err(err) = record_nix_cache_request_and_outcome(
@@ -271,6 +254,8 @@ pub(super) async fn route_nix_cache_request<S: SecretStore>(
     fetch.response.into()
 }
 
+/// Record an answer generated without a fetch, such as a refusal, when a cache
+/// service is configured.
 pub(super) fn record_nix_cache_local_response<S: SecretStore>(
     service: Option<&VmHttpNixCacheService<S>>,
     session: &VmHttpSession,
@@ -640,14 +625,9 @@ impl<S: SecretStore> VmHttpNixCacheService<S> {
         }
     }
 
-    /// Whether any local archive currently holds at least one narinfo to serve.
-    /// Gates the synthetic `nix-cache-info`: its upstream-independence only
-    /// earns its keep when there is local content to substitute, so when every
-    /// configured dir is empty or absent the broker proxies the upstream and
-    /// stays byte-identical to upstream-only. `nix-cache-info` is requested once
-    /// per substituter pre-flight, so the directory scan (short-circuiting on
-    /// the first servable narinfo in the first dir that has one) is off the hot
-    /// path.
+    /// Does any local directory contain a filename matching a store hash and
+    /// `.narinfo`? This lets the broker answer `nix-cache-info` locally. The file
+    /// itself still needs checking when requested.
     async fn local_cache_has_narinfo(&self) -> bool {
         for dir in self.config.local_cache_dirs() {
             let mut entries = match tokio::fs::read_dir(dir).await {
@@ -664,20 +644,9 @@ impl<S: SecretStore> VmHttpNixCacheService<S> {
         false
     }
 
-    /// Serve a narinfo from the broker's local archives, local-first and in
-    /// configured order (pre-warm dir before flake-input dir).
-    ///
-    /// A local narinfo is admitted if it is self-certifying (a content-addressed
-    /// flake input) **or** signed by a trusted key (a pre-warmed devShell-closure
-    /// path, whose input-addressed outputs are not self-certifying).
-    ///
-    /// `Some` means the request was handled locally by the first dir that holds
-    /// `<hash>.narinfo`: either an admissible narinfo was served (and its NAR
-    /// admitted, pinned to *that* dir), or a present-but-inadmissible / oversized
-    /// / unreadable file in that dir failed closed. A present file is
-    /// authoritative for its dir — we neither fall through to a later dir nor to
-    /// the upstream for a hash a dir already claims. `None` means *no* dir holds
-    /// the hash, so the caller proxies the upstream exactly as before.
+    /// Look for `<hash>.narinfo` in directory order. Return `None` only on a miss
+    /// in every directory. Once a directory supplies a file, return the result of
+    /// checking that file, even if the check fails.
     async fn try_serve_local_narinfo(
         &self,
         method: NixCacheMethod,
@@ -762,31 +731,18 @@ impl<S: SecretStore> VmHttpNixCacheService<S> {
         None
     }
 
-    /// Serve a locally-admitted NAR authoritatively from the broker's archive at
-    /// `nar_path`. The narinfo was admitted from the local archive, so the NAR is
-    /// expected on disk; an absent / oversized / unreadable file fails closed
-    /// rather than proxying the upstream (which cannot hold a content-addressed
-    /// flake-input NAR anyway).
-    ///
-    /// The on-disk bytes are served verbatim — the broker does *not* decompress
-    /// and re-hash them against the admitted narinfo on every serve. The local
-    /// archive is a broker-owned, read-only mount the broker itself provisioned
-    /// (`nix flake archive` → `merge_into_cache`); its narinfo is admitted only
-    /// when self-certifying (a content-addressed flake input) or signed by a
-    /// trusted key, and the guest re-verifies every NAR against that narinfo
-    /// before it enters the store. Re-decompressing and re-hashing the whole NAR
-    /// on every serve (the old defence-in-depth against on-disk tamper) put a
-    /// full xz-decode + SHA-256 on the hot path of *every* substitution for no
-    /// integrity the narinfo admission and the guest's own verification don't
-    /// already provide; on-disk corruption now surfaces as the guest rejecting
-    /// the NAR rather than a broker 502. The compressed read stays bounded by
-    /// `max_nar_bytes`, so response size is still capped. Upstream-admitted NARs
-    /// (untrusted) are still fully verified — see [`Self::fetch_nar`].
+    /// Read the archive from the local directory that supplied its metadata. A
+    /// missing, unreadable or oversized file is an error. Return the stored bytes
+    /// unchanged for the guest to verify.
     async fn serve_local_nar(
         &self,
         method: NixCacheMethod,
         nar_path: &Path,
     ) -> VmHttpNixCacheProxyFetch {
+        // The guest checks the NAR against the accepted metadata before
+        // installing it. Avoid repeating a full decode and hash for each local
+        // download. Upstream bytes come from outside the broker and get checked
+        // here as well, in `fetch_nar`.
         let local_url = local_file_url(nar_path);
         if method == NixCacheMethod::Head {
             // HEAD needs only the (bounded) length — never buffer a potentially
@@ -950,19 +906,16 @@ impl<S: SecretStore> VmHttpNixCacheService<S> {
             .admitted_nars
             .lock()
             .expect("Nix cache admission lock should not be poisoned");
-        // The conflict check is on the admission *content* only: a NAR file name
-        // is content-addressed, so re-admitting the same file with different
-        // metadata is a poisoning attempt. The source is not part of identity.
+        // Two sources can advertise identical content under one filename. A
+        // different size, compression method or hash for that name is a conflict.
         let source = match admitted_nars.get(&admission.file) {
             Some(existing) if existing.admission != admission => {
                 return Err(VmHttpNixCacheNarAdmissionError::ConflictingNarFile {
                     file: admission.file,
                 });
             }
-            // Once a NAR is admitted from a local archive, keep serving it from
-            // that same local dir even if a later content-identical admission
-            // arrives — from the upstream or from another local dir (local-first,
-            // no egress; the dir that first claimed the NAR keeps it).
+            // Keep using the first local directory that supplied this NAR, even
+            // if an identical entry later arrives from another source.
             Some(existing) if matches!(existing.source, VmNixCacheNarSource::Local { .. }) => {
                 existing.source
             }
@@ -1061,13 +1014,8 @@ fn upstream_failure(
     }
 }
 
-/// Whether a directory entry name is one `try_serve_local_narinfo` would serve:
-/// exactly `<hash>.narinfo` for a valid store hash, matching the path it builds
-/// (`format!("{}.narinfo", hash.as_str())`). The `.narinfo` extension alone is
-/// not enough — a provisioning that was interrupted after copying a narinfo to
-/// its temp sibling (`.writ-tmp-<uuid>-<hash>.narinfo`, see `flake_provision`)
-/// but before the final rename shares the extension yet is never served, so it
-/// must not advertise the archive as provisioned.
+/// Match exactly `<hash>.narinfo`. A temporary file left behind by a failed
+/// publish can have the same extension but cannot satisfy a request.
 fn is_servable_local_narinfo_name(name: &std::ffi::OsStr) -> bool {
     name.to_str()
         .and_then(|name| name.strip_suffix(".narinfo"))

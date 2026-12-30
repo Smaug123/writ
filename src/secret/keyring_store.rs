@@ -1,20 +1,17 @@
-//! OS-keyring-backed secret store.
-//!
-//! Uses the `keyring` crate, which wraps macOS Keychain on Darwin and the
-//! Secret Service (D-Bus) on Linux. On headless Linux hosts without a
-//! running Secret Service daemon, prefer `FileSecretStore`.
+//! Keep secrets in macOS Keychain or the Linux Secret Service.
 
 use super::{SecretError, SecretKey, SecretStore};
 
+/// A [`SecretStore`] backed by the operating system's keyring. On a Linux host
+/// without a running Secret Service, use [`super::FileSecretStore`].
 #[derive(Debug)]
 pub struct KeyringSecretStore {
     service: String,
 }
 
 impl KeyringSecretStore {
-    /// Use `service` as the keyring service name under which all keys for
-    /// this broker live. Separate brokers (or separate test runs) should
-    /// use separate service names to avoid collisions.
+    /// Group this broker's keys under `service`. Give separate brokers and test
+    /// runs distinct service names so they cannot overwrite each other's entries.
     pub fn new(service: impl Into<String>) -> Self {
         Self {
             service: service.into(),
