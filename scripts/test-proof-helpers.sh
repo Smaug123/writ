@@ -22,6 +22,9 @@ source "$EVIDENCE_LIB"
 # shellcheck source-path=SCRIPTDIR
 # shellcheck source=lib/host-listener-preflight.sh
 source "$PREFLIGHT_LIB"
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=lib/pf-helper-install.sh
+source "${ROOT_DIR}/scripts/lib/pf-helper-install.sh"
 
 FAILURES=0
 CHECKS=0
@@ -319,6 +322,71 @@ for _ in {1..20}; do
 done
 check "a connection closed without a request is still logged, once" \
   "$(( before + 1 ))" "$after"
+
+echo "install-pf-helper.sh: which sudoers lines can be replaced"
+helper=/usr/local/libexec/writ-agent-vm-pf-helper
+# These lines are safe to replace, so nothing should be printed.
+while IFS= read -r line; do
+  check "replaceable: ${line:-<blank>}" "" "$(unrecognised_sudoers_lines <<<"$line")"
+done <<EOF
+
+   
+# A comment
+#
+pat ALL=(root) NOPASSWD: $helper
+pat ALL=(ALL) NOPASSWD: /Users/pat/writ/target/debug/writ-agent-vm-pf-helper
+pat ALL = (ALL : ALL) NOPASSWD:$helper
+pat	ALL=NOPASSWD: $helper
+EOF
+# These mean something else to sudo, so the script must stop and show them.
+while IFS= read -r line; do
+  check "kept: $line" "$line" "$(unrecognised_sudoers_lines <<<"$line")"
+done <<EOF
+pat ALL=(root) NOPASSWD: /bin/ls, $helper
+pat ALL=(root) NOPASSWD: /bin/ls, NOPASSWD: $helper
+pat ALL=(root) NOPASSWD: $helper, /bin/ls
+pat ALL=(root) NOPASSWD: $helper status
+pat ALL=(root) NOPASSWD: /bin/ls : ALL=(root) NOPASSWD: $helper
+pat, sam ALL=(root) NOPASSWD: $helper
+Defaults !authenticate
+#include /etc/sudoers.local
+  #includedir /etc/sudoers.d
+@include /etc/sudoers.local
+#501 ALL=(root) NOPASSWD: $helper
+#501 ALL=(ALL) ALL
+# A comment that continues \\
+EOF
+
+echo "install-pf-helper.sh: ACLs in the output of ls -lde"
+check "no ACL" "" "$(acl_entries <<<"drwxr-xr-x  7 root  wheel  224 Dec 25 13:58 /usr/local")"
+check "extended attributes but no ACL" "" "$(acl_entries <<<"drwxr-xr-x@ 11 root  wheel  352 Dec 18 23:37 /usr")"
+check "an ACL" " 0: user:pat allow add_file,add_subdirectory" \
+  "$(printf '%s\n' "drwxr-xr-x+ 7 root  wheel  224 Dec 25 13:58 /usr/local" \
+    " 0: user:pat allow add_file,add_subdirectory" | acl_entries)"
+
+echo "install-pf-helper.sh: the protocol version"
+check "is read from the source" "yes" \
+  "$(expected_protocol <"${ROOT_DIR}/src/agent_vm_pf_helper_protocol.rs" |
+    grep -qxE '\{"protocol":"writ-agent-vm-pf-helper","version":[0-9]+\}' && echo yes || echo no)"
+check "is empty if it cannot be found" "" "$(expected_protocol <<<"something else")"
+
+# These need the Mac versions of stat and ls.
+if [[ "$(uname -s)" == Darwin ]]; then
+  echo "install-pf-helper.sh: directories"
+  scratch="$(mktemp -d)"
+  ln -s /usr "$scratch/link"
+  check "/usr is safe" "" "$(why_directory_is_unsafe /usr)"
+  check "a symlink to it is not" "$scratch/link is a symlink" \
+    "$(why_directory_is_unsafe "$scratch/link")"
+  check "another user's directory is not" "$scratch is owned by uid $(id -u), not root" \
+    "$(why_directory_is_unsafe "$scratch")"
+  check "/tmp's target is not" "/private/tmp is writable by group or others (mode 777)" \
+    "$(why_directory_is_unsafe /private/tmp)"
+  check "a missing directory is not" "$scratch/missing cannot be checked" \
+    "$(why_directory_is_unsafe "$scratch/missing" 2>/dev/null)"
+  rm "$scratch/link"
+  rmdir "$scratch"
+fi
 
 printf '\n%d check(s), %d failure(s)\n' "$CHECKS" "$FAILURES"
 (( FAILURES == 0 )) || exit 1
