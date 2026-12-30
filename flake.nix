@@ -843,6 +843,8 @@
             pkgs.git
             pkgs.claude-code
             pkgs.codex
+            # scripts/codex-review.sh reads codex's session log with it.
+            pkgs.jq
           ];
         };
       }

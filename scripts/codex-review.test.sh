@@ -1142,6 +1142,49 @@ assert_eq "check takes revision names for its base and head" 0 \
   "$(cd "$w/ci" && env -u GITHUB_EVENT_NAME HOME="$w/home" bash "$script" check "$BRANCH" origin/main "origin/$BRANCH" \
     >/dev/null 2>&1; echo "$?")"
 
+# --- what codex found in this script ---------------------------------------------
+
+# A `git status` which fails is not a clean tree.
+w="$(world status-fails)"
+mkdir "$w/shim"
+real_git="$(command -v git)"
+cat >"$w/shim/git" <<SHIM
+#!/usr/bin/env bash
+for arg in "\$@"; do [[ "\$arg" != status ]] || exit 128; done
+exec "$real_git" "\$@"
+SHIM
+chmod +x "$w/shim/git"
+out="$(review "$w" PATH="$w/shim:$PATH")"
+assert_eq "a git status that fails stops the review" "2 0" \
+  "$(status_of "$out") $(records "$w")"
+
+# Two merge bases: main and the branch each merged the other. Whichever `run`
+# reviewed from, `check` replays from the same one.
+w="$(world criss-cross)"
+git -C "$w/work" checkout --quiet main
+printf 'theirs\n' >"$w/work/h.txt"
+commit "$w/work" theirs
+# Of one date, so that nothing but the order they are named in separates them.
+GIT_COMMITTER_DATE="$(git -C "$w/work" show -s --format=%cI "$BRANCH")" \
+  git -C "$w/work" commit --quiet --amend --no-edit
+theirs="$(git -C "$w/work" rev-parse HEAD)"
+ours="$(git -C "$w/work" rev-parse "$BRANCH")"
+git -C "$w/work" merge --quiet --no-edit "$ours"
+git -C "$w/work" push --quiet origin main
+git -C "$w/work" checkout --quiet "$BRANCH"
+git -C "$w/work" merge --quiet --no-edit "$theirs"
+printf 'more\n' >"$w/work/i.txt"
+commit "$w/work" more
+assert_eq "the histories crossed" 2 "$(git -C "$w/work" merge-base --all main "$BRANCH" | grep -c .)"
+out="$(review "$w")"
+git -C "$w/work" push --quiet origin "$BRANCH"
+git clone --quiet "$w/origin.git" "$w/ci" 2>/dev/null
+assert_eq "a change reviewed across crossed histories passes the gate" "0 0" "$(status_of "$out") $(
+  cd "$w/ci" && env -u GITHUB_EVENT_NAME HOME="$w/home" \
+    bash "$script" check "$BRANCH" origin/main "origin/$BRANCH" >/dev/null 2>&1
+  echo "$?"
+)"
+
 # --- CI runs it -----------------------------------------------------------------
 
 ci="$repo/.github/workflows/ci.yml"

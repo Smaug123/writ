@@ -88,7 +88,8 @@
 #     BASE and HEAD may be any revisions this clone can resolve.
 #
 # Environment:
-#   WRIT_CODEX  the codex binary (default: ~/.local/bin/codex)
+#   WRIT_CODEX  the codex binary (default: ~/.local/bin/codex, or else the one on
+#               PATH)
 #   CODEX_HOME    codex's state directory (default: ~/.codex)
 #
 # Exit status: 0 when the round is recorded (`run`, `waive`) or the change is
@@ -150,6 +151,15 @@ is_sha() {
 
 tree_of() { # commit
   pure_git rev-parse --verify --quiet "$1^{tree}"
+}
+
+# The merge base of two commits. Histories which crossed have several, equally
+# good, and which one git names depends on the order it is given the commits:
+# the least of them, so that every command picks the same.
+merge_base_of() { # commit commit
+  local all
+  all="$(pure_git merge-base --all "$1" "$2")" && [[ -n "$all" ]] || return 1
+  sort <<<"$all" | sed -n 1p
 }
 
 # The tree which the change from BASE to CHANGED makes of ONTO, as a three-way
@@ -485,7 +495,12 @@ cmd_run() {
     esac
   done
 
+  # The user's own codex before the dev shell's, which is as old as the flake's
+  # nixpkgs and may not know the current models.
   local codex="${WRIT_CODEX:-$HOME/.local/bin/codex}"
+  if [[ -z "${WRIT_CODEX:-}" && ! -x "$codex" ]]; then
+    codex="$(command -v codex)" || die "no codex at $HOME/.local/bin/codex or on PATH"
+  fi
   local sessions="${CODEX_HOME:-$HOME/.codex}/sessions"
   [[ -x "$codex" ]] || die "no codex at $codex"
   local root
@@ -503,12 +518,14 @@ cmd_run() {
   [[ -n "$branch" ]] || die "HEAD is detached: a round is recorded against a branch"
   [[ "$branch" != main ]] || die "on main: review a branch"
   # codex reviews the working tree, and the record names a commit.
-  [[ -z "$(git status --porcelain --untracked-files=all)" ]] || die "the working tree is not clean: commit first"
+  local dirt
+  dirt="$(git status --porcelain --untracked-files=all)" || die "cannot tell whether the working tree is clean"
+  [[ -z "$dirt" ]] || die "the working tree is not clean: commit first"
   head="$(git rev-parse HEAD)"
 
   local main_tip base
   main_tip="$(remote_main)" || exit 2
-  base="$(pure_git merge-base "$head" "$main_tip")" || die "no merge base of HEAD and $remote's main"
+  base="$(merge_base_of "$head" "$main_tip")" || die "no merge base of HEAD and $remote's main"
   [[ "$(tree_of "$base")" != "$(tree_of "$head")" ]] ||
     die "HEAD does not differ from its merge base with main: nothing to review"
 
@@ -714,7 +731,7 @@ cmd_check() {
   pure_git cat-file -e "$head^{commit}" 2>/dev/null || die "the head $head is not a commit in this clone"
 
   local merge_base want
-  merge_base="$(pure_git merge-base "$base" "$head")" || die "no merge base of $base and $head"
+  merge_base="$(merge_base_of "$base" "$head")" || die "no merge base of $base and $head"
   want="$(tree_of "$head")"
   [[ "$want" != "$(tree_of "$merge_base")" ]] || die "$head does not differ from its merge base with $base"
 
@@ -778,7 +795,7 @@ cmd_waive() {
   [[ "$branch" != main ]] || die "on main: waive a branch"
   head="$(git rev-parse HEAD)"
   main_tip="$(remote_main)" || exit 2
-  base="$(pure_git merge-base "$head" "$main_tip")" || die "no merge base of HEAD and $remote's main"
+  base="$(merge_base_of "$head" "$main_tip")" || die "no merge base of HEAD and $remote's main"
   [[ "$(tree_of "$base")" != "$(tree_of "$head")" ]] ||
     die "HEAD does not differ from its merge base with main: nothing to waive"
 
