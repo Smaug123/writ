@@ -52,7 +52,9 @@ define the schema installed by `writd`.
   URL/status, response byte count, and bounded error label. Guest auth denials
   are recorded with `decision = 'deny'`; successful upstream requests are made
   by the broker after it strips sandbox auth and injects the configured
-  host-side Anthropic credential.
+  host-side Anthropic credential. `model` is the model that the request asked
+  for. It is `NULL` if the request didn't use a model or was denied, and in rows
+  from before writ recorded this. `openai_proxy_request` has the same column.
 - **Agent prompts are not stored raw.** `agent_run` stores the prompt byte
   length, SHA-256, and a redacted preview marker. The prompt itself is carried
   over the host protocol and the authenticated one-shot VM prompt route, capped

@@ -82,6 +82,7 @@ mod tests {
             target: "/v1/messages",
             route: ClaudeProxyAuditRoute::Messages,
             decision: &ClaudeProxyAuditDecision::Allow,
+            model: None,
         })
         .unwrap();
     }

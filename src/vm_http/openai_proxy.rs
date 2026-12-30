@@ -232,6 +232,15 @@ impl ProxyBackend for OpenAiBackend {
         matches!(route, OpenAiProxyAuditRoute::Unsupported)
     }
 
+    fn route_names_model(route: OpenAiProxyAuditRoute) -> bool {
+        match route {
+            OpenAiProxyAuditRoute::Responses => true,
+            OpenAiProxyAuditRoute::ResponseCancel
+            | OpenAiProxyAuditRoute::Models
+            | OpenAiProxyAuditRoute::Unsupported => false,
+        }
+    }
+
     fn route_method(route: OpenAiProxyAuditRoute) -> reqwest::Method {
         match route {
             OpenAiProxyAuditRoute::Responses | OpenAiProxyAuditRoute::ResponseCancel => {

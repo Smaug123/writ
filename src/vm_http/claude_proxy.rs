@@ -252,6 +252,13 @@ impl ProxyBackend for ClaudeBackend {
         matches!(route, ClaudeProxyAuditRoute::Unsupported)
     }
 
+    fn route_names_model(route: ClaudeProxyAuditRoute) -> bool {
+        match route {
+            ClaudeProxyAuditRoute::Messages | ClaudeProxyAuditRoute::CountTokens => true,
+            ClaudeProxyAuditRoute::Models | ClaudeProxyAuditRoute::Unsupported => false,
+        }
+    }
+
     fn route_method(route: ClaudeProxyAuditRoute) -> reqwest::Method {
         match route {
             ClaudeProxyAuditRoute::Messages | ClaudeProxyAuditRoute::CountTokens => {

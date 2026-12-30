@@ -4,6 +4,7 @@ use super::AuditLog;
 use super::proxy_table::{
     ProxyAuditDecision, ProxyAuditRoute, ProxyAuditTable, ProxyOutcomeRecord, ProxyRequestRecord,
 };
+use writ_core::core::ModelVendor;
 // Only tests read back individual proxy outcomes here.
 #[cfg(any(test, feature = "test-support"))]
 use super::AuditError;
@@ -48,6 +49,7 @@ impl ProxyAuditTable for OpenAiProxyAuditTable {
     const REQUEST_TABLE: &'static str = "openai_proxy_request";
     const OUTCOME_TABLE: &'static str = "openai_proxy_outcome";
     const LABEL: &'static str = "OpenAI proxy";
+    const VENDOR: Option<ModelVendor> = Some(ModelVendor::OpenAi);
 }
 
 /// Whether the broker allowed this OpenAI request.
@@ -100,6 +102,7 @@ mod tests {
             target: "/v1/responses",
             route: OpenAiProxyAuditRoute::Responses,
             decision: &OpenAiProxyAuditDecision::Allow,
+            model: None,
         })
         .unwrap();
         log.seed_effect_outcome::<OpenAiProxyAuditTable>(&OpenAiProxyOutcomeRecord {

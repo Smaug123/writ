@@ -8,7 +8,7 @@ use rusqlite::{Connection, params};
 
 use super::validation::{check_session_open, labeled_invariant};
 use super::{AuditError, AuditLog};
-use writ_core::core::{RequestId, SessionId, UnixMillis};
+use writ_core::core::{ModelId, ModelVendor, RequestId, SessionId, UnixMillis};
 
 /// Convert a proxy's routes to and from the names in the audit log.
 pub trait ProxyAuditRoute: Copy + 'static {
@@ -30,6 +30,9 @@ pub trait ProxyAuditTable: 'static {
     const OUTCOME_TABLE: &'static str;
     /// Name to include in validation errors, for example `Claude proxy`.
     const LABEL: &'static str;
+    /// The vendor that this proxy connects to, if it's a model API. The request
+    /// tables for model APIs have a `model` column.
+    const VENDOR: Option<ModelVendor>;
 }
 
 /// Whether the broker let the request through. The HTTP status records what
@@ -54,6 +57,8 @@ pub struct ProxyRequestRecord<'a, R> {
     /// How the proxy classified the target, including unsupported routes.
     pub route: R,
     pub decision: &'a ProxyAuditDecision,
+    /// The model that the request asked for, if any.
+    pub model: Option<&'a ModelId>,
 }
 
 /// What the proxy reported to the VM and what it received from the upstream
@@ -91,6 +96,9 @@ fn validate_proxy_request<T: ProxyAuditTable>(
             T::LABEL,
             "denial reason must not be empty",
         ));
+    }
+    if r.model.is_some() && T::VENDOR.is_none() {
+        return Err(labeled_invariant(T::LABEL, "this proxy reaches no models"));
     }
     Ok(())
 }
@@ -133,8 +141,12 @@ fn insert_proxy_request_row<T: ProxyAuditTable>(
     conn: &Connection,
     r: &ProxyRequestRecord<'_, T::Route>,
 ) -> Result<(), AuditError> {
-    // Table name comes from a compile-time `&'static str` constant declared in
-    // this crate, never user input.
+    // The table name is a compile-time constant from this crate and never comes
+    // from user input. Only include the model column if the table has one.
+    let (model_column, model_value) = match T::VENDOR {
+        Some(_) => (", model", ", ?9"),
+        None => ("", ""),
+    };
     let sql = format!(
         "INSERT INTO {table} (
              request_id,
@@ -145,26 +157,33 @@ fn insert_proxy_request_row<T: ProxyAuditTable>(
              route,
              decision,
              deny_reason
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             {model_column}
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 {model_value})",
         table = T::REQUEST_TABLE,
     );
     let (decision, deny_reason) = match r.decision {
         ProxyAuditDecision::Allow => ("allow", None),
         ProxyAuditDecision::Deny { reason } => ("deny", Some(reason.as_str())),
     };
-    conn.execute(
-        &sql,
-        params![
-            r.request_id.as_uuid().to_string(),
-            r.session_id.as_uuid().to_string(),
-            r.received_at.as_millis(),
-            r.method,
-            r.target,
-            r.route.as_str(),
-            decision,
-            deny_reason,
-        ],
-    )?;
+    let request_id = r.request_id.as_uuid().to_string();
+    let session_id = r.session_id.as_uuid().to_string();
+    let received_at = r.received_at.as_millis();
+    let route = r.route.as_str();
+    let model = r.model.map(ModelId::as_str);
+    let mut params: Vec<&dyn rusqlite::ToSql> = vec![
+        &request_id,
+        &session_id,
+        &received_at,
+        &r.method,
+        &r.target,
+        &route,
+        &decision,
+        &deny_reason,
+    ];
+    if T::VENDOR.is_some() {
+        params.push(&model);
+    }
+    conn.execute(&sql, params.as_slice())?;
     Ok(())
 }
 
@@ -254,6 +273,65 @@ impl AuditLog {
     /// checks again.
     pub fn require_session_open(&self, session_id: SessionId) -> Result<(), AuditError> {
         self.with_conn(|c| check_session_open(c, session_id))
+    }
+
+    /// List the models that had answered this session's requests by `until`, in
+    /// the order they were first used.
+    ///
+    /// Only count requests that generate output, and only if we received a
+    /// complete response with a successful status. Leave out requests that failed
+    /// and those that only counted tokens.
+    ///
+    /// We don't look inside the response, so this includes a model that reported
+    /// an error partway through its answer.
+    pub fn models_answering_session(
+        &self,
+        session_id: SessionId,
+        until: UnixMillis,
+    ) -> Result<Vec<(ModelVendor, ModelId)>, AuditError> {
+        let answered = |table: &str, outcomes: &str, route: &str| {
+            format!(
+                "SELECT r.model AS model, r.received_at AS at, r.rowid AS n
+                 FROM {table} r JOIN {outcomes} o ON o.request_id = r.request_id
+                 WHERE r.session_id = ?1 AND r.route = '{route}' AND r.model IS NOT NULL
+                   AND o.completed_at <= ?2 AND o.error IS NULL
+                   AND o.upstream_status BETWEEN 200 AND 299
+                   AND o.http_status BETWEEN 200 AND 299"
+            )
+        };
+        let mut uses: Vec<(i64, ModelVendor, ModelId)> = Vec::new();
+        self.with_conn(|c| {
+            for (vendor, sql) in [
+                (
+                    ModelVendor::Anthropic,
+                    answered("claude_proxy_request", "claude_proxy_outcome", "messages"),
+                ),
+                (
+                    ModelVendor::OpenAi,
+                    answered("openai_proxy_request", "openai_proxy_outcome", "responses"),
+                ),
+            ] {
+                let mut stmt = c.prepare(&format!(
+                    "SELECT model, MIN(at) FROM ({sql}) GROUP BY model ORDER BY MIN(at), MIN(n)"
+                ))?;
+                let rows = stmt.query_map(
+                    params![session_id.as_uuid().to_string(), until.as_millis()],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+                )?;
+                for row in rows {
+                    let (model, at) = row?;
+                    let model = ModelId::try_new(model)
+                        .map_err(|_| AuditError::Invariant("recorded model id does not parse"))?;
+                    uses.push((at, vendor, model));
+                }
+            }
+            Ok(())
+        })?;
+        uses.sort_by_key(|(at, _, _)| *at);
+        Ok(uses
+            .into_iter()
+            .map(|(_, vendor, model)| (vendor, model))
+            .collect())
     }
 }
 
@@ -370,6 +448,7 @@ mod tests {
         const REQUEST_TABLE: &'static str = "test_proxy_request";
         const OUTCOME_TABLE: &'static str = "test_proxy_outcome";
         const LABEL: &'static str = "Test proxy";
+        const VENDOR: Option<ModelVendor> = None;
     }
 
     // The scratch table also flows through the generic guard, so the tests below
@@ -529,6 +608,7 @@ END;
                     target: "/x",
                     route: TestRoute::A,
                     decision: &ProxyAuditDecision::Allow,
+                    model: None,
                 },
                 &sample_outcome(request_id),
             )
@@ -567,6 +647,7 @@ END;
                     target: "/x",
                     route: TestRoute::A,
                     decision: &ProxyAuditDecision::Allow,
+                    model: None,
                 },
                 &sample_outcome(other_id),
             )
@@ -598,6 +679,7 @@ END;
             target: "/x",
             route: TestRoute::A,
             decision: &ProxyAuditDecision::Allow,
+            model: None,
         })
         .unwrap();
         log.seed_effect_outcome::<TestTable>(&sample_outcome(request_id))
@@ -632,6 +714,7 @@ END;
                 target: "/x",
                 route: TestRoute::A,
                 decision: &ProxyAuditDecision::Allow,
+                model: None,
             })
             .unwrap_err();
         assert!(
@@ -654,6 +737,7 @@ END;
                 target: "",
                 route: TestRoute::A,
                 decision: &ProxyAuditDecision::Allow,
+                model: None,
             })
             .unwrap_err();
         assert!(
@@ -678,6 +762,7 @@ END;
                 decision: &ProxyAuditDecision::Deny {
                     reason: String::new(),
                 },
+                model: None,
             })
             .unwrap_err();
         assert!(
@@ -707,6 +792,7 @@ END;
             target: "/x",
             route: TestRoute::A,
             decision: &ProxyAuditDecision::Allow,
+            model: None,
         })
         .unwrap();
 
@@ -770,6 +856,7 @@ END;
             target: "/x",
             route: TestRoute::A,
             decision: &ProxyAuditDecision::Allow,
+            model: None,
         })
         .unwrap();
 
@@ -861,6 +948,7 @@ END;
                 target: &target,
                 route,
                 decision: &decision,
+                model: None,
             })
             .unwrap();
 

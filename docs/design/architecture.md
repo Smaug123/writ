@@ -1009,7 +1009,7 @@ would let a reworded trigger pass. The one place the machine is deliberately str
 schema (a mint-capturing resolve from `Uncertain`) is enumerated in the test, not
 implicit.
 
-**Schema.** ~24 live tables and one view across **11 migrations**
+**Schema.** ~24 live tables and one view across **12 migrations**
 (`audit/schema.rs`), versus the 4 tables `broker.md` documents. Version is
 tracked in a `schema_version` *registry table* — **not** `PRAGMA user_version` as
 `broker.md` implies.

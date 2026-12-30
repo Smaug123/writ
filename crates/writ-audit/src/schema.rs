@@ -30,7 +30,7 @@ pub(super) struct Migration {
 
 /// Newest schema this broker understands. A later version causes
 /// [`AuditError::SchemaTooNew`].
-pub(super) const SCHEMA_VERSION: i32 = 11;
+pub(super) const SCHEMA_VERSION: i32 = 12;
 
 /// All migrations in order from version 1 through [`SCHEMA_VERSION`], with no gaps.
 pub(super) const MIGRATIONS: &[Migration] = &[
@@ -90,6 +90,11 @@ pub(super) const MIGRATIONS: &[Migration] = &[
         version: 11,
         name: "0011_mint_denied",
         sql: include_str!("migrations/0011_mint_denied.sql"),
+    },
+    Migration {
+        version: 12,
+        name: "0012_proxy_request_model",
+        sql: include_str!("migrations/0012_proxy_request_model.sql"),
     },
 ];
 
