@@ -74,7 +74,12 @@ fn build_rev_list_boundary_invocation_pins_argv_shape() {
     let git = PathBuf::from("/usr/bin/git");
     let bundle_tip = sample_object_id('a');
     let baseline = sample_object_id('b');
-    let invocation = build_rev_list_boundary_invocation(&staging, &git, &bundle_tip, &baseline);
+    let invocation = build_rev_list_boundary_invocation(
+        &staging,
+        &git,
+        &bundle_tip,
+        std::slice::from_ref(&baseline),
+    );
     assert_eq!(invocation.program(), git.as_path());
     assert_eq!(
         invocation.display_args_lossy(),
