@@ -1,9 +1,30 @@
-//! Guest-side client for the VM HTTP broker.
+//! Use the host's broker to check out a repository, propose a push, or report an
+//! agent run from inside the VM.
 //!
-//! This is the small command surface intended to live inside the agent VM.
-//! It consumes the daemon-injected `WRIT_BROKER_URL` / `WRIT_BROKER_TOKEN`
-//! environment variables and talks to the host broker without ever receiving
-//! GitHub credentials.
+//! The daemon gives the guest a broker URL and session token in `WRIT_BROKER_URL`
+//! and `WRIT_BROKER_TOKEN`. GitHub credentials stay on the host. Pass the two
+//! values to [`VmClientConfig::new`] and call [`verify_broker_contract`] once
+//! before starting work.
+//!
+//! For example, you can choose a bundle size limit and inspect the default clone
+//! destination before contacting the broker.
+//!
+//! ```
+//! use std::path::Path;
+//! use writ_vm_client::{VmClientConfig, VmGitCloneCommand};
+//!
+//! let config = VmClientConfig::new("http://broker.test/session", "example-token")?
+//!     .with_max_bundle_bytes(16 * 1024 * 1024)?;
+//! assert_eq!(config.broker_url().as_str(), "http://broker.test/session/");
+//!
+//! let repo = "owner/project".parse().unwrap();
+//! let clone = VmGitCloneCommand::new(repo, None, None, "git")?;
+//! assert_eq!(clone.destination(), Path::new("project"));
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! The client makes HTTP requests asynchronously. Local Git and Nix commands
+//! block the calling thread.
 
 use std::ffi::OsString;
 use std::fs;
@@ -33,12 +54,15 @@ use writ_vm_git::{
     nix_substituters_override_args,
 };
 
-// The broker/pre-warm env-var names are a host↔guest wire contract, so they
-// live in `writ-vm-git`; re-exported here for existing `vm_client::…` callers.
+// The daemon and the guest need to agree on the variable names. Both get them
+// from writ-vm-git.
 pub use writ_vm_git::{VM_BROKER_TOKEN_ENV, VM_BROKER_URL_ENV, VM_NIX_PREWARM_URL_ENV};
 
+/// The client accepts Git bundles up to 512 MiB each by default.
 pub const DEFAULT_VM_CLIENT_MAX_BUNDLE_BYTES: u64 = 512 * 1024 * 1024;
 
+/// Which broker to contact, how to authenticate, and how large a Git bundle to
+/// accept.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VmClientConfig {
     broker_url: Url,
@@ -46,9 +70,11 @@ pub struct VmClientConfig {
     max_bundle_bytes: u64,
 }
 
+/// A session token for the host broker. `Debug` hides the token.
 #[derive(Clone, Eq, PartialEq)]
 pub struct VmBrokerToken(String);
 
+/// What [`clone_from_broker`] should check out and where to put it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VmGitCloneCommand {
     request: VmGitCloneRequest,
@@ -56,6 +82,8 @@ pub struct VmGitCloneCommand {
     git_program: PathBuf,
 }
 
+/// A proposed update to a remote branch. Pass it to [`push_to_broker`] to request
+/// approval.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VmGitPushCommand {
     repo: GitCloneRepo,
@@ -66,6 +94,8 @@ pub struct VmGitPushCommand {
     git_program: PathBuf,
 }
 
+/// Where [`init_workspace_from_broker`] should check out `main` and which Nix
+/// dependencies to prepare.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VmWorkspaceInitCommand {
     repo: GitCloneRepo,
@@ -73,40 +103,46 @@ pub struct VmWorkspaceInitCommand {
     warm: WorkspaceWarmMode,
     git_program: PathBuf,
     nix_program: PathBuf,
-    /// The strict pre-warm-only substituter (see [`VM_NIX_PREWARM_URL_ENV`]).
-    /// `Some` pins the devShell warm's nix invocations to this URL; `None` (no
-    /// pre-warming in this deployment) leaves them on the session default.
     prewarm_substituter_url: Option<String>,
 }
 
+/// The Git operation that failed while cloning or setting up a workspace.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum VmGitCloneStep {
     Clone,
     Init,
     Fetch,
+    /// Check out a single ref with a detached `HEAD`.
     Checkout,
     RemoteAdd,
+    /// Create the local workspace branch from the remote branch.
     CheckoutBranch,
     SetUpstream,
     Status,
+    /// Find the commit whose locked flake inputs the broker should cache.
     ResolveHead,
 }
 
+/// The Git operation that failed while preparing a push.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum VmGitPushStep {
+    /// Read the local branch tip.
     RevParse,
     BundleCreate,
+    /// Check the branch tip recorded in the finished bundle.
     BundleListHeads,
 }
 
+/// The Nix operation that failed while preparing a workspace.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum VmWorkspaceWarmStep {
+    /// Read the flake metadata and fetch its inputs.
     FlakeMetadata,
+    /// Prepare the default development shell.
     DevShell,
 }
 
-/// Which external command a step of the guest workflow ran, for naming it
-/// in a spawn or exit failure.
+/// Identifies the command that failed to start or exited unsuccessfully.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum Step {
     Clone(VmGitCloneStep),
@@ -124,18 +160,21 @@ impl std::fmt::Display for Step {
     }
 }
 
+/// Why the client could not construct a [`VmGitCloneCommand`].
 #[derive(Debug, thiserror::Error)]
 pub enum VmGitCloneCommandError {
     #[error("destination path must not be empty")]
     EmptyDestination,
 }
 
+/// Why the client could not construct a [`VmGitPushCommand`].
 #[derive(Debug, thiserror::Error)]
 pub enum VmGitPushCommandError {
     #[error("workdir path must not be empty")]
     EmptyWorkdir,
 }
 
+/// Why the client could not construct a [`VmWorkspaceInitCommand`].
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum VmWorkspaceInitCommandError {
     #[error("workspace destination path must not be empty")]
@@ -144,6 +183,7 @@ pub enum VmWorkspaceInitCommandError {
     UnsupportedPrewarmSubstituterUrl(String),
 }
 
+/// A missing or invalid setting for the guest client.
 #[derive(Debug, thiserror::Error)]
 pub enum VmClientConfigError {
     #[error("missing required VM broker environment variable {0}")]
@@ -162,6 +202,7 @@ pub enum VmClientConfigError {
     EmptyMaxBundleBytes,
 }
 
+/// A failure when contacting the broker or running a local command.
 #[derive(Debug, thiserror::Error)]
 pub enum VmClientError {
     #[error("VM broker request failed: {0}")]
@@ -173,6 +214,8 @@ pub enum VmClientError {
         actual: Option<String>,
         expected: &'static str,
     },
+    /// The bundle exceeds the client limit. This applies to both downloads and
+    /// proposed pushes.
     #[error(
         "VM broker returned a {bytes}-byte Git bundle, exceeding the {max_bundle_bytes}-byte limit"
     )]
@@ -201,13 +244,11 @@ pub enum VmClientError {
     },
     #[error("workspace checkout is dirty after bootstrap: {status}")]
     WorkspaceDirty { status: String },
-    /// Unreachable as things stand — the guest builds no plan with a deadline,
-    /// so its runs never end `TimedOut` — and kept as a refusal rather than a
-    /// coercion for exactly that reason. If the guest ever does gain its own
-    /// deadline, this fails loudly instead of quietly reporting the guest's
-    /// timeout as if the broker had enforced it.
+    /// The guest tried to report a status that only the broker may assign. For
+    /// example, only the broker can say that it enforced a timeout.
     #[error("cannot report this run to the broker: {0}")]
     UnreportableStatus(#[from] writ_agent_run::GuestCannotReportStatus),
+    /// The local branch tip differs from the proposed commit.
     #[error("local branch {branch} resolves to {actual} but the push asserts new_head {expected}")]
     BranchHeadMismatch {
         branch: String,
@@ -216,6 +257,8 @@ pub enum VmClientError {
     },
     #[error("git bundle create produced an empty bundle for branch {branch}")]
     BundleEmpty { branch: String },
+    /// The bundle names a different commit for the proposed branch. The branch
+    /// may have moved while Git was making the bundle.
     #[error(
         "git bundle for branch {branch} advertises {actual} for {ref_name} but the push asserts new_head {expected}; the branch may have moved during push preparation"
     )]
@@ -236,6 +279,8 @@ struct TempBundle {
 }
 
 impl VmClientConfig {
+    /// Set up a session without contacting the broker. Supply an HTTP or HTTPS
+    /// base URL without a query or fragment and a nonempty bearer token.
     pub fn new(
         broker_url: impl Into<String>,
         bearer_token: impl Into<String>,
@@ -250,18 +295,22 @@ impl VmClientConfig {
         })
     }
 
+    /// The base URL with a trailing slash so endpoint paths preserve any prefix.
     pub fn broker_url(&self) -> &Url {
         &self.broker_url
     }
 
+    /// The token the client sends with each request.
     pub fn bearer_token(&self) -> &VmBrokerToken {
         &self.bearer_token
     }
 
+    /// The largest Git bundle the client will download or send, in bytes.
     pub fn max_bundle_bytes(&self) -> u64 {
         self.max_bundle_bytes
     }
 
+    /// Set the size limit for each Git bundle, in bytes. Zero is invalid.
     pub fn with_max_bundle_bytes(
         mut self,
         max_bundle_bytes: u64,
@@ -280,14 +329,9 @@ impl VmClientConfig {
             .expect("validated broker URL must join relative VM HTTP paths")
     }
 
-    /// Begin a request to the broker, carrying both credentials this guest owes
-    /// it: the session bearer token, and the contract version it speaks.
-    ///
-    /// The broker refuses a request on one of its own routes that omits
-    /// [`VM_HTTP_CONTRACT_HEADER`], so a forgotten header is a broken endpoint,
-    /// not a missing check; hence one constructor, and no public way to reach a
-    /// bare [`Url`].
     fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        // The broker checks the contract version on its own routes. Set it here
+        // with the bearer token so every endpoint includes both headers.
         reqwest::Client::new()
             .request(method, self.endpoint(path))
             .bearer_auth(self.bearer_token().as_str())
@@ -304,6 +348,8 @@ impl VmClientConfig {
 }
 
 impl VmBrokerToken {
+    /// Check that the token is nonempty and contains only characters allowed in
+    /// an HTTP bearer token. Omit the `Bearer ` prefix.
     pub fn new(raw: impl Into<String>) -> Result<Self, VmClientConfigError> {
         let raw = raw.into();
         if raw.is_empty() {
@@ -315,6 +361,7 @@ impl VmBrokerToken {
         Ok(Self(raw))
     }
 
+    /// Expose the secret token. Keep this value out of logs.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -327,6 +374,9 @@ impl std::fmt::Debug for VmBrokerToken {
 }
 
 impl VmGitCloneCommand {
+    /// Choose a repository and optionally a single ref to check out. Omit
+    /// `destination` to use the repository name in the current directory. An
+    /// explicit path must be nonempty.
     pub fn new(
         repo: GitCloneRepo,
         git_ref: Option<GitCloneRef>,
@@ -347,20 +397,28 @@ impl VmGitCloneCommand {
         })
     }
 
+    /// The repository and optional ref the client asks the broker for.
     pub fn request(&self) -> &VmGitCloneRequest {
         &self.request
     }
 
+    /// Where Git will put the checkout.
     pub fn destination(&self) -> &Path {
         &self.destination
     }
 
+    /// The Git executable to run in the guest.
     pub fn git_program(&self) -> &Path {
         &self.git_program
     }
 }
 
 impl VmGitPushCommand {
+    /// Propose that `branch` point to `new_head`. Supply the expected remote tip
+    /// as `expected_remote_head`, or `None` to propose a new branch.
+    ///
+    /// The working directory path must be nonempty. [`push_to_broker`] checks the
+    /// local branch tip when you submit the proposal.
     pub fn new(
         repo: GitCloneRepo,
         branch: GitBranchName,
@@ -383,32 +441,45 @@ impl VmGitPushCommand {
         })
     }
 
+    /// The remote repository to update.
     pub fn repo(&self) -> &GitCloneRepo {
         &self.repo
     }
 
+    /// The branch name used both locally and on the remote.
     pub fn branch(&self) -> &GitBranchName {
         &self.branch
     }
 
+    /// The commit the local branch must point to at push time.
     pub fn new_head(&self) -> &GitObjectId {
         &self.new_head
     }
 
+    /// The tip the caller expects on the remote, or `None` for a new branch.
     pub fn expected_remote_head(&self) -> Option<&GitObjectId> {
         self.expected_remote_head.as_ref()
     }
 
+    /// The local repository directory where Git will build the bundle.
     pub fn workdir(&self) -> &Path {
         &self.workdir
     }
 
+    /// The Git executable to run in the guest.
     pub fn git_program(&self) -> &Path {
         &self.git_program
     }
 }
 
 impl VmWorkspaceInitCommand {
+    /// Plan a checkout of `main`. For example, `owner/project` defaults to
+    /// `/workspace/project`. To choose another destination, supply a nonempty
+    /// absolute path.
+    ///
+    /// For `DevShell`, pass the cache URL from [`VM_NIX_PREWARM_URL_ENV`] if the
+    /// daemon supplied one. It must start with `http://` or `https://`. Otherwise
+    /// Nix uses the session’s default cache.
     pub fn new(
         repo: GitCloneRepo,
         destination: Option<PathBuf>,
@@ -439,31 +510,40 @@ impl VmWorkspaceInitCommand {
         })
     }
 
+    /// The repository to check out.
     pub fn repo(&self) -> &GitCloneRepo {
         &self.repo
     }
 
+    /// The path the workspace will occupy.
     pub fn destination(&self) -> &Path {
         &self.destination
     }
 
+    /// Which Nix dependencies to prepare after checkout.
     pub fn warm(&self) -> WorkspaceWarmMode {
         self.warm
     }
 
+    /// The Git executable to run in the guest.
     pub fn git_program(&self) -> &Path {
         &self.git_program
     }
 
+    /// The Nix executable to run if the workspace needs dependencies.
     pub fn nix_program(&self) -> &Path {
         &self.nix_program
     }
 
+    /// The only cache Nix may use when preparing the development shell, if
+    /// specified. A sources-only request always uses the session default.
     pub fn prewarm_substituter_url(&self) -> Option<&str> {
         self.prewarm_substituter_url.as_deref()
     }
 }
 
+/// Fetch the broker’s session JSON for inspection. Call
+/// [`verify_broker_contract`] to check compatibility.
 pub async fn get_session_json(config: &VmClientConfig) -> Result<serde_json::Value, VmClientError> {
     let response = config.get(VM_SESSION_PATH).send().await?;
     let response = require_success(response).await?;
@@ -473,19 +553,16 @@ pub async fn get_session_json(config: &VmClientConfig) -> Result<serde_json::Val
         .map_err(VmClientError::from)
 }
 
-/// Refuse to talk to a broker whose contract version differs from this guest's.
-///
-/// Called once at startup, before any real work: a run that dies halfway through
-/// having already pushed a branch is worse than one that never starts. The guest
-/// is the side that checks because it is the side that can be stale — a rebuilt
-/// host launches whatever image is loaded in the container store.
-///
-/// Reads only [`writ_vm_git::VmHttpContract::version`] out of the session response, so a
-/// newer broker's extra fields cannot stop an older guest from *diagnosing* the
-/// mismatch.
+/// Check that the broker and the guest speak the same version of the HTTP
+/// protocol. Call this once before doing any work. A mismatch returns
+/// [`VmClientError::ContractMismatch`] with both versions and advice on which
+/// side to update.
 pub async fn verify_broker_contract(config: &VmClientConfig) -> Result<(), VmClientError> {
     let response = config.get(VM_SESSION_PATH).send().await?;
     let response = require_success(response).await?;
+    // A host upgrade can leave an older image in the container store. Read only
+    // the version so that extra fields from a newer broker cannot hide the
+    // mismatch.
     let contract = response.json::<writ_vm_git::VmHttpContract>().await?;
     if contract.version == writ_vm_git::VM_HTTP_CONTRACT_VERSION {
         return Ok(());
@@ -496,6 +573,7 @@ pub async fn verify_broker_contract(config: &VmClientConfig) -> Result<(), VmCli
     })
 }
 
+/// Fetch the prompt and model name, in that order, for the specified run.
 pub async fn fetch_agent_run_config(
     config: &VmClientConfig,
     run_id: AgentRunId,
@@ -510,13 +588,12 @@ pub async fn fetch_agent_run_config(
         .map_err(VmClientError::from)
 }
 
-/// Report a finished run to the broker.
+/// Report a finished run. Keep both capture files readable until the upload
+/// completes.
 ///
-/// Takes the [`AgentRunCapture`] rather than the narrowed
-/// [`AgentRunOutcome`](writ_agent_run::AgentRunOutcome) because the wire carries
-/// *both* of the capture's pairs: the full stream's length and hash (what the
-/// guest saw) alongside the retained bytes (what it can prove). The broker
-/// trusts only the latter, and narrows to a summary itself.
+/// For example, if a process wrote six bytes and the guest kept three, the upload
+/// includes only those three bytes. The guest also reports the length and hash of
+/// all six. The broker can verify only the bytes it receives.
 pub async fn upload_agent_run_outcome(
     config: &VmClientConfig,
     capture: &AgentRunCapture,
@@ -537,6 +614,11 @@ pub async fn upload_agent_run_outcome(
     Ok(())
 }
 
+/// Download a Git bundle and return the path to the checkout.
+///
+/// If you request a single ref, the destination must be absent and Git leaves
+/// `HEAD` detached. With no ref, Git clones the temporary bundle. For a local
+/// branch that tracks `origin/main`, use [`init_workspace_from_broker`].
 pub async fn clone_from_broker(
     config: &VmClientConfig,
     command: &VmGitCloneCommand,
@@ -551,6 +633,12 @@ pub async fn clone_from_broker(
     Ok(command.destination().to_path_buf())
 }
 
+/// Stage a push with the broker and return its receipt. The remote branch still
+/// needs approval before it can change.
+///
+/// The client refuses to send the bundle unless both the local branch and the
+/// bundle name the proposed commit. If you supplied an expected remote tip, Git
+/// omits objects reachable from that commit.
 pub async fn push_to_broker(
     config: &VmClientConfig,
     command: &VmGitPushCommand,
@@ -588,13 +676,18 @@ pub async fn push_to_broker(
         .map_err(|err| VmClientError::BrokerInvalidReceipt(err.to_string()))
 }
 
+/// Create a workspace and return its path. The destination must be absent. The
+/// local `main` branch tracks `origin/main`, with `origin` set to the
+/// repository’s GitHub URL.
+///
+/// After any requested Nix setup, the checkout must pass `git status --porcelain`
+/// with no changes. An error can leave a partial workspace on disk.
 pub async fn init_workspace_from_broker(
     config: &VmClientConfig,
     command: &VmWorkspaceInitCommand,
 ) -> Result<PathBuf, VmClientError> {
-    // This is the one-shot `writ-vm` CLI path. The HTTP fetch is async, but
-    // the subsequent Git and Nix subprocesses intentionally run synchronously
-    // because this process has no other work to schedule.
+    // The command-line client has no other work while Git and Nix run, so it
+    // waits for each process on this thread.
     let git_ref = GitCloneRef::new(format!("refs/heads/{DEFAULT_WORKSPACE_BRANCH}"))
         .expect("default workspace branch must be a valid branch ref");
     let request = VmGitCloneRequest::new(command.repo().clone(), Some(git_ref));
@@ -605,30 +698,28 @@ pub async fn init_workspace_from_broker(
         command.destination(),
         &bundle,
     )?;
-    // Ask the broker to provision the flake's locked inputs into the shared
-    // cache *before* warm, so the no-egress guest's `nix develop` can evaluate
-    // the locked flake without reaching github. Best-effort: warm runs whatever
-    // the outcome, and surfaces its own error if the inputs really were needed.
+    // The guest cannot fetch flake inputs directly from GitHub. Give the broker a
+    // chance to cache them first. Even if that fails, Nix may already have
+    // everything it needs.
     provision_flake_inputs_best_effort(config, command).await;
     warm_workspace(command)?;
     require_clean_workspace(command.git_program(), command.destination())?;
     Ok(command.destination().to_path_buf())
 }
 
-/// Reasons a provision attempt did not complete that the guest treats as
-/// non-fatal: provisioning is an optimisation, so each is logged and swallowed.
+/// Why the broker could not confirm that it cached the flake inputs.
 #[derive(Debug)]
-enum FlakeProvisionDegrade {
-    /// The provision request never reached the broker (transport failure).
+enum FlakeProvisionError {
+    /// The client could not complete the HTTP request.
     Request(reqwest::Error),
-    /// The broker answered with a non-success status (e.g. `404` when the
-    /// endpoint is disabled, `403` when unauthorized, `5xx` on a host failure).
+    /// The broker returned an error status. For example, a disabled endpoint
+    /// returns `404`.
     Status { code: u16, message: Option<String> },
-    /// The broker answered `2xx` but the body was not a provision response.
+    /// The HTTP request succeeded, but the client could not read the result.
     Body(reqwest::Error),
 }
 
-impl std::fmt::Display for FlakeProvisionDegrade {
+impl std::fmt::Display for FlakeProvisionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Request(err) => write!(f, "broker request failed: {err}"),
@@ -645,12 +736,8 @@ impl std::fmt::Display for FlakeProvisionDegrade {
     }
 }
 
-/// Best-effort flake-input provisioning. Resolves the checked-out commit and
-/// asks the broker to provision that `(repo, rev)`'s locked inputs. Any failure
-/// — unresolved HEAD, transport, refusal, cache miss — is reported on stderr
-/// and swallowed; the caller proceeds to warm regardless. Skipped entirely when
-/// no warm step will run, since nothing in the workspace would consume the
-/// inputs yet.
+/// If Nix will run, ask the broker to cache the inputs locked by the checked-out
+/// commit. Report failures on stderr and let Nix try anyway.
 async fn provision_flake_inputs_best_effort(
     config: &VmClientConfig,
     command: &VmWorkspaceInitCommand,
@@ -679,15 +766,13 @@ async fn provision_flake_inputs_best_effort(
             "writ-vm: flake inputs were not pre-provisioned (broker has no cached mirror); \
              an offline `nix develop` may fail to fetch them"
         ),
-        Err(degrade) => {
-            eprintln!("writ-vm: flake-input provisioning unavailable: {degrade}")
+        Err(error) => {
+            eprintln!("writ-vm: flake-input provisioning unavailable: {error}")
         }
     }
 }
 
-/// Resolve the commit currently checked out at `destination`. Returns a
-/// human-readable message (not a hard error) so the best-effort caller can log
-/// and continue.
+/// Read the commit ID at `destination`, or return a diagnostic for stderr.
 fn resolve_head_object_id(git_program: &Path, destination: &Path) -> Result<GitObjectId, String> {
     let cwd = std::env::current_dir()
         .map_err(|source| format!("cannot read current directory: {source}"))?;
@@ -710,34 +795,33 @@ fn resolve_head_object_id(git_program: &Path, destination: &Path) -> Result<GitO
         .map_err(|err| format!("git rev-parse HEAD returned an invalid commit id: {err}"))
 }
 
-/// POST a provision request and classify the answer. Returns the broker's
-/// successful outcome (provisioned or mirror-not-cached), or a
-/// [`FlakeProvisionDegrade`] the caller logs and ignores.
+/// Ask the broker to cache the inputs. A missing repository mirror is a valid
+/// reply.
 async fn post_flake_provision(
     config: &VmClientConfig,
     request: &VmFlakeProvisionRequest,
-) -> Result<VmFlakeProvisionResponse, FlakeProvisionDegrade> {
+) -> Result<VmFlakeProvisionResponse, FlakeProvisionError> {
     let response = config
         .post(VM_FLAKE_PROVISION_PATH)
         .json(request)
         .send()
         .await
-        .map_err(FlakeProvisionDegrade::Request)?;
+        .map_err(FlakeProvisionError::Request)?;
     let status = response.status();
     if status.is_success() {
         return response
             .json::<VmFlakeProvisionResponse>()
             .await
-            .map_err(FlakeProvisionDegrade::Body);
+            .map_err(FlakeProvisionError::Body);
     }
-    // A refusal carries a structured error body on the broker's own routes, but
-    // a disabled endpoint answers `404` with plain text; tolerate both.
+    // A disabled endpoint returns a plain-text 404. Keep the status even when
+    // there is no JSON error message.
     let message = response
         .json::<VmFlakeProvisionErrorResponse>()
         .await
         .ok()
         .map(|err| err.message().to_string());
-    Err(FlakeProvisionDegrade::Status {
+    Err(FlakeProvisionError::Status {
         code: status.as_u16(),
         message,
     })
@@ -753,14 +837,7 @@ async fn fetch_git_clone_bundle(
     read_bounded_bundle_body(response, config.max_bundle_bytes()).await
 }
 
-/// Build one stream's wire form from its capture.
-///
-/// `byte_len`/`sha256_hex` carry the *whole* stream and `retained_*` the bytes
-/// actually being sent; the broker checks the latter against the payload and
-/// treats the former as an untrusted claim. The retained hash is computed from
-/// the bytes read here rather than copied from the capture, so the two retained
-/// fields always describe the same bytes — the field is a checksum of this
-/// payload, not a second-hand assertion about a file.
+/// Read the saved part of one output stream and include it in the report.
 fn agent_run_stream_upload(
     capture: &AgentRunStreamCapture,
 ) -> Result<AgentRunStreamUpload, VmClientError> {
@@ -774,6 +851,8 @@ fn agent_run_stream_upload(
         sha256_hex: capture.full_sha256_hex.clone(),
         truncated: capture.truncated(),
         stopped_at_deadline: capture.stopped_at_deadline,
+        // The file may have changed since capture. Hash the bytes we are actually
+        // about to send.
         retained_sha256_hex: writ_agent_run::sha256_hex(&retained),
         retained_base64: base64_standard(&retained),
     })
@@ -990,16 +1069,12 @@ fn run_git_command_output(
     )
 }
 
-/// Git for the clone and status steps, run from `cwd`.
-///
-/// The guest's own git must not be steerable by guest-side config either: a
-/// `~/.gitconfig` or `/etc/gitconfig` inside the image could bind a
-/// `credential.helper` or `core.fsmonitor` and get code run under this
-/// process. Denials only (not the HOME-clearing variant): these invocations
-/// authenticate to nothing — the bundle is a local file this client already
-/// fetched — so there is no reason to disturb HOME as well.
+/// Prepare a Git command for a clone or workspace check in `cwd`.
 fn clone_git_command(git_program: &Path, args: Vec<OsString>, cwd: &Path) -> Command {
     let mut command = Command::new(git_program);
+    // System and user Git config in the image could run code through a credential
+    // helper or core.fsmonitor. The local bundle needs no credentials, so we can
+    // leave HOME alone.
     apply_git_config_denials(&mut command);
     command
         .args(args)
@@ -1010,9 +1085,8 @@ fn clone_git_command(git_program: &Path, args: Vec<OsString>, cwd: &Path) -> Com
     command
 }
 
-/// Run one step's command with stdin closed and stderr captured. Success
-/// yields the output (stdout captured only when `capture_stdout`); anything
-/// else is the step-tagged failure.
+/// Run the command with stdin closed. Capture stderr and, if requested, stdout.
+/// On failure, identify the step that failed.
 fn run_step(
     command: &mut Command,
     step: Step,
@@ -1132,18 +1206,16 @@ fn create_branch_bundle(
     run_git_push_command(git_program, VmGitPushStep::BundleCreate, args)
 }
 
-/// Verifies that the bundle just produced advertises `new_head` for the
-/// asserted branch. This closes the TOCTOU window between
-/// [`verify_local_branch_head`] and [`create_branch_bundle`]: if the local
-/// branch moves between the two, `git bundle create` would package a different
-/// tip than the metadata claims, and the broker would stage a receipt that
-/// disagrees with the bundle.
+/// Check that the bundle lists `new_head` as the tip of `branch`.
 fn verify_bundle_advertises_new_head(
     git_program: &Path,
     branch: &GitBranchName,
     new_head: &GitObjectId,
     bundle_path: &Path,
 ) -> Result<(), VmClientError> {
+    // Another process could have moved the branch between our local check and
+    // `git bundle create`. Check the result before asking the broker to stage the
+    // proposed commit.
     let output = run_git_push_command_output(
         git_program,
         VmGitPushStep::BundleListHeads,
@@ -1209,7 +1281,7 @@ fn run_git_push_command_output(
     )
 }
 
-/// Git for the push steps: the push environment plus the config denials.
+/// Prepare a Git command for a push, ignoring system and user Git config.
 fn push_git_command(git_program: &Path, args: Vec<OsString>) -> Command {
     let mut command = Command::new(git_program);
     configure_push_git_env(&mut command);
@@ -1218,10 +1290,7 @@ fn push_git_command(git_program: &Path, args: Vec<OsString>) -> Command {
     command
 }
 
-/// Repository-selecting Git environment variables that override `-C <workdir>`.
-/// If we inherit any of these from a wrapper or hook, Git would silently
-/// rev-parse and bundle a different repository than the explicit workdir, so
-/// we strip them before every push-related Git invocation.
+/// Variables that can change which repository or objects Git uses.
 const GIT_REPO_SELECTION_ENV: &[&str] = &[
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -1239,16 +1308,14 @@ fn configure_push_git_env(command: &mut Command) {
         .env_remove(VM_BROKER_URL_ENV)
         .env_remove(VM_BROKER_TOKEN_ENV)
         .env("GIT_TERMINAL_PROMPT", "0");
+    // A wrapper might have set GIT_DIR, for example. Even with `git -C` we could
+    // then bundle a different repository.
     for var in GIT_REPO_SELECTION_ENV {
         command.env_remove(var);
     }
 }
 
-/// Resolves `temp_root` to an absolute path. `std::env::temp_dir()` honours
-/// `TMPDIR`, which is permitted to be a relative path; if we then handed that
-/// to `git -C <workdir> bundle create <path>`, git would resolve it against
-/// `<workdir>` rather than this process's cwd, so the bundle would be written
-/// somewhere we don't expect (or fail with `ENOENT`).
+/// Resolve a relative temporary directory against the current directory.
 fn absolutize_temp_root(temp_root: PathBuf) -> Result<PathBuf, VmClientError> {
     if temp_root.is_absolute() {
         return Ok(temp_root);
@@ -1261,10 +1328,7 @@ fn absolutize_temp_root(temp_root: PathBuf) -> Result<PathBuf, VmClientError> {
     Ok(cwd.join(temp_root))
 }
 
-/// Reserves a private filesystem location for a Git push bundle. The bundle
-/// lives inside a `0700` directory so that even with a permissive umask, no
-/// other local user can read the bundle while `git bundle create` is writing
-/// it or while we are reading it back.
+/// A private directory and a path inside it for a Git push bundle.
 struct TempBundlePath {
     dir: PathBuf,
     file: PathBuf,
@@ -1274,20 +1338,20 @@ impl TempBundlePath {
     fn reserve() -> Result<Self, VmClientError> {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
-        // Absolutize before joining: a relative `TMPDIR` plus `git -C
-        // <workdir>` would resolve the bundle path under <workdir> instead of
-        // where we created the directory.
+        // TMPDIR may be relative. Git runs with `-C`, so a relative path would
+        // point inside the chosen worktree.
         let temp_root = absolutize_temp_root(std::env::temp_dir())?;
         let dir = temp_root.join(format!(".writ-vm-push-{}", uuid::Uuid::new_v4()));
         let mut builder = fs::DirBuilder::new();
+        // Keep the bundle private from the moment Git starts writing it, even
+        // with a permissive umask.
         builder.mode(0o700);
         builder.create(&dir).map_err(|source| VmClientError::Io {
             operation: "create git push bundle directory",
             path: dir.clone(),
             source,
         })?;
-        // mode(0o700) above is masked by the process umask; set_permissions
-        // makes the private postcondition explicit.
+        // The umask may have removed some of the owner’s permissions.
         if let Err(source) = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)) {
             let _ = fs::remove_dir_all(&dir);
             return Err(VmClientError::Io {
@@ -1543,24 +1607,21 @@ fn canonical_github_origin_url(repo: &GitCloneRepo) -> String {
 fn warm_workspace(command: &VmWorkspaceInitCommand) -> Result<(), VmClientError> {
     match command.warm() {
         WorkspaceWarmMode::None => Ok(()),
-        // The sources warm stays on the session-default (proxied) substituter:
-        // strictness is the *devShell* warm's contract (decision 1 of the
-        // pre-warmed-devshell-cache plan).
+        // For sources alone, Nix can use the session proxy.
         WorkspaceWarmMode::Sources => run_nix_flake_metadata(command, None),
-        // Strict devShell warm: when the daemon advertised a pre-warm-only
-        // substituter, pin *both* warm steps to it — eval input fetches and
-        // closure realisation alike — so the whole warm is served from the
-        // pre-warm + flake-input archives and provably never proxies upstream.
+        // If the daemon supplied a dedicated cache, use it for both the flake
+        // inputs and the shell dependencies. Neither step may ask the proxy to
+        // fetch missing paths upstream.
         WorkspaceWarmMode::DevShell => {
             let substituter_override = command.prewarm_substituter_url();
             run_nix_flake_metadata(command, substituter_override)?;
-            run_nix_develop_true(command, substituter_override)
+            prepare_nix_dev_shell(command, substituter_override)
         }
     }
 }
 
-/// The leading `--option substituters <url>` run for a strict warm invocation,
-/// or no args at all when no pre-warm substituter is in effect.
+/// Use `--option substituters <url>` to select a dedicated cache, or return no
+/// arguments to keep the session default.
 fn warm_substituter_override_args(substituter_override: Option<&str>) -> Vec<OsString> {
     substituter_override
         .map(|url| {
@@ -1600,16 +1661,14 @@ fn run_nix_flake_metadata(
     )
 }
 
-fn run_nix_develop_true(
+fn prepare_nix_dev_shell(
     command: &VmWorkspaceInitCommand,
     substituter_override: Option<&str>,
 ) -> Result<(), VmClientError> {
-    // The strict warm realises via `print-dev-env`, never `nix develop`: the
-    // latter additionally resolves an interactive shell (nixpkgs#bashInteractive)
-    // outside the pre-warmed closure, which the pre-warm-only substituter
-    // cannot serve (see `nix_print_dev_env_command_args`). The non-strict warm
-    // keeps `nix develop --command true` byte-for-byte, with the shell
-    // substituting through the upstream-capable proxy as before.
+    // `nix develop` also looks up nixpkgs#bashInteractive. The session proxy can
+    // fetch it, but the dedicated cache only contains the prepared shell and its
+    // dependencies. `print-dev-env` prepares that shell without requesting an
+    // interactive shell.
     let mut args = warm_substituter_override_args(substituter_override);
     match substituter_override {
         Some(_) => {
