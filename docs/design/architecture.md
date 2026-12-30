@@ -1706,12 +1706,13 @@ to `writ_core::git_env` (§5.1)).
 1. **Stage** (`git_push_staging.rs:151`): the guest POST persists `bundle` +
    `entry.json` receipt atomically (scratch → fsync → rename, idempotent by
    `RequestId`). No GitHub contact.
-2. **Approve** (`git_push_approve.rs:254`): stand up a fresh `0700` bare staging
-   repo, fetch prereqs, unbundle, gate that the tip is a commit, plan the walk,
-   replay, re-check the lease. Split at `PreparedApprove::commit` — the only
+2. **Approve** (`git_push_approve.rs`): stand up a fresh `0700` bare staging
+   repo, fetch the replay base, unbundle, gate that the tip is a commit, plan the
+   walk, replay, re-check the lease. Split at `PreparedApprove::commit` — the only
    step that moves a GitHub branch.
-3. **Promote** (`git_push_promote.rs:432,518`): upload the closure via
-   `replay_commits`, then issue the single `PATCH` under `force=false`.
+3. **Promote** (`git_push_promote.rs`): upload the closure via
+   `replay_commits`, then issue the single ref write: a `PATCH` under
+   `force=false` to advance an existing branch, or a `POST /git/refs` to create one.
 4. **Replay/walk** (`git_push_walker.rs:319`): per-commit → tree closure
    → blob re-upload.
 
@@ -1722,17 +1723,34 @@ parsed `StagingCommit`/`StagingTree` + `ParseObjectError`
 abstraction `trait GitObjectSource` with production `CatFileObjectSource`
 (`git_push_objects_cat_file.rs`).
 
-**Guarantees.** The branch tip is re-checked via `get_branch_head` *before*
-replay, *after*, and once more inside `commit_prepared_promotion`, all with
-`force=false`; ancestry is proven by rev-list, not by guest claims. Objects
-reach GitHub only as App-identity re-uploads (optionally SSH-signed for the
+**Updating and creating branches.** A push either updates an existing branch or
+creates a new one. The receipt says which, and the operator approves a change from
+that starting point: the branch is at a particular commit, or it doesn't exist yet
+(`BranchState::At` or `BranchState::Absent`).
+
+To avoid uploading commits that GitHub already has, the broker needs to know what's
+there. For an existing branch, it uses the commit in the receipt. For a new branch, it
+lists every branch on GitHub and fetches them all. It never relies on the guest to say
+where a new branch started. The push is refused if:
+
+- it has no commits in common with GitHub;
+- the bundle doesn't contain the commit and branch named in the receipt; or
+- the new branch's name clashes with an existing one, such as `a` and `a/b`.
+
+**Guarantees.** The broker checks the state of the branch before the upload, after it,
+and again just before publishing. It uses `rev-list` to find the ancestry, and doesn't
+trust the guest's claims about it. GitHub refuses to create a branch that already
+exists, so approve can't move a branch that the operator didn't know about. Updates are
+slightly weaker, because GitHub only checks that they are fast-forwards. If somebody
+rewinds the branch between the broker's last check and its update, nobody notices.
+Objects reach GitHub only as App-identity re-uploads (optionally SSH-signed for the
 Verified badge), never the guest's raw bytes.
 
 **Invariants.** Parse-don't-validate on object bytes: the parser rejects
 anything `git fsck` would (tree sort order, `.git`/name aliases, bad tz, NUL) so
-an invalid object can't launder into a valid one. Fast-forward vs
-branch-creation is decided by a boundary rev-list; shallow/disjoint/diverged/
-rewind histories are refused. Byte caps bound subprocess stdout
+an invalid object can't launder into a valid one. The planner refuses shallow
+repositories and unrelated histories. When updating a branch, it also refuses histories
+that have diverged or been rewound. Byte caps bound subprocess stdout
 (`REV_LIST_STDOUT_BYTE_CAP=16 MiB`, `SMALL_STDOUT_CAP=4 KiB`); a per-object read
 deadline + `max_object_bytes` bound `cat-file`, with poison + `killpg` on
 timeout.

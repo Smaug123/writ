@@ -24,6 +24,10 @@ use crate::vm_git_bundle::GitCloneBaseUrl;
 pub(crate) const ORIGIN_OWNER: &str = "owner";
 pub(crate) const ORIGIN_NAME: &str = "name";
 
+/// A branch that doesn't exist on the origin. The full-history bundle uses this
+/// name for the staged tip, as a push that creates a branch would.
+pub(crate) const NEW_BRANCH: &str = "agent/new-branch";
+
 /// A running fake origin plus the staged-push fixture built from it.
 pub(crate) struct FakeOrigin {
     /// Owns every repo directory; dropped last.
@@ -33,6 +37,7 @@ pub(crate) struct FakeOrigin {
     prereq: GitObjectId,
     tip: GitObjectId,
     bundle: Vec<u8>,
+    full_history_bundle: Vec<u8>,
 }
 
 impl Drop for FakeOrigin {
@@ -84,6 +89,24 @@ impl FakeOrigin {
         );
         let bundle = std::fs::read(&bundle_path).expect("read staged bundle");
 
+        // Also build the kind of bundle that `writ-vm git push --create-branch`
+        // makes. It contains the whole history, because there is no existing
+        // branch tip to leave out.
+        run_git(&git, &work, &["branch", NEW_BRANCH]);
+        let full_bundle_path = tmp.path().join("staged-full.bundle");
+        run_git(
+            &git,
+            &work,
+            &[
+                "bundle",
+                "create",
+                full_bundle_path.to_str().expect("tempdir path is UTF-8"),
+                &format!("refs/heads/{NEW_BRANCH}"),
+            ],
+        );
+        let full_history_bundle =
+            std::fs::read(&full_bundle_path).expect("read full-history bundle");
+
         // Bare origin at the dumb-HTTP layout git expects: the branch
         // points at the *prerequisite* (GitHub has not seen the staged
         // commits), and update-server-info writes info/refs.
@@ -115,6 +138,7 @@ impl FakeOrigin {
             prereq,
             tip,
             bundle,
+            full_history_bundle,
         }
     }
 
@@ -137,6 +161,12 @@ impl FakeOrigin {
 
     pub(crate) fn bundle_bytes(&self) -> &[u8] {
         &self.bundle
+    }
+
+    /// The same tip, in a bundle that contains its whole history. This is what
+    /// a push that creates a branch sends.
+    pub(crate) fn full_history_bundle_bytes(&self) -> &[u8] {
+        &self.full_history_bundle
     }
 }
 
