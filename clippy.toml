@@ -1,0 +1,4 @@
+# Clippy warns about large error types because they can slow down functions that are
+# called often. Ours are whole replies to a request (`ServerMessage` and
+# `VmHttpResponse`). We build at most one per request, so their size doesn't matter.
+large-error-threshold = 512

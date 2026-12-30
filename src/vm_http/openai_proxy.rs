@@ -266,10 +266,9 @@ impl ProxyBackend for OpenAiBackend {
             format!("{prefix}models").into()
         } else if let Some(id) = openai_proxy_response_cancel_id(path) {
             format!("{prefix}responses/{id}/cancel").into()
-        } else if let Some(id) = openai_proxy_model_id(path) {
-            format!("{prefix}models/{id}").into()
         } else {
-            return None;
+            let id = openai_proxy_model_id(path)?;
+            format!("{prefix}models/{id}").into()
         })
     }
 
