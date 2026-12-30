@@ -98,25 +98,32 @@ TOKEN=$(writ request "$SESSION" github pull-requests write smaug123/writ)
 TOKEN=$(writ request "$SESSION" github metadata smaug123/writ)
 ```
 
-### `writ agent run --repo <owner/repo> --agent claude|codex --prompt <text> [--warm none|sources|devshell]`
+### `writ agent run --repo <owner/repo> --agent claude|codex --model <text> --prompt <text> [--warm none|sources|devshell]`
 
-Starts a daemon-managed agent VM, bootstraps a clean workspace for the
-repository, and runs the selected agent command there.
+Asks the daemon to start an agent VM, bootstrap a clean workspace for the
+repository, and run the selected agent command there. The command returns once
+the daemon has accepted the run, without waiting for the VM to start or the
+agent to finish.
 
-For `--agent claude`, the guest command fetches the brokered prompt and invokes
-Claude Code in print mode:
+For both agents, the guest command fetches the brokered prompt and model, then
+runs the selected agent with the prompt on stdin:
 
 ```text
 writ-vm agent run --run-id <uuid> --agent <agent>
 ```
 
-Inside the VM, `writ-vm` runs:
+For `--agent claude`, `writ-vm` invokes Claude Code in print mode:
 
 ```text
-claude --bare --print --model haiku --effort low --output-format text --no-session-persistence --tools ""
+claude --bare --print --model <model> --effort low --output-format text \
+  --no-session-persistence --permission-mode bypassPermissions
 ```
 
-with the prompt on stdin. Claude is pointed at the VM HTTP broker's Anthropic
+`<model>` is the value of `--model`. Claude's own permission prompts are
+bypassed; `writ-vm` sets `IS_SANDBOX=1` because Claude Code otherwise refuses
+that mode when running as root, as it does in the guest.
+
+Claude is pointed at the VM HTTP broker's Anthropic
 namespace (`ANTHROPIC_BASE_URL=<broker>/anthropic`; codex is likewise pointed at
 `<broker>/openai/v1`, so the two vendors' identically-named endpoints such as
 `/v1/models` cannot collide), and uses the per-session VM bearer token as its
@@ -125,8 +132,26 @@ upstream request, and adds the host-side Anthropic credential before forwarding
 to the configured Claude API endpoint. The Anthropic credential is not copied
 into the VM.
 
-`--agent codex` is still reserved for a later managed adapter and currently
-fails before launching an agent process.
+For `--agent codex`, `writ-vm` invokes `codex exec`, with `-` as the prompt
+argument:
+
+```text
+codex exec --model <model> \
+  --config model_reasoning_effort=low \
+  --config web_search=disabled \
+  --config tools.view_image=false \
+  --config 'model_providers.writ-broker.name="writ broker"' \
+  --config 'model_providers.writ-broker.base_url="<broker>/openai/v1"' \
+  --config 'model_providers.writ-broker.wire_api="responses"' \
+  --config 'model_providers.writ-broker.env_key="OPENAI_API_KEY"' \
+  --config model_providers.writ-broker.supports_websockets=false \
+  --config 'model_provider="writ-broker"' \
+  --json -
+```
+
+`OPENAI_API_KEY` holds the per-session VM bearer token, not an OpenAI
+credential. As with Claude, the broker drops it from the upstream request and
+adds the host-side OpenAI credential before forwarding.
 
 With the default `--warm devshell`, the adapter is executed inside the default
 devshell with the same bounded-build/no-lockfile envelope used by workspace
@@ -143,13 +168,16 @@ nix --option builders "" \
   --command writ-vm agent run --run-id <uuid> --agent <agent>
 ```
 
-Successful output is the managed VM session descriptor:
+Successful output is the IDs of the accepted run:
 
 ```text
 session_id=<uuid>
 run_id=<uuid>
-broker_url=http://192.168.X.1:<port>/
+accepted: queued to start; stop it with `writ agent-vm stop <uuid>`
 ```
+
+The `<uuid>` in the last line is the session ID. Acceptance means the run is
+queued, not that it is already running.
 
 | Flag          | Description                                                                                  |
 | ------------- | -------------------------------------------------------------------------------------------- |
@@ -159,7 +187,8 @@ broker_url=http://192.168.X.1:<port>/
 | `--warm`      | Workspace warmup: `none`, `sources`, or `devshell`. Default: `devshell`.                     |
 | `--workspace` | Override checkout destination. Defaults to `/workspace/<repo-name>`.                          |
 | `--label`     | Optional audit-log session label.                                                            |
-| `--model`     | Optional audit-log model identifier.                                                         |
+| `--model`     | Model identifier passed to the guest agent CLI's `--model` and stored in the audit log. Required. |
+| `--correlation-id` | Optional opaque ID tying this run to a wider task, stored in the audit log. 1 to 64 bytes from `[A-Za-z0-9_-]`; the broker never interprets it. |
 
 Example:
 
@@ -167,6 +196,7 @@ Example:
 writ agent run \
   --repo smaug123/writ \
   --agent claude \
+  --model haiku \
   --prompt "explain the failing test" \
   --warm devshell
 ```
