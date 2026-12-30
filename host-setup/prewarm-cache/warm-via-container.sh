@@ -311,7 +311,11 @@ EOF
 # --- 4. start the egress builder + run init + warm ---------------------------
 echo "==> starting builder container $builder_name ($guest_system, egress)"
 echo "    (realises the devShell closure for $guest_system; expect several minutes)"
+# Nix needs an ordinary /proc to set up its build sandbox, but `container` hides parts
+# of it and makes others read-only. Turn that off for this builder. Without the sandbox,
+# the repository's build code could read the signing key.
 container run --name "$builder_name" --cpus "$cpus" --memory "$memory" \
+  --read-only-path NONE --masked-path NONE \
   --volume "$prewarm_dir:/prewarm" \
   --volume "$work_dir:/work" \
   --volume "$dir:/prewarm-scripts" \
