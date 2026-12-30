@@ -1,9 +1,4 @@
-//! DAO for agent-VM network-health transition events.
-//!
-//! The daemon detects, host-side, when a running agent VM has lost its path to
-//! the broker (see the host `agent_vm_lifecycle::network_health` module) and
-//! appends one row here on each debounced transition. Append-only: no
-//! UPDATE/DELETE.
+//! Record when a VM loses or regains its connection to the broker.
 
 use rusqlite::params;
 use writ_core::core::NetworkHealth;
@@ -11,22 +6,22 @@ use writ_core::core::NetworkHealth;
 use super::{AuditError, AuditLog};
 use writ_core::core::{SessionId, UnixMillis};
 
-/// One debounced host-side network-health transition for a session. Recorded
-/// only when the surfaced health value actually changes (e.g. `reachable` ->
-/// `unreachable`); the DB also enforces `from_health != to_health`.
+/// A change in connectivity as seen by the host. The daemon waits for the
+/// connection status to settle before reporting a change.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AgentVmNetworkHealthEventRecord {
     pub session_id: SessionId,
     pub observed_at: UnixMillis,
     pub from_health: NetworkHealth,
     pub to_health: NetworkHealth,
+    /// Number of failed probes in a row when the host observed this change.
     pub consecutive_failures: u32,
 }
 
 impl AuditLog {
-    /// Append a network-health transition event. Best-effort at the call site:
-    /// a probe racing session teardown trips the `requires_open_session`
-    /// trigger and returns an error the caller logs rather than propagates.
+    /// Record a change in connectivity. The old and new states must differ. If the
+    /// session closes while a probe is running, this returns an error and the
+    /// daemon logs it.
     pub fn record_agent_vm_network_health_event(
         &self,
         r: &AgentVmNetworkHealthEventRecord,

@@ -1,46 +1,16 @@
-//! The approve-attempt state machine: its vocabulary and its transition
-//! relation.
+//! Decide which steps an attempt to approve a push can take.
 //!
-//! The `git_push_approve_attempt` row stores its position in the machine
-//! as two TEXT columns — `state` and (once terminal) `outcome` — whose
-//! legal values are pinned by CHECK constraints in migration
-//! `0003_approve_attempt_state_machine.sql`. The data-carrying
-//! [`GitPushApproveAttemptState`] / [`GitPushApproveAttemptOutcome`] DUs
-//! in the parent module are what the rest of the crate reasons about;
-//! this module owns the *flat discriminants* those columns hold and the
-//! only conversion between the two representations.
-//!
-//! The discriminant sets are enumerable: [`ApproveAttemptStateName::ALL`]
-//! and [`ApproveAttemptOutcomeName::ALL`] are what the schema-agreement
-//! tests sweep to prove the Rust enum and the SQL CHECK admit exactly
-//! the same strings.
-//!
-//! On top of that vocabulary sits [`apply`]: one total function from
-//! (state, [`ApproveAttemptTransition`]) to either the next state or an
-//! [`IllegalApproveTransition`]. The schema's `forward_only` trigger is
-//! the backstop; the DAO asks this function and persists what it
-//! returns.
+//! [`apply`] checks a proposed step against the current state and the credential
+//! already issued for the attempt. The caller persists the result. SQLite
+//! independently checks writes against the same rules.
 
 use writ_core::core::UnixMillis;
 use writ_vm_git::GitObjectId;
 
 use super::{GitPushApproveAttemptOutcome, GitPushApproveAttemptState, PromoteMintAudit};
 
-/// Declare a column-discriminant enum alongside the strings its variants
-/// are stored as, and generate `ALL` / `as_wire` / `parse_wire` from that
-/// one table.
-///
-/// The point is that the variant list and the enumeration cannot
-/// disagree: `ALL` is *generated from the same tokens as the variants*,
-/// so there is no hand-maintained list to forget to extend, and no test
-/// needed to check that it was extended. `as_wire` and `parse_wire` are
-/// likewise two directions of one mapping rather than two matches that
-/// have to be kept in step. (`parse_wire` is a `match` on the literals,
-/// so it is a jump table, not a linear scan.)
-///
-/// This is the crate's only macro-generated type. It earns that by making
-/// `ALL` complete by construction; three hand-written items per enum plus
-/// a test cannot prove that.
+// Generate ALL and both conversions from the declaration so adding a variant
+// updates all three together.
 macro_rules! wire_name_enum {
     (
         $(#[$meta:meta])*
@@ -61,25 +31,17 @@ macro_rules! wire_name_enum {
         }
 
         impl $name {
-            /// Every discriminant this column may hold, in declaration
-            /// order. Generated from the variant list itself, so it is
-            /// exhaustive by construction.
+            /// Every value this column can hold, in declaration order.
             pub const ALL: &'static [Self] = &[ $( Self::$variant, )+ ];
 
-            /// The string stored in the column. The set of these must
-            /// equal the column's CHECK-constraint literals; the
-            /// `rust_and_schema_admit_the_same_*` tests read the live
-            /// DDL and assert exactly that.
+            /// The spelling stored in the database.
             pub fn as_wire(self) -> &'static str {
                 match self {
                     $( Self::$variant => $wire, )+
                 }
             }
 
-            /// Parse a column value. `None` for anything outside the
-            /// enum — the caller turns that into an `Invariant` error,
-            /// since a row holding an unknown value is a schema-CHECK
-            /// violation that should have been impossible.
+            /// Parse a stored name. Returns `None` for an unrecognised spelling.
             pub fn parse_wire(raw: &str) -> Option<Self> {
                 match raw {
                     $( $wire => Some(Self::$variant), )+
@@ -91,13 +53,9 @@ macro_rules! wire_name_enum {
 }
 
 wire_name_enum! {
-    /// The value of the `state` column: an approve attempt's position in
-    /// the forward-only lifecycle, without the payload each position
-    /// carries.
-    ///
-    /// Use this for column reads/writes and for talking about a state
-    /// *class*; use [`GitPushApproveAttemptState`] when the payload
-    /// (mint, outcome, completion time) matters.
+    /// Name of an approval state in the audit log. Use
+    /// [`GitPushApproveAttemptState`] when you also need the token details, outcome
+    /// or completion time.
     pub enum ApproveAttemptStateName {
         Started => "started",
         Uncertain => "uncertain",
@@ -106,10 +64,9 @@ wire_name_enum! {
 }
 
 wire_name_enum! {
-    /// The value of the `outcome` column: how a `Resolved` attempt ended,
-    /// without the payload (`new_app_tip` / `failure_detail`) the outcome
-    /// carries. `NULL` in the column corresponds to a non-`Resolved`
-    /// state and so has no variant here.
+    /// Name of the result of a finished approval. An unfinished attempt has no
+    /// outcome. See [`GitPushApproveAttemptOutcome`] for the commit or failure
+    /// details.
     pub enum ApproveAttemptOutcomeName {
         Succeeded => "succeeded",
         PrePatchFailure => "pre_patch_failure",
@@ -148,30 +105,20 @@ impl GitPushApproveAttemptOutcome {
     }
 }
 
-/// The attempt as the machine sees it: the row's position in the
-/// lifecycle *plus* the credential the v7 mint ledger has recorded
-/// against it.
-///
-/// The ledger looks like a side table but it is part of the attempt's
-/// durable position, and migration 0007 says why: a distinct `minted`
-/// state would have needed a full rebuild of a table with two incoming
-/// foreign keys, so "the ledger records the same fact with a plain
-/// CREATE TABLE". Two of the schema's triggers
-/// (`mint_matches_ledger`, `resolve_carries_ledger_mint`) judge writes
-/// against it, so a machine that could not see it would permit moves the
-/// database refuses.
+/// What you need to decide whether an approval can proceed. A `Started` attempt can
+/// already have a token in the ledger, so checking its state alone is insufficient.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ApproveAttempt {
-    /// The `git_push_approve_attempt` row's state.
+    /// The current state of the attempt.
     pub state: GitPushApproveAttemptState,
-    /// The credential recorded in `git_push_approve_attempt_mint`, if the
-    /// attempt has minted. Only a `Started` attempt can gain one; the
-    /// ledger is append-only, so it never goes back to `None`.
+    /// The token recorded separately when it was issued, if any. Only a `Started`
+    /// attempt can add this record and it remains in the ledger after the attempt
+    /// finishes.
     pub ledger_mint: Option<PromoteMintAudit>,
 }
 
 impl ApproveAttempt {
-    /// An attempt in `state` that has not minted.
+    /// Construct an attempt with the given state and no separate ledger record.
     pub fn new(state: GitPushApproveAttemptState) -> Self {
         Self {
             state,
@@ -180,43 +127,23 @@ impl ApproveAttempt {
     }
 }
 
-/// The abort message of the `git_push_resolution_refuses_active_approve`
-/// trigger — the schema's voice for [`AttemptPosition::blocks_resolution`].
-///
-/// SQLite reports a `RAISE(ABORT, …)` as a constraint violation carrying
-/// this text and nothing machine-readable, so recognising *which* refusal
-/// happened means matching it. That is unavoidable; what is avoidable is
-/// doing so far from the schema. It lives here, once, and
-/// [`AuditLog::record_git_push_resolution`](crate::AuditLog::record_git_push_resolution)
-/// turns the match into a typed [`AuditError`](crate::AuditError) so no
-/// caller ever sees the string. `trigger_message_matches_the_migration`
-/// pins it against the embedded migration text.
+// SQLite identifies this trigger failure by its message. Keep the exact wording
+// here so the writer can return a typed error. The migration test checks the two
+// strings match.
 pub(crate) const RESOLUTION_REFUSED_BY_ACTIVE_APPROVE: &str =
     "git push resolution refused: approve attempt is in-flight or quarantined";
 
-/// A row's *position* in the machine, as the two columns record it: the
-/// state, plus the outcome a `Resolved` row carries.
-///
-/// Every question the queries ask about an attempt — does it stand in the
-/// way of a rejection? must boot reconcile look at it? may an operator
-/// reconcile it? — is a function of this pair and nothing else. Naming it
-/// is what lets those questions be answered *once*, in Rust, and have the
-/// SQL that asks them be generated from the same answer (see
-/// [`position_predicate_sql`]).
+/// The state and outcome of one attempt. Use these to check whether a push can be
+/// rejected or whether the broker should inspect it at startup.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub struct AttemptPosition {
     pub state: ApproveAttemptStateName,
-    /// `Some` exactly when `state` is `Resolved`, mirroring the column's
-    /// NULL and the schema's `(state = 'resolved') = (outcome IS NOT NULL)`
-    /// CHECK.
+    /// Present exactly when `state` is `Resolved`.
     pub outcome: Option<ApproveAttemptOutcomeName>,
 }
 
 impl AttemptPosition {
-    /// Every position a row can legally hold: the two non-terminal
-    /// states, plus one per terminal outcome. Derived from the two
-    /// discriminant enums, so a new state or outcome extends it
-    /// automatically.
+    /// List every valid combination of state and outcome.
     pub fn all() -> Vec<Self> {
         let mut out = Vec::new();
         for state in ApproveAttemptStateName::ALL {
@@ -240,26 +167,16 @@ impl AttemptPosition {
         out
     }
 
-    /// The `outcome` column as the SQL predicates compare it: `coalesce`d
-    /// to the empty string, because `NULL = NULL` is NULL in SQL and a
-    /// non-terminal row would otherwise match nothing.
+    /// The stored outcome name, or an empty string for an unfinished attempt. SQL
+    /// comparisons use the same spelling for a missing outcome.
     pub fn outcome_wire(self) -> &'static str {
         self.outcome.map(|o| o.as_wire()).unwrap_or("")
     }
 
-    /// A live attempt in this position forbids a `git_push_resolution`
-    /// row from landing against the push.
-    ///
-    /// `Started`/`Uncertain` because the approve may still be running (or
-    /// its PATCH may already be in flight); `Resolved(PostPatchFailure)`
-    /// because GitHub's state is unknown until an operator reconciles.
-    /// `Resolved(Succeeded)` is *not* here: the approve path's own joint
-    /// transaction writes the resolution row, so blocking it would block
-    /// the very write that records the approval.
-    ///
-    /// This is the predicate the `git_push_resolution_refuses_active_approve`
-    /// trigger enforces; `blocks_resolution_agrees_with_the_trigger` holds
-    /// the two together.
+    /// Check whether this attempt prevents the broker from recording an operator
+    /// decision. An unfinished attempt or an unknown GitHub result blocks the
+    /// decision. A successful attempt must allow the broker to record its own
+    /// approval.
     pub fn blocks_resolution(self) -> bool {
         match (self.state, self.outcome) {
             (ApproveAttemptStateName::Started | ApproveAttemptStateName::Uncertain, _) => true,
@@ -271,8 +188,8 @@ impl AttemptPosition {
         }
     }
 
-    /// Boot reconcile must act on (or flag) an attempt in this position:
-    /// it was non-terminal when the daemon died.
+    /// Check whether this attempt is unfinished and would need attention after a
+    /// broker restart.
     pub fn is_in_flight(self) -> bool {
         matches!(
             self.state,
@@ -280,11 +197,9 @@ impl AttemptPosition {
         )
     }
 
-    /// A manual reconciliation may supersede an attempt in this position —
-    /// its GitHub outcome is genuinely unknown, so an operator's
-    /// inspection is the only way to settle it. (`Uncertain` additionally
-    /// requires a boot-observed marker, which is a fact about the row
-    /// rather than its position and stays with the DAO.)
+    /// Check whether an operator could settle this attempt by checking GitHub. For
+    /// `Uncertain`, the caller must also verify that the broker observed the
+    /// attempt at startup.
     pub fn is_reconcilable(self) -> bool {
         matches!(
             (self.state, self.outcome),
@@ -296,14 +211,9 @@ impl AttemptPosition {
         )
     }
 
-    /// Why a live attempt in this position prevents the push from being
-    /// rejected, if it does.
-    ///
-    /// Note this is *not* [`Self::blocks_resolution`]: an attempt that
-    /// already succeeded does not block the resolution row (it wrote one),
-    /// but it certainly blocks a rejection — the push is approved.
-    /// `reject_blocker_extends_blocks_resolution_by_success` states the
-    /// relationship between the two.
+    /// Return the reason this attempt prevents rejection, if any. An approved push
+    /// cannot be rejected even though [`Self::blocks_resolution`] allows the broker
+    /// to record the approval.
     pub fn reject_blocker(self) -> Option<RejectBlockerKind> {
         match (self.state, self.outcome) {
             (ApproveAttemptStateName::Started | ApproveAttemptStateName::Uncertain, _) => {
@@ -321,8 +231,8 @@ impl AttemptPosition {
     }
 }
 
-/// The reason an attempt blocks a rejection, without the attempt id.
-/// Pairs with an id to make a [`RejectBlocker`](super::RejectBlocker).
+/// Why a push cannot be rejected. [`super::RejectBlocker`] also identifies the
+/// attempt responsible.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum RejectBlockerKind {
     AttemptInFlight,
@@ -340,17 +250,13 @@ impl GitPushApproveAttemptState {
     }
 }
 
-/// Render a set of positions as a SQL predicate, so a query can ask the
-/// same question the Rust predicates answer instead of restating it.
+/// Build a SQL condition that matches any of the given state and outcome pairs.
+/// Supply trusted column names and bind the returned values in order, starting at
+/// `first_param`. For example, use `3` if the query already binds `?1` and `?2`.
 ///
-/// Returns `((state_col, coalesce(outcome_col, '')) IN (VALUES (?n, ?n+1),
-/// …), params)` where the parameters are the wire strings, in order,
-/// starting at `first_param`. Callers bind them after their own.
+/// # Panics
 ///
-/// `blocks_resolution` and `is_in_flight` are written once, and the two
-/// queries that need them derive their clause from those functions.
-/// `sql_predicate_selects_what_rust_selects` checks a generated clause
-/// against the Rust predicate for every position.
+/// Panics if `positions` is empty.
 pub fn position_predicate_sql(
     positions: &[AttemptPosition],
     state_col: &str,
@@ -380,57 +286,37 @@ pub fn position_predicate_sql(
     )
 }
 
-/// A move the broker asks the machine to make. One variant per durable
-/// step of `approve_staged_push`, carrying exactly the data that step
-/// contributes.
-///
-/// These are *requests*, not facts: [`apply`] decides whether the move is
-/// legal from the attempt's actual position. Construct one, apply it, and
-/// persist what comes back; the DAO does not decide for itself what a
-/// given step may do.
+/// One step in approving a push. Pass it to [`apply`] with the current attempt to
+/// check the step and obtain the new state.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ApproveAttemptTransition {
-    /// Record the credential this attempt just minted, before the long
-    /// prepare phase (staging fetch, unbundle, plan, uploads) runs. From
-    /// here on the mint's identity survives a crash.
+    /// Record the token as soon as it is issued, before preparing and uploading Git
+    /// objects.
     RecordMint { mint: PromoteMintAudit },
-    /// TX2: the broker has finished the lease check and is about to issue
-    /// `update_ref`. Records the mint the PATCH will use. Once this
-    /// commits the broker owes the audit log a resolution, and reject is
-    /// refused in the interim.
+    /// After checking the remote branch, record which token the broker will use for
+    /// the update. Commit this step before sending the PATCH.
     MarkUncertain { mint: PromoteMintAudit },
-    /// TX3, happy path: `update_ref` was confirmed. Legal only from
-    /// `Uncertain` — a `Started` attempt has provably issued no PATCH, so
-    /// it cannot have succeeded.
+    /// Record GitHub's confirmation of the update. Requires an `Uncertain` attempt.
     ResolveSucceeded {
         new_app_tip: GitObjectId,
         completed_at: UnixMillis,
     },
-    /// Resolve as "failed before `update_ref` went out", provably
-    /// retryable.
-    ///
-    /// The recorded mint is *derived*, not supplied: an `Uncertain` row
-    /// carries its own, and a `Started` one carries whatever the ledger
-    /// holds. That is what the schema's `resolve_carries_ledger_mint`
-    /// trigger demands, so deriving it makes the rule impossible to
-    /// forget at a call site.
+    /// Record a failure before the broker sent the branch update. The attempt keeps
+    /// any credential already recorded on the attempt or in the ledger.
     ResolvePrePatchFailure {
         detail: String,
         completed_at: UnixMillis,
     },
-    /// Resolve as `PrePatchFailure` while recording a mint the caller
-    /// holds that the ledger may not know (the ledger write itself
-    /// failed). Legal only from `Started`, and only when it does not
-    /// contradict a ledger row: an `Uncertain` row already carries its
-    /// mint, so callers in that state use [`Self::ResolvePrePatchFailure`].
+    /// Record a failure before the update and supply the token directly, for
+    /// example if writing to the ledger failed. Requires a `Started` attempt. The
+    /// token must match any existing ledger entry.
     CapturePrePatchFailure {
         detail: String,
         mint: PromoteMintAudit,
         completed_at: UnixMillis,
     },
-    /// Resolve as "`update_ref` was issued and the result is unknown".
-    /// Legal only from `Uncertain`, for the same reason `ResolveSucceeded`
-    /// is: no PATCH can have gone out from `Started`.
+    /// Record that the broker sent the update but could not determine the result.
+    /// Requires an `Uncertain` attempt.
     ResolvePostPatchFailure {
         detail: String,
         completed_at: UnixMillis,
@@ -438,8 +324,7 @@ pub enum ApproveAttemptTransition {
 }
 
 impl ApproveAttemptTransition {
-    /// Short name for diagnostics. Not a wire format — nothing persists
-    /// a transition, only the position it produces.
+    /// Short name for diagnostics. The spelling can change between releases.
     pub fn label(&self) -> &'static str {
         match self {
             Self::RecordMint { .. } => "record-mint",
@@ -452,8 +337,7 @@ impl ApproveAttemptTransition {
     }
 }
 
-/// A transition the machine refuses, with enough context to say why in an
-/// operator-facing error.
+/// Why the broker refused a proposed step in an approval.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IllegalApproveTransition {
     /// The state the attempt was actually in.
@@ -478,19 +362,12 @@ impl std::fmt::Display for IllegalApproveTransition {
 
 impl std::error::Error for IllegalApproveTransition {}
 
-/// The transition relation, in one place.
+/// Check a proposed step and return the resulting attempt without writing to the
+/// database. For example, a `Started` attempt can record a token, but it cannot
+/// report success until the broker has marked it `Uncertain`.
 ///
-/// This is the Rust half of a machine whose other half is the schema's
-/// `forward_only`, `mint_immutable`, `mint_matches_ledger`,
-/// `resolve_carries_ledger_mint`, and `mint_ledger_requires_started`
-/// triggers. The triggers are the unkillable layer: the database refuses
-/// a contradiction even when every Rust caller is wrong. The Rust side is
-/// this function, and the DAO persists what it returns.
-///
-/// `transition_agrees_with_the_schema` in the tests drives every
-/// (position, transition) pair — including both ledger states — against a
-/// real SQLite database and asserts the two halves accept the same moves,
-/// so they cannot drift apart.
+/// Returns [`IllegalApproveTransition`] if the attempt cannot take this step or the
+/// proposed token contradicts its recorded history.
 pub fn apply(
     attempt: &ApproveAttempt,
     transition: &ApproveAttemptTransition,

@@ -1,12 +1,4 @@
-//! Flake-input provisioning audit DAO and row parsing.
-//!
-//! Unlike the Claude/OpenAI/Nix-cache tables this is not an HTTP proxy
-//! shape, so it does not share [`super::proxy_table`]'s generic writers:
-//! a provisioning request carries the flake checkout and target cache it
-//! provisions (not method/target/route), and an outcome carries the
-//! archived store-path count and total bytes (not an HTTP status). The
-//! two-phase, append-only, open-session-gated structure is the same; the
-//! columns are this domain's own.
+//! Record attempts to copy a flake's inputs into a Nix cache.
 
 use rusqlite::{Connection, Row, params};
 
@@ -16,33 +8,33 @@ use writ_core::core::{RequestId, SessionId, UnixMillis};
 
 const LABEL: &str = "Flake provision";
 
-/// A provisioning attempt recorded before `nix flake archive` is run, so
-/// the attempted host egress is durable even if the broker dies mid-fetch.
+/// A request to prepare the flake's inputs. Record this before invoking `nix flake
+/// archive` so an interrupted fetch still leaves a record.
 #[derive(Debug)]
 pub struct FlakeProvisionRequestRecord<'a> {
     pub request_id: RequestId,
     pub session_id: SessionId,
     pub received_at: UnixMillis,
+    /// Checkout containing the flake.
     pub flake_dir: &'a str,
+    /// Cache to populate.
     pub cache_dir: &'a str,
     pub input_count: u64,
 }
 
-/// The observed result of a provisioning run. Success carries the archive
-/// metrics; failure carries the reason (timeout, non-zero exit, or
-/// over-budget). Modelled as a sum so a row can never claim both metrics
-/// and an error.
+/// What happened when the broker tried to archive the inputs.
 #[derive(Debug)]
 pub enum FlakeProvisionResult<'a> {
+    /// How many store paths were archived and their total size in bytes.
     Success {
         archived_path_count: u64,
         archived_bytes: u64,
     },
-    Failure {
-        error: &'a str,
-    },
+    /// Why provisioning failed, for example a timeout or a size limit.
+    Failure { error: &'a str },
 }
 
+/// The result and completion time for a previously recorded request.
 #[derive(Debug)]
 pub struct FlakeProvisionOutcomeRecord<'a> {
     pub request_id: RequestId,
@@ -50,10 +42,8 @@ pub struct FlakeProvisionOutcomeRecord<'a> {
     pub result: FlakeProvisionResult<'a>,
 }
 
-/// Fully-hydrated row returned by
-/// [`AuditLog::list_flake_provision_requests_for_session`]. `completed_at`
-/// and `outcome` are `None` when the request was recorded but no matching
-/// outcome row exists yet.
+/// A provisioning request and its result. Both `completed_at` and `outcome` are
+/// `None` when the log has no result, for example if the archive is still running.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FlakeProvisionAuditEntry {
     pub request_id: RequestId,
@@ -66,6 +56,7 @@ pub struct FlakeProvisionAuditEntry {
     pub outcome: Option<FlakeProvisionAuditOutcome>,
 }
 
+/// Archive statistics or an error read back from the log.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FlakeProvisionAuditOutcome {
     Success {
@@ -77,11 +68,7 @@ pub enum FlakeProvisionAuditOutcome {
     },
 }
 
-/// Field validation for a provisioning request row, run before any transaction
-/// opens (mirrors the pre-tx validation the proxy DAO does). Kept separate from
-/// [`insert_flake_provision_request_row`] so the direct writer can keep checking
-/// fields *before* it opens a transaction, exactly as it did when the two steps
-/// were inline.
+/// Check the source and destination paths and the input count before insertion.
 fn validate_flake_provision_request(r: &FlakeProvisionRequestRecord<'_>) -> Result<(), AuditError> {
     if r.flake_dir.is_empty() {
         return Err(labeled_invariant(
@@ -95,14 +82,12 @@ fn validate_flake_provision_request(r: &FlakeProvisionRequestRecord<'_>) -> Resu
             "cache directory must not be empty",
         ));
     }
-    // Reject an out-of-range input_count here so both writers surface the same
-    // `LabeledInvariant` at the same point; the insert below re-derives the i64.
+    // Check the range here so a bad count gets a field-specific error.
     u64_to_sql_i64(r.input_count, LABEL)?;
     Ok(())
 }
 
-/// Insert one request row into this connection/transaction. Assumes
-/// [`validate_flake_provision_request`] passed and `check_session_open` ran.
+/// Insert the validated request after checking that the session is open.
 fn insert_flake_provision_request_row(
     conn: &Connection,
     r: &FlakeProvisionRequestRecord<'_>,
@@ -129,9 +114,7 @@ fn insert_flake_provision_request_row(
     Ok(())
 }
 
-/// Validate and insert one outcome row into this connection/transaction. The
-/// success/failure projection is the outcome's only validation, so — unlike the
-/// request — there is no separate pre-tx `validate` step to hoist.
+/// Check and record either the archive statistics or the reason for failure.
 fn insert_flake_provision_outcome_row(
     conn: &Connection,
     r: &FlakeProvisionOutcomeRecord<'_>,
@@ -174,12 +157,9 @@ fn insert_flake_provision_outcome_row(
     Ok(())
 }
 
-/// Marker selecting the flake-provision `(request, outcome)` pair for the generic
-/// [`EffectAuditTable`](crate::effect_table::EffectAuditTable) guard. Zero-sized;
-/// named only as a type argument. The VM-HTTP `broker_effect` driver records
-/// provisioning through it, so the direct writers below are the *reference*
-/// implementation the equivalence proptest holds the guard to, not the
-/// production path.
+/// Use this table with [`AuditLog::begin_effect`] before starting a flake archive.
+/// Finish the guard with a [`FlakeProvisionOutcomeRecord`] even if the archive
+/// failed.
 pub struct FlakeProvisionAuditTable;
 
 impl crate::effect_table::sealed::Sealed for FlakeProvisionAuditTable {}
@@ -210,6 +190,8 @@ impl crate::effect_table::EffectAuditTable for FlakeProvisionAuditTable {
 }
 
 impl AuditLog {
+    /// List provisioning requests for this session in the order received, including
+    /// those with no recorded result.
     pub fn list_flake_provision_requests_for_session(
         &self,
         id: SessionId,

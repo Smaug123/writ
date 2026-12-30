@@ -1,23 +1,20 @@
-//! Claude proxy audit DAOs.
-//!
-//! All the work happens in [`super::proxy_table`]; this module just
-//! nominates a table descriptor and re-exports the generic record
-//! types under the per-backend names.
+//! Record requests to the Claude proxy and the responses it returned.
 
 use super::AuditLog;
 use super::proxy_table::{
     ProxyAuditDecision, ProxyAuditRoute, ProxyAuditTable, ProxyOutcomeRecord, ProxyRequestRecord,
 };
-// The production write path is the audit-pair guard in `effect_table`; the
-// fallible members here are test-only.
+// Only tests read back individual proxy outcomes here.
 #[cfg(any(test, feature = "test-support"))]
 use super::AuditError;
 
+/// Which Claude endpoint the VM asked the proxy to use.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum ClaudeProxyAuditRoute {
     Messages,
     CountTokens,
     Models,
+    /// The proxy recognises no route for this request.
     Unsupported,
 }
 
@@ -42,12 +39,8 @@ impl ProxyAuditRoute for ClaudeProxyAuditRoute {
     }
 }
 
-/// Zero-sized table descriptor selecting the `claude_proxy_request` /
-/// `claude_proxy_outcome` pair.
-///
-/// `pub` so the VM-HTTP `broker_effect` driver can name it as its
-/// [`EffectAuditTable`](crate::EffectAuditTable) — it stays sealed and so
-/// cannot be implemented downstream.
+/// Use this table with [`crate::AuditLog::begin_effect`] before forwarding a
+/// request to Claude.
 pub struct ClaudeProxyAuditTable;
 
 impl ProxyAuditTable for ClaudeProxyAuditTable {
@@ -57,12 +50,16 @@ impl ProxyAuditTable for ClaudeProxyAuditTable {
     const LABEL: &'static str = "Claude proxy";
 }
 
+/// Whether the broker allowed this Claude request.
 pub type ClaudeProxyAuditDecision = ProxyAuditDecision;
+/// What the VM sent to the Claude proxy and how the broker classified it.
 pub type ClaudeProxyRequestRecord<'a> = ProxyRequestRecord<'a, ClaudeProxyAuditRoute>;
+/// The Claude proxy's response, including any error from the upstream service.
 pub type ClaudeProxyOutcomeRecord<'a> = ProxyOutcomeRecord<'a>;
 
 impl AuditLog {
     #[cfg(any(test, feature = "test-support"))]
+    /// Look up the HTTP status, response size and error for a test request.
     pub fn claude_proxy_outcome_for_test(
         &self,
         request_id: writ_core::core::RequestId,
@@ -71,6 +68,8 @@ impl AuditLog {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    /// List routes, decisions and response statuses for a test session, oldest
+    /// request first.
     pub fn list_claude_proxy_requests_for_session_for_test(
         &self,
         id: writ_core::core::SessionId,

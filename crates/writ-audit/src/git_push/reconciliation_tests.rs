@@ -1,6 +1,5 @@
-//! Example-based tests for the schema-v6 reconciliation path: applying
-//! or refusing a reconciliation against each predecessor state, the
-//! boot-observed gate, and the supersedes-immutability triggers.
+//! Check how operators settle a push when GitHub may already have updated the
+//! branch.
 
 use super::test_support::*;
 use super::*;
@@ -203,12 +202,8 @@ fn reconciliation_applied_against_uncertain_predecessor_admitted() {
     assert!(log.list_blocking_approve_attempts().unwrap().is_empty());
 }
 
-/// An `Uncertain` predecessor that has NOT been boot-observed must
-/// be refused — the live broker process may still be racing the
-/// PATCH to GitHub. Without this gate, an operator could supersede
-/// the row while the worker is between TX2 and TX3 and a reject
-/// would then commit under the cleared blocker, racing the
-/// worker's eventual resolution write to GitHub.
+// An uncertain attempt can belong to a running worker. Require evidence that the
+// broker restarted before an operator can supersede the attempt.
 #[test]
 fn reconciliation_refused_when_uncertain_predecessor_not_boot_observed() {
     let log = AuditLog::open_in_memory().unwrap();
@@ -276,12 +271,8 @@ fn reconciliation_refused_when_uncertain_predecessor_not_boot_observed() {
     );
 }
 
-/// `Resolved(PostPatchFailure)` predecessors do NOT need a
-/// boot-observed marker: a Resolved row is terminal, the
-/// forward_only trigger refuses any UPDATE from it, so the live
-/// broker provably won't race the reconciliation. The DAO must
-/// admit reconciliation against a PostPatchFailure predecessor
-/// even when no boot-observed marker exists.
+// An attempt that ended after sending the PATCH has no worker left to race. It can
+// be reconciled without waiting for a restart.
 #[test]
 fn reconciliation_against_post_patch_failure_admitted_without_boot_observed() {
     let log = AuditLog::open_in_memory().unwrap();
@@ -301,9 +292,8 @@ fn reconciliation_against_post_patch_failure_admitted_without_boot_observed() {
     .unwrap();
 }
 
-/// `mark_attempt_boot_observed` is idempotent — boot reconcile
-/// runs once per daemon startup, and across successive restarts
-/// an `Uncertain` row that survives must not error a second call.
+// A second restart must preserve the first time the broker found the unfinished
+// update.
 #[test]
 fn mark_attempt_boot_observed_is_idempotent() {
     let log = AuditLog::open_in_memory().unwrap();
@@ -545,12 +535,8 @@ fn reconciliation_not_applied_rejects_empty_operator_and_detail() {
     );
 }
 
-/// Defence-in-depth: even when the DAO is bypassed by raw SQL, the
-/// trigger refuses a reconciliation row that is not born terminal.
-/// `state = 'started'` here would also fail the existing CHECK that
-/// `(state = 'resolved') = (outcome IS NOT NULL)`, but the trigger
-/// gives a reconciliation-specific message that pinpoints the
-/// invariant the caller is violating.
+/// An operator who reconciles a push must record a definite answer. SQLite must
+/// reject a reconciliation that leaves the outcome uncertain.
 #[test]
 fn reconciliation_trigger_refuses_non_resolved_row() {
     let log = AuditLog::open_in_memory().unwrap();
@@ -558,6 +544,8 @@ fn reconciliation_trigger_refuses_non_resolved_row() {
     let _session = open_with_staged_request(&log, push_request_id);
     let (predecessor, _) = drive_to_post_patch_failure(&log, push_request_id);
 
+    // Insert the row directly so we test what SQLite enforces even when a
+    // writer skips the checks in `AuditLog`.
     let err = log
         .with_conn_mut(|c| {
             Ok(c.execute(
@@ -575,9 +563,7 @@ fn reconciliation_trigger_refuses_non_resolved_row() {
         })
         .unwrap()
         .unwrap_err();
-    // Either the born-terminal trigger or the existing CHECK
-    // matches first depending on SQLite's evaluation order; both
-    // are correctness-equivalent here.
+    // SQLite can report either the trigger error or a failed CHECK.
     let msg = err.to_string();
     assert!(
         msg.contains("reconciliation attempt must be born resolved")
@@ -586,10 +572,9 @@ fn reconciliation_trigger_refuses_non_resolved_row() {
     );
 }
 
-/// Defence-in-depth: the trigger refuses a reconciliation row whose
-/// outcome is `post_patch_failure`. Allowing that would let a
-/// reconciliation be re-reconciled indefinitely, defeating the
-/// "operator commits the answer" semantics.
+/// A `post_patch_failure` leaves the result of a push in doubt. Recording one as
+/// the operator’s answer would leave the same push waiting for reconciliation
+/// again.
 #[test]
 fn reconciliation_trigger_refuses_post_patch_failure_outcome() {
     let log = AuditLog::open_in_memory().unwrap();
@@ -714,11 +699,9 @@ fn supersedes_immutable_trigger_refuses_update_setting_column() {
     )
     .unwrap();
 
-    // UPDATE the `started` row to land in `resolved(pre_patch_failure)`
-    // AND set supersedes_attempt_id at the same time. The legal
-    // version of this transition (via complete_attempt_pre_patch_failure)
-    // does not touch supersedes_attempt_id; we are simulating a
-    // future-DAO or raw-SQL bypass.
+    // Try to make an ordinary attempt supersede another attempt as it
+    // finishes. Use SQL because `complete_attempt_pre_patch_failure` leaves
+    // `supersedes_attempt_id` alone.
     let err = log
         .with_conn_mut(|c| {
             Ok(c.execute(

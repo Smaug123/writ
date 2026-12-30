@@ -1,23 +1,20 @@
-//! OpenAI proxy audit DAOs.
-//!
-//! All the work happens in [`super::proxy_table`]; this module just
-//! nominates a table descriptor and re-exports the generic record
-//! types under the per-backend names.
+//! Record requests to the OpenAI proxy and the responses it returned.
 
 use super::AuditLog;
 use super::proxy_table::{
     ProxyAuditDecision, ProxyAuditRoute, ProxyAuditTable, ProxyOutcomeRecord, ProxyRequestRecord,
 };
-// Test-only, for the same reason as in `claude_proxy`: the production write path
-// is the audit-pair guard, so nothing outside a test needs the error type here.
+// Only tests read back individual proxy outcomes here.
 #[cfg(any(test, feature = "test-support"))]
 use super::AuditError;
 
+/// Which OpenAI endpoint the VM asked the proxy to use.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum OpenAiProxyAuditRoute {
     Responses,
     ResponseCancel,
     Models,
+    /// The proxy recognises no route for this request.
     Unsupported,
 }
 
@@ -42,11 +39,8 @@ impl ProxyAuditRoute for OpenAiProxyAuditRoute {
     }
 }
 
-/// Zero-sized table descriptor selecting the `openai_proxy_request` /
-/// `openai_proxy_outcome` pair.
-///
-/// `pub` so the VM-HTTP `broker_effect` driver can name it as its
-/// [`EffectAuditTable`](crate::EffectAuditTable); it stays sealed.
+/// Use this table with [`crate::AuditLog::begin_effect`] before forwarding a
+/// request to OpenAI.
 pub struct OpenAiProxyAuditTable;
 
 impl ProxyAuditTable for OpenAiProxyAuditTable {
@@ -56,12 +50,16 @@ impl ProxyAuditTable for OpenAiProxyAuditTable {
     const LABEL: &'static str = "OpenAI proxy";
 }
 
+/// Whether the broker allowed this OpenAI request.
 pub type OpenAiProxyAuditDecision = ProxyAuditDecision;
+/// What the VM sent to the OpenAI proxy and how the broker classified it.
 pub type OpenAiProxyRequestRecord<'a> = ProxyRequestRecord<'a, OpenAiProxyAuditRoute>;
+/// The OpenAI proxy's response, including any error from the upstream service.
 pub type OpenAiProxyOutcomeRecord<'a> = ProxyOutcomeRecord<'a>;
 
 impl AuditLog {
     #[cfg(test)]
+    /// Look up the HTTP status, response size and error for a test request.
     pub(crate) fn openai_proxy_outcome_for_test(
         &self,
         request_id: writ_core::core::RequestId,
@@ -70,6 +68,8 @@ impl AuditLog {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    /// List routes, decisions and response statuses for a test session, oldest
+    /// request first.
     pub fn list_openai_proxy_requests_for_session_for_test(
         &self,
         id: writ_core::core::SessionId,

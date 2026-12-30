@@ -3,10 +3,10 @@ name = "writ-audit"
 version = "0.1.0"
 edition = "2024"
 
-# The append-only SQLite audit log: schema/migrations, the typed row DAOs, and
-# the two-phase write helpers. A self-contained subsystem, so editing schema or
-# DAOs does not recompile the whole shell. The boot-time reconciler that
-# *drives* these DAOs lives in `writ` (it also needs the git pipeline).
+# This crate owns the SQLite schema and records each request and its outcome.
+# Keeping those operations here lets us build and test them independently.
+# The broker checks for interrupted Git pushes at startup. That check lives in
+# `writ` because it also needs access to Git.
 [dependencies]
 writ-core = { path = "../writ-core" }
 writ-agent-run = { path = "../writ-agent-run", features = ["host"] }
@@ -19,13 +19,12 @@ uuid = { version = "1", features = ["v4", "serde"] }
 thiserror = "2"
 
 [features]
-# Exposes the `*_for_test` DAO read-back helpers (e.g. the proxy outcome/list
-# accessors, `UncertainAttempt::for_test`) to downstream test code. The root
-# crate enables this as a dev-dependency feature.
+# Tests in `writ` use these helpers to read recorded outcomes and construct
+# cases such as an interrupted push. Only the test dependency enables them.
 test-support = []
 
 [dev-dependencies]
 proptest = "1"
 tempfile = "3"
-# test-support exposes the panicking `AgentPrompt::new` used in the DAO tests.
+# test-support exposes the panicking `AgentPrompt::new` used by the audit tests.
 writ-agent-run = { path = "../writ-agent-run", features = ["host", "test-support"] }

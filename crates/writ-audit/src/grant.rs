@@ -1,5 +1,5 @@
-//! Credential grant audit DAOs: pre-mint request rows, mint failures,
-//! and the `grant_log` rows that capture successful mints.
+//! Record each request for a credential, the policy decision and the result of any
+//! attempt to issue the credential.
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
@@ -11,39 +11,29 @@ use writ_core::core::{
     MetadataAccess, PolicyDecision, RequestId, SessionId, UnixMillis,
 };
 
-/// How much a grant's effective lifetime may exceed the decision's TTL
-/// ceiling before the audit layer rejects the row. Backend minters compare
-/// a backend-reported expiry against their own clock and tolerate a small
-/// amount of skew; this constant is the audit layer's matching slack, so
-/// the skew allowance at mint time doesn't spuriously trip the divergence
-/// check. Anything larger here would start to hide real disagreement
-/// between the decision and the grant.
+// Allow the same clock skew here as the backend does when checking a credential's
+// lifetime. A larger allowance could hide a grant that outlives its policy limit.
 const AUDIT_TTL_SKEW_TOLERANCE_MILLIS: i64 = 60_000;
 
-/// One `mint_denied` row, read back.
-///
-/// The reason is a plain column rather than a JSON payload (unlike
-/// [`MintFailureRecord`]): it is a single sentence with no structure to
-/// preserve, and wrapping it would make the log harder to read by hand for no
-/// gain in fidelity.
+/// A credential request that policy refused before the broker contacted the
+/// backend.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MintDenialRecord {
     pub request_id: RequestId,
     pub denied_at: UnixMillis,
+    /// The explanation the broker gave the agent.
     pub reason: String,
 }
 
-/// JSON payload stored in the `mint_failure` table.
+/// Details of a backend failure after policy allowed the request.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct MintFailureRecord {
+    /// The error and its chain of causes, for the audit log.
     pub error: String,
 }
 
-/// One request-and-decision, captured *before* the backend mint step is
-/// attempted. Persisting this row before any `await` is what lets a
-/// crash-after-mint, or a CloseSession landing during the mint's await,
-/// leave a truthful audit trail: the request and its decision are already
-/// durable, and the mint outcome is appended separately when it is known.
+/// What the agent asked for and what policy decided. Record both before contacting
+/// the backend so the request survives a crash or a concurrent session close.
 #[derive(Debug)]
 pub struct PreMintRecord<'a> {
     pub request_id: RequestId,
@@ -53,36 +43,26 @@ pub struct PreMintRecord<'a> {
     pub decision: &'a PolicyDecision,
 }
 
-/// One ending of a host capability mint, as it is written to the log.
-///
-/// The mint is the one brokered effect whose outcome lives in more than one
-/// physical table — a granted credential, a backend refusal, and a policy denial
-/// carry genuinely different columns — so the DU is what lets the single
-/// [`EffectAuditTable`] outcome slot describe all three. The `mint_outcome` view
-/// is the reading half of the same idea.
-///
-/// Every variant is *truthful about a completed effect*, which is what keeps the
-/// mint out of [`AbandonableEffect`](crate::AbandonableEffect) territory: there
-/// is no ending here that has to be left dangling.
+/// How a request for a credential ended. Record one outcome for every request,
+/// including requests that policy denied.
 #[derive(Clone, Debug)]
 pub enum HostMintOutcome<'a> {
-    /// Policy refused the request; no mint was attempted. The `reason` is the
-    /// same sentence the agent is told.
+    /// Policy refused the request. Supply the same reason the broker gave the
+    /// agent.
     Denied {
         request_id: RequestId,
         denied_at: UnixMillis,
         reason: &'a str,
     },
-    /// Policy allowed the request and the backend mint failed. `error` is the
-    /// full `Display` + source chain, which is deliberately richer than what the
-    /// agent is shown.
+    /// Policy allowed the request but the backend failed. Include the full error
+    /// and its causes here, even if the agent saw a shorter message.
     Failed {
         request_id: RequestId,
         failed_at: UnixMillis,
         error: &'a str,
     },
-    /// A credential was minted. Carries the whole grant, because the row records
-    /// the authority that was actually issued rather than the one requested.
+    /// The backend issued a credential. The grant describes the permissions it
+    /// actually issued.
     Granted(&'a CredentialGrant),
 }
 
@@ -96,21 +76,12 @@ impl HostMintOutcome<'_> {
     }
 }
 
-/// The host capability mint's `(request, outcome)` audit pair: the `request`
-/// table, and the `mint_outcome` view over `grant_log` / `mint_failure` /
-/// `mint_denied`.
+/// Record a credential request and check its result against the decision on file.
 ///
-/// This is the effect that made the guard's `OUTCOME_TABLE` a *logical* name
-/// rather than a physical one, and it is the pattern any future multi-outcome
-/// effect should follow: keep one precise table per ending, and union them into
-/// a view whose only obligation is to expose the join column. The guard, the
-/// boot-time unpaired-row scan, and the Stage-0 oracle then need to know nothing
-/// about the fan-out — see `docs/design/architecture.md` §5.4.
-///
-/// Unlike the tables that predate it, the request row here is written by
-/// `begin_effect` *and the decision is already in it*: `decision_json` is
-/// recorded before the mint is attempted, so a grant row that disagrees with the
-/// decision is refused by reading the DB rather than by trusting the caller.
+/// Call `begin_effect::<HostMintAuditTable>` with a [`PreMintRecord`] before asking
+/// the backend for a credential. Finish with [`HostMintOutcome`], even for a policy
+/// denial. A grant must agree with the recorded decision, and a denial must give
+/// the same reason.
 pub struct HostMintAuditTable;
 
 impl sealed::Sealed for HostMintAuditTable {}
@@ -121,6 +92,8 @@ impl EffectAuditTable for HostMintAuditTable {
     type Key = RequestId;
 
     const REQUEST_TABLE: &'static str = "request";
+    // Grants, failures and denials have different fields, so each uses its own
+    // table. This view exposes all three by request ID for the startup scan.
     const OUTCOME_TABLE: &'static str = "mint_outcome";
     const LABEL: &'static str = "Host mint";
 
@@ -157,9 +130,7 @@ impl EffectAuditTable for HostMintAuditTable {
     }
 }
 
-/// Insert one `request` row. Runs inside the caller's transaction; the
-/// session-open check belongs to the caller (the guard performs it before
-/// calling this).
+/// Insert the request in the transaction that checked the session.
 fn insert_pre_mint_row(conn: &Connection, r: &PreMintRecord<'_>) -> Result<(), AuditError> {
     // Before we even touch the DB, make sure the decision's scope is
     // one the request could justify. Without this check a caller who
@@ -323,20 +294,7 @@ fn insert_mint_failure_row(
     Ok(())
 }
 
-/// Insert one `mint_denied` row. Runs inside the caller's transaction.
-///
-/// The mirror image of [`insert_mint_failure_row`]'s decision check: a denial
-/// row against a request whose recorded decision was `Grant` is just as much
-/// nonsense as a mint failure against a `Deny`, and the log would then hold two
-/// mutually contradictory statements about the same request.
-///
-/// The *reason* is checked too, against the one already in `decision_json`.
-/// [`insert_grant_row`] verifies its outcome against the recorded decision
-/// rather than trusting the caller, and a denial is no different: the row's
-/// whole content is that sentence, so a caller that recorded a different one
-/// would leave the log holding two incompatible accounts of the same refusal —
-/// with nothing to say which the agent was actually given. Reading it back out
-/// of the DB is what makes this an invariant rather than a convention.
+/// Check the denial against the decision on file before recording it.
 fn insert_mint_denied_row(
     conn: &Connection,
     request_id: RequestId,
@@ -346,6 +304,8 @@ fn insert_mint_denied_row(
     if reason.is_empty() {
         return Err(AuditError::Invariant("denial reason must not be empty"));
     }
+    // If the reasons differ, a reviewer cannot tell which explanation reached the
+    // agent.
     match recorded_decision(conn, request_id, "no pre-mint request row for this denial")? {
         PolicyDecision::Deny {
             reason: decided_reason,
@@ -372,9 +332,8 @@ fn insert_mint_denied_row(
     Ok(())
 }
 
-/// The decision recorded on `request_id`'s pre-mint row. `missing` is the
-/// invariant message for "there is no such row", so the error names the write
-/// that would have been orphaned rather than the read that noticed.
+/// Read the stored decision. If the request is absent, use `missing` to identify
+/// the operation that needed it.
 fn recorded_decision(
     conn: &Connection,
     request_id: RequestId,
@@ -392,15 +351,15 @@ fn recorded_decision(
 }
 
 impl AuditLog {
+    /// List the credentials issued for this session, oldest first. Grants issued in
+    /// the same millisecond appear in the order they were recorded.
     pub fn list_grants_for_session(
         &self,
         id: SessionId,
     ) -> Result<Vec<CredentialGrant>, AuditError> {
         self.with_conn(|c| {
-            // Secondary sort on rowid so grants issued in the same instant
-            // still come back in insert order. Without it, `ORDER BY
-            // issued_at ASC` leaves same-timestamp rows in an unspecified
-            // order and replay can't reconstruct the real sequence.
+            // SQLite may return tied rows in any order unless the query breaks the
+            // tie.
             let mut stmt = c.prepare(
                 "SELECT jti, request_id, session_id, github_app_id, scope_json, issued_at, expires_at \
                  FROM grant_log WHERE session_id = ?1 ORDER BY issued_at ASC, rowid ASC",
@@ -412,22 +371,15 @@ impl AuditLog {
         })
     }
 
-    /// Every policy denial recorded against `id`, oldest first.
-    ///
-    /// The counterpart to [`AuditLog::list_grants_for_session`], and the read
-    /// half of the `mint_denied` row: a log that can record a denial but not
-    /// read one back is only half a record. `mint_denied` has no `session_id`
-    /// of its own — the `request` row it references already carries one, and
-    /// duplicating it would create a second place for the two to disagree — so
-    /// this joins rather than filtering directly.
-    ///
-    /// Secondary sort on rowid for the same reason as the grant listing: two
-    /// denials in the same millisecond must still come back in insert order.
+    /// List requests that policy denied for this session, oldest first. Denials in
+    /// the same millisecond appear in the order they were recorded. Backend
+    /// failures are excluded.
     pub fn list_mint_denials_for_session(
         &self,
         id: SessionId,
     ) -> Result<Vec<MintDenialRecord>, AuditError> {
         self.with_conn(|c| {
+            // Only the request carries the session ID, so look it up there.
             let mut stmt = c.prepare(
                 "SELECT d.request_id, d.denied_at, d.reason \
                  FROM mint_denied d JOIN request r ON r.request_id = d.request_id \
@@ -456,13 +408,12 @@ impl AuditLog {
         })
     }
 
-    /// True iff this session holds a recorded grant that authorises `request`.
-    /// Lets a later action reuse a capability the session already proved —
-    /// e.g. provisioning a repo the session was granted contents-read on by an
-    /// earlier clone — without minting a fresh credential. It applies the same
-    /// structural `scope_authorised_by_request` check that guards `grant_log`
-    /// rows against cross-request wire-ups, so a grant only ever authorises the
-    /// request it could itself have been minted from.
+    /// Check whether this session has ever received a grant matching `request`. For
+    /// example, an earlier clone might have established read access to the same
+    /// repository.
+    ///
+    /// This checks the recorded scope. It does not check whether the credential is
+    /// still valid or the session is still open.
     pub fn session_holds_grant_authorising(
         &self,
         session_id: SessionId,
@@ -474,6 +425,8 @@ impl AuditLog {
             .any(|grant| scope_authorised_by_request(request, &grant.scope)))
     }
 
+    /// Look up a grant by its token ID. Returns `None` if the log has no grant for
+    /// that ID.
     pub fn get_grant(&self, jti: Jti) -> Result<Option<CredentialGrant>, AuditError> {
         self.with_conn(|c| {
             let row = c
@@ -493,19 +446,8 @@ impl AuditLog {
     }
 }
 
-/// True iff `scope` is a possible policy output for `request`. The audit
-/// layer uses this to reject rows where the decision has been paired with
-/// the wrong request — an invariant the policy engine maintains by
-/// construction, but the audit layer can't assume its caller did.
-///
-/// Structural rather than derived-from-policy on purpose: the audit layer
-/// doesn't know the policy config, so it can't re-run `policy::decide`.
-/// What it can check is that the scope's backend, repo, and permission
-/// set are shaped compatibly with the request, which is all we need to
-/// rule out cross-request wire-ups. Policy-level narrowing (granting less
-/// than requested) would be allowed by this check; v1 policy doesn't do
-/// that, and a future narrowing policy's tighter constraint still
-/// satisfies a looser structural check.
+/// Check that this scope could have come from this request. We can compare the
+/// repository and permissions without the configuration needed to rerun policy.
 fn scope_authorised_by_request(request: &CapabilityRequest, scope: &GrantedScope) -> bool {
     match (request, scope) {
         (CapabilityRequest::GitHub(r), GrantedScope::GitHub(s)) => {
@@ -515,19 +457,13 @@ fn scope_authorised_by_request(request: &CapabilityRequest, scope: &GrantedScope
 }
 
 fn github_scope_authorised_by_request(r: &GitHubRequest, s: &GitHubGrantedScope) -> bool {
-    // Exact `!=` is intentional: `s.repository` was cloned from
-    // `r.repo()` by `policy::decide_github`, so a byte-identical match
-    // is what proves the scope was minted from this request. A
-    // case-insensitive `matches` here would let a row with
-    // operator-edited casing pass the structural check.
+    // Policy copies the repository name verbatim. Comparing it byte for byte also
+    // catches edits that only changed its case.
     if &s.repository != r.repo() {
         return false;
     }
-    // GitHub installation tokens always carry metadata:read, so it's fine
-    // for the grant to include it regardless of request; other metadata
-    // values are impossible (MetadataAccess is a one-variant enum) but
-    // pattern-match explicitly so the compiler forces us to revisit this
-    // if that ever changes.
+    // Every GitHub installation token includes metadata read access. Match
+    // explicitly so adding another access level requires a decision here.
     match s.permissions.metadata {
         None | Some(MetadataAccess::Read) => {}
     }
@@ -774,9 +710,7 @@ mod tests {
         );
     }
 
-    /// A Deny request has no mint step, so there is no legitimate reason
-    /// for a caller to append a grant against it. The audit layer reads
-    /// the recorded decision back and refuses.
+    // A denied request never reaches the backend, so it cannot produce a grant.
     #[test]
     fn record_grant_rejected_when_request_has_deny_decision() {
         let log = AuditLog::open_in_memory().unwrap();
@@ -810,9 +744,7 @@ mod tests {
         assert!(matches!(err, AuditError::Invariant(_)));
     }
 
-    /// `record_grant` depends on a prior `pre_mint` (FK enforces
-    /// it at the DB layer too, but the app-layer check produces a
-    /// readable error rather than a generic FK violation).
+    // A grant needs a previously recorded request.
     #[test]
     fn record_grant_without_pre_mint_is_rejected() {
         let log = AuditLog::open_in_memory().unwrap();
@@ -834,7 +766,7 @@ mod tests {
         );
     }
 
-    /// Same invariant for `record_mint_failure`.
+    // A backend failure also needs a previously recorded request.
     #[test]
     fn record_mint_failure_without_pre_mint_is_rejected() {
         let log = AuditLog::open_in_memory().unwrap();
@@ -1374,19 +1306,8 @@ mod tests {
         assert!(matches!(err, AuditError::Invariant(_)));
     }
 
-    /// **A denial's reason must be the reason the decision recorded.**
-    ///
-    /// The whole content of a `mint_denied` row is that sentence, and the
-    /// `request` row already holds one. If they were allowed to differ the log
-    /// would permanently carry two incompatible accounts of the same refusal,
-    /// with nothing to say which the agent was actually given — so the DAO
-    /// re-reads the recorded decision rather than trusting the caller, exactly
-    /// as the grant path re-reads it to check scope and TTL.
-    ///
-    /// The three-outcome shape makes this a *new* way to be wrong, which is why
-    /// it gets its own test: a grant's disagreement with its decision is
-    /// structural (wrong scope, over-long lifetime), while a denial's is one
-    /// string against another.
+    // The decision and denial both give the reason the agent saw. Re-read the
+    // decision so even a second plausible explanation fails the check.
     #[test]
     fn a_denial_must_carry_the_reason_the_decision_recorded() {
         let log = std::sync::Arc::new(AuditLog::open_in_memory().unwrap());
@@ -1474,12 +1395,8 @@ mod tests {
         assert!(matches!(err, AuditError::Invariant(_)), "got: {err:?}");
     }
 
-    /// A closed session must not accumulate new pre-mint rows —
-    /// otherwise its `closed_at` no longer bounds the session's activity
-    /// window, which is the whole point of recording a close timestamp.
-    /// The check has to live inside the request-row insert's transaction
-    /// (belt) and inside a DB trigger (braces); this exercise covers
-    /// the belt.
+    // Check the application's session check here. The database trigger separately
+    // prevents new requests after a close.
     #[test]
     fn pre_mint_rejects_write_against_closed_session() {
         let log = AuditLog::open_in_memory().unwrap();
@@ -1508,8 +1425,7 @@ mod tests {
         );
     }
 
-    /// Same rule applies to Deny rows: a closed session must not
-    /// accumulate any new request rows at all, not just Grant ones.
+    // Even denied requests must arrive while the session is open.
     #[test]
     fn pre_mint_rejects_deny_against_closed_session() {
         let log = AuditLog::open_in_memory().unwrap();
@@ -1537,11 +1453,8 @@ mod tests {
         );
     }
 
-    /// The core fix: a CloseSession that lands *after* the request row
-    /// commits but *before* the backend mint finishes must not prevent
-    /// the broker from appending the resulting grant. The authority to
-    /// mint was established when the pre-mint row committed; the grant
-    /// is its truthful outcome and belongs in the log.
+    // The session can close while the broker waits for GitHub. We still need to
+    // know which credentials GitHub issued.
     #[test]
     fn record_grant_succeeds_when_session_closed_after_pre_mint() {
         let log = AuditLog::open_in_memory().unwrap();
@@ -1584,9 +1497,7 @@ mod tests {
         );
     }
 
-    /// Symmetrical guarantee for the failure side: if the mint fails
-    /// after the session has been closed, the failure must still be
-    /// recorded — the broker accepted the request and called GitHub.
+    // The result also matters if GitHub reports a failure after the session closes.
     #[test]
     fn record_mint_failure_succeeds_when_session_closed_after_pre_mint() {
         let log = AuditLog::open_in_memory().unwrap();

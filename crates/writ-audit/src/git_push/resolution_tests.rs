@@ -1,7 +1,4 @@
-//! Example-based tests for `record_git_push_resolution`: the
-//! approve/reject round-trip through `get_git_push`, the mint-column
-//! triggers, and the guards that refuse a resolution while an approve
-//! attempt is mid-flight.
+//! Check when an operator can record a decision on a staged push.
 
 use super::test_support::*;
 use super::*;
@@ -435,9 +432,7 @@ fn record_resolution_refused_when_attempt_post_patch_failure() {
     );
 }
 
-/// A `Resolved(PrePatchFailure)` attempt proves the PATCH was never
-/// issued (mint failed, walker refused before TX2, etc.); the push
-/// remains rejectable.
+// A failed attempt that sent no PATCH leaves the operator free to reject the push.
 #[test]
 fn record_resolution_allowed_after_pre_patch_failure() {
     let log = AuditLog::open_in_memory().unwrap();
@@ -473,11 +468,8 @@ fn record_resolution_allowed_after_pre_patch_failure() {
     assert_eq!(resolution.operator, "bob");
 }
 
-/// Approve's own joint-TX completion must not be blocked by its own
-/// in-flight attempt row. `complete_attempt_succeeded` flips the
-/// attempt to `resolved`/`succeeded` *before* the resolution INSERT
-/// runs (same TX), so by the time the trigger fires the row is no
-/// longer in a blocking state.
+// When an approval succeeds, the transaction that records success must also be able
+// to record the decision.
 #[test]
 fn record_resolution_allowed_during_complete_attempt_succeeded() {
     let log = AuditLog::open_in_memory().unwrap();

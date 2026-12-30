@@ -1,8 +1,5 @@
-//! Agent VM workspace bootstrap and agent-run audit records.
-//!
-//! Two related domains share this module: the workspace-bootstrap
-//! intent recorded at session start, and the prompt/outcome pair
-//! captured for each completed agent run inside that session.
+//! Record how a VM's workspace should be prepared, which agent runs the session
+//! requested and how they finished.
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
@@ -20,59 +17,41 @@ use writ_agent_run::{
 };
 use writ_core::core::{AgentKind, SessionId, SessionRecord, Sha256Hex, UnixMillis};
 
-/// What "the session's most recent run" means, as a SQL `ORDER BY`
-/// fragment, in the one place every reader of that notion shares.
-///
-/// `requested_at` alone is **not** a total order: it is millisecond
-/// granularity, so two runs requested in the same millisecond tie, and
-/// which one SQLite returns is unspecified. `run_id` breaks the tie. It
-/// carries no meaning and is not intended to — it is a UUID, so the
-/// tiebreak is arbitrary but *stable*, which is the whole requirement.
-/// Determinism is bought here, not a claim about which run is newer.
-///
-/// **This is defensive, not a fix for an observed bug.** Reverting to
-/// `requested_at DESC` alone does not currently make the per-session
-/// lookups and the batched [`AuditLog::sessions_with_latest_run`]
-/// disagree: today both forms happen to walk ties in the same order,
-/// and the property test still passes — that was checked rather than
-/// assumed. What the tiebreak removes is the *dependence* on that
-/// coincidence. `ORDER BY … LIMIT 1` and `ROW_NUMBER() OVER (…)` are
-/// separately planned, and tie order is a property of the plan, so
-/// adding an index on `requested_at`, upgrading the bundled SQLite, or
-/// growing the table past a plan-shape threshold could change one and
-/// not the other. Under a total order none of that is observable.
+// Two requests can share a millisecond. Single-session and batch queries may use
+// different SQLite plans, so they need the same tie-breaker. The UUID chooses a
+// consistent winner without implying which request arrived first.
 const LATEST_RUN_ORDER: &str = "requested_at DESC, run_id DESC";
 
-/// How many session ids go into one `IN (...)` clause.
-///
-/// SQLite's compiled-in host-parameter limit is 32766 in the bundled
-/// build and was 999 in older ones; 256 stays far below both without
-/// making the query count interesting. It is a chunking bound, not a
-/// cap on what callers may ask for: [`AuditLog::sessions_with_latest_run`]
-/// accepts any number of ids and issues as many chunks as it needs.
+// Keep each IN clause below SQLite's parameter limit, even on older builds with a
+// limit of 999.
 const SESSION_LOOKUP_CHUNK: usize = 256;
 
-/// What the UI's per-VM join needs to know about one session.
-///
-/// Both fields are `Option` and they are independently absent: a
-/// session may have no audit row at all (the daemon knows about a VM
-/// the log has not seen), and a session with a row may have no run.
+/// The audit details available for one VM in a list of sessions.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SessionRunSummary {
+    /// `None` if the daemon knows the VM but the log has no session for it.
     pub session: Option<SessionRecord>,
+    /// `None` if no run has been requested for the session.
     pub latest_run_id: Option<AgentRunId>,
 }
 
+/// How the caller asked the broker to prepare the workspace when the session
+/// started. The record describes the plan, which may still be in progress.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AgentVmWorkspaceBootstrapAuditRecord {
     pub session_id: SessionId,
     pub requested_at: UnixMillis,
     pub repo: String,
+    /// Where to put the repository in the VM.
     pub destination: String,
     pub branch: String,
+    /// How much to prepare up front. Accepted values are `none`, `sources` and
+    /// `devshell`.
     pub warm: String,
 }
 
+/// An agent launch request. The log keeps a summary of the prompt so a reviewer can
+/// identify it without storing the full text.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AgentRunAuditRecord {
     pub run_id: AgentRunId,
@@ -80,31 +59,24 @@ pub struct AgentRunAuditRecord {
     pub requested_at: UnixMillis,
     pub agent_kind: AgentKind,
     pub prompt: AgentPromptSummary,
-    /// Opaque caller-supplied correlation id. `None` for runs that
-    /// were not tagged at request time. The orchestrator decides the
-    /// semantics; the broker treats it as a join key.
+    /// Optional ID the caller uses to link this run to related work, such as a
+    /// push.
     pub correlation_id: Option<CorrelationId>,
-    /// Opaque caller-supplied tag saying what the run was *for*, as
-    /// supplied on `RunAgent`.
-    ///
-    /// `None` has two truthful readings, and neither is "the caller
-    /// declined to say": the run predates migration 8, or it was
-    /// started through `StartAgentRun`, which carries a correlation id
-    /// but has no purpose field. Rows written by `RunAgent` always
-    /// carry `Some`, because the wire type is non-optional.
+    /// What the caller asked the agent to do. `RunAgent` always supplies this
+    /// label. `StartAgentRun` has no such field, and records from before migration
+    /// 8 also have `None`.
     pub purpose: Option<RunPurpose>,
 }
 
+/// When an agent finished, its exit status and summaries of its output streams.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AgentRunOutcomeAuditRecord {
     pub completed_at: UnixMillis,
     pub outcome: AgentRunOutcome,
 }
 
-/// Field validation for an agent-run request row, run before any transaction
-/// opens (mirrors the pre-tx validation the proxy/flake DAOs do). The prompt
-/// byte length is range-checked at insert time (it feeds a param), so it is not
-/// re-checked here.
+/// Check the redacted preview. The insert also checks that the prompt length fits
+/// in SQLite.
 fn validate_agent_run_request(r: &AgentRunAuditRecord) -> Result<(), AuditError> {
     if r.prompt.redacted_preview.is_empty() {
         return Err(AuditError::Invariant(
@@ -114,8 +86,7 @@ fn validate_agent_run_request(r: &AgentRunAuditRecord) -> Result<(), AuditError>
     Ok(())
 }
 
-/// Insert one agent-run request row. Assumes [`validate_agent_run_request`]
-/// passed and `check_session_open` ran.
+/// Store a launch request after validating the prompt and checking the session.
 fn insert_agent_run_request_row(
     conn: &Connection,
     r: &AgentRunAuditRecord,
@@ -147,9 +118,7 @@ fn insert_agent_run_request_row(
     Ok(())
 }
 
-/// Validate and insert one agent-run outcome row. The stream-summary checks are
-/// the outcome's only validation, so — unlike the request — there is no separate
-/// pre-tx `validate` step to hoist.
+/// Check both stream summaries before recording the outcome.
 fn insert_agent_run_outcome_row(
     conn: &Connection,
     r: &AgentRunOutcomeAuditRecord,
@@ -193,18 +162,11 @@ fn insert_agent_run_outcome_row(
     Ok(())
 }
 
-/// Marker selecting the agent-run `(request, outcome)` pair for the generic
-/// [`EffectAuditTable`](crate::effect_table::EffectAuditTable) guard. Zero-sized;
-/// named only as a type argument.
+/// Match a guest's report to the agent launch that produced it.
 ///
-/// Agent-runs are the *outcome-only* durability shape: the request row is minted
-/// at run launch (`record_agent_run`) and only the outcome arrives at the outcome
-/// endpoint, which therefore
-/// [resumes](crate::AuditLog::resume_effect) the launch row rather than beginning
-/// a second one — hence the [`OutcomeOnlyEffect`](crate::OutcomeOnlyEffect) impl
-/// below. The two-phase
-/// `begin_effect` + `complete` path also models launch-then-outcome, which is what
-/// the equivalence proptest exercises against the direct writers.
+/// At launch, call [`AuditLog::record_agent_run`]. When the guest uploads its
+/// result, call `resume_effect::<AgentRunAuditTable>` with the same run ID and
+/// finish the returned guard with an [`AgentRunOutcomeAuditRecord`].
 pub struct AgentRunAuditTable;
 
 impl crate::effect_table::sealed::Sealed for AgentRunAuditTable {}
@@ -265,17 +227,14 @@ impl crate::effect_table::OutcomeOnlyEffect for AgentRunAuditTable {
     }
 }
 
-/// An outcome upload that performed its filesystem work but cannot record a
-/// truthful outcome — a log-directory or stream write that failed — must
-/// [`abandon`](crate::RecordedRequest::abandon) rather than fabricate one. This
-/// is not merely the usual "a fabricated row corrupts the log" argument: the
-/// outcome row's primary key is the run id, so a fabricated failure row would
-/// consume the run's *only* outcome slot and permanently prevent the real
-/// outcome from ever being recorded. Leaving the launch row unpaired is exactly
-/// what a run whose outcome has not arrived looks like, and the guest can retry.
+// A failure to save a log file says nothing about how the agent finished. Each run
+// can have only one outcome. Leave it open after a failed upload so the guest can
+// retry.
 impl crate::effect_table::AbandonableEffect for AgentRunAuditTable {}
 
 impl AuditLog {
+    /// Record the requested workspace setup once for an open session. The
+    /// repository, destination and branch must all be nonempty.
     pub fn record_agent_vm_workspace_bootstrap(
         &self,
         r: &AgentVmWorkspaceBootstrapAuditRecord,
@@ -328,6 +287,7 @@ impl AuditLog {
         })
     }
 
+    /// Return the workspace setup requested for this session, if any.
     pub fn get_agent_vm_workspace_bootstrap(
         &self,
         id: SessionId,
@@ -345,6 +305,9 @@ impl AuditLog {
         })
     }
 
+    /// Record a new run in an open session. Supply a nonempty redacted preview of
+    /// the prompt. The guest can report its result later, even after the session
+    /// closes.
     pub fn record_agent_run(&self, r: &AgentRunAuditRecord) -> Result<(), AuditError> {
         validate_agent_run_request(r)?;
         self.with_conn_mut(|c| {
@@ -356,6 +319,9 @@ impl AuditLog {
         })
     }
 
+    /// Append a result to a recorded run, even if its session has closed. A second
+    /// result for the same run is an error. For concurrent guest uploads, claim the
+    /// run first with [`Self::resume_effect`] and complete the guard instead.
     pub fn record_agent_run_outcome(
         &self,
         r: &AgentRunOutcomeAuditRecord,
@@ -363,6 +329,7 @@ impl AuditLog {
         self.with_conn_mut(|c| insert_agent_run_outcome_row(c, r))
     }
 
+    /// Look up the launch request by run ID. Returns `None` for an unknown run.
     pub fn get_agent_run(
         &self,
         run_id: AgentRunId,
@@ -383,6 +350,8 @@ impl AuditLog {
         })
     }
 
+    /// Return the recorded result. `None` can mean the run is unknown or the guest
+    /// has yet to report its result.
     pub fn get_agent_run_outcome(
         &self,
         run_id: AgentRunId,
@@ -405,19 +374,9 @@ impl AuditLog {
         })
     }
 
-    /// The most-recently-requested `agent_run` belonging to a session,
-    /// or `None` if the session has no run (a raw `start_agent_vm_session`
-    /// flow opens a session without recording one). The VM git-push
-    /// handler reads the run's correlation id through this so a
-    /// `--correlation-id`'d run's pushes share its join key; the UI join
-    /// reads the run id as a handle to follow from a VM into a run view.
-    ///
-    /// Today the product invariant is one run per session; ordering by
-    /// `requested_at` descending with a `run_id` tiebreak (the
-    /// `LATEST_RUN_ORDER` constant) is defensive against a future N>1
-    /// case so the answer stays deterministic. "Most recent run wins" is
-    /// the obvious policy, and the row stores everything needed to
-    /// revisit it.
+    /// Return the most recently requested run for a session. This can be `None`,
+    /// for example when a caller starts a VM without launching an agent. If two
+    /// requests have the same timestamp, the run ID breaks the tie consistently.
     pub fn agent_run_for_session(
         &self,
         session_id: SessionId,
@@ -442,21 +401,12 @@ impl AuditLog {
         })
     }
 
-    /// The session row and latest run id for many sessions, in a bounded
-    /// number of queries rather than two per session.
+    /// Look up the session and latest run ID for each distinct ID in `ids`. For
+    /// example, the UI can look up all the VMs in one listing together.
     ///
-    /// Equivalent to calling [`Self::get_session`] and
-    /// [`Self::agent_run_for_session`] (taking its `run_id`) for each id — that
-    /// equivalence is the property the tests assert, against those
-    /// methods as the reference. Ids absent from the log map to a
-    /// `SessionRunSummary` with both fields `None`, so the returned map
-    /// has an entry for every id asked about and a caller never has to
-    /// distinguish "not in the map" from "nothing recorded".
-    ///
-    /// The UI's `/v1/agent-vms` list is the reason this exists: it
-    /// joins one row per live VM, and doing that per-session meant two
-    /// SQLite round trips *and two mutex acquisitions* per VM on every
-    /// request.
+    /// The result includes unknown IDs with both fields set to `None`. A known
+    /// session may also have no runs. The choice of latest run matches
+    /// [`Self::agent_run_for_session`].
     pub fn sessions_with_latest_run(
         &self,
         ids: &[SessionId],
@@ -465,13 +415,7 @@ impl AuditLog {
         self.sessions_with_latest_run_chunked(ids, chunk)
     }
 
-    /// [`Self::sessions_with_latest_run`] with the chunk size exposed.
-    ///
-    /// Separate so the chunking can be tested at sizes that actually
-    /// split the input. The production constant is 256, and a test that
-    /// crossed it would have to insert hundreds of sessions to exercise
-    /// a single boundary — so it would not be written, and the
-    /// multi-chunk path would go unexercised.
+    // Let tests exercise multiple batches without creating hundreds of sessions.
     fn sessions_with_latest_run_chunked(
         &self,
         ids: &[SessionId],
@@ -691,13 +635,8 @@ fn sha256_from_sql(text: String, label: &'static str) -> Result<Sha256Hex, Audit
     Sha256Hex::try_new(text).map_err(|_| labeled_invariant(label, "sha256 hex digest is invalid"))
 }
 
-/// Read one of a stream summary's boolean columns.
-///
-/// The CHECK constraints in the schema already confine these to 0 and 1, so a
-/// third value means the row was not written by this code — a hand-edited DB, or
-/// a future schema read by an older binary. Refused rather than coerced, which
-/// is the same "correctness over availability" choice the version gate makes for
-/// the DB as a whole.
+/// Read a boolean stored as 0 or 1. Any other value violates the column's `CHECK`
+/// constraint.
 fn agent_run_stream_flag_from_sql(
     raw: i64,
     label: &'static str,
@@ -993,11 +932,8 @@ mod tests {
         assert!(entry.correlation_id.is_none());
     }
 
-    /// The DB's CHECK constraint is the belt-and-braces line of
-    /// defence: even if a future code path bypasses
-    /// `CorrelationId::try_new`, raw bytes outside the allowed class
-    /// cannot land. We exercise the constraint directly via a raw
-    /// INSERT to keep the test honest about which layer is rejecting.
+    // Insert directly so the Rust parser cannot hide a gap in the database
+    // constraint.
     #[test]
     fn agent_run_correlation_id_check_constraint_rejects_invalid_bytes() {
         let log = AuditLog::open_in_memory().unwrap();
@@ -1050,10 +986,7 @@ mod tests {
         assert!(msg_len.contains("CHECK"), "got: {msg_len}");
     }
 
-    /// A purpose round-trips verbatim, including the characters that
-    /// forced it to be its own column rather than a second
-    /// `correlation_id`: the colon in bailiff's `review:plan-abc`, and
-    /// the spaces in an operator's free text.
+    // A purpose can contain punctuation and spaces, for example `review:plan-abc`.
     #[test]
     fn agent_run_roundtrips_with_purpose() {
         let log = AuditLog::open_in_memory().unwrap();
@@ -1084,9 +1017,7 @@ mod tests {
         }
     }
 
-    /// A pre-migration-8 row (NULL purpose) reads back as `None` rather
-    /// than as a parse error. The same shape a `StartAgentRun`-launched
-    /// run has permanently, since that RPC has no purpose to give.
+    // StartAgentRun has no purpose field. Older rows also have NULL here.
     #[test]
     fn agent_run_purpose_null_surfaces_as_none() {
         let log = AuditLog::open_in_memory().unwrap();
@@ -1112,15 +1043,9 @@ mod tests {
         );
     }
 
-    /// The CHECK constraint is an exact mirror of `RunPurpose::try_new`,
-    /// so a code path that bypassed the type could still not land a
-    /// value the reader would later refuse to parse. Driven through a
-    /// raw INSERT so it is unambiguous which layer rejects.
-    ///
-    /// The NUL case is the one worth spelling out: SQLite's `length()`
-    /// and `GLOB` both stop at the first NUL, so the byte-length clause
-    /// (`length(cast(purpose AS BLOB)) = length(purpose)`) is the only
-    /// thing standing between the column and an embedded NUL.
+    // Insert directly to check that SQLite rejects the same inputs as RunPurpose.
+    // SQLite's length() and GLOB stop at a NUL in text. Comparing the byte length
+    // of the BLOB with the length of the text catches the hidden suffix.
     #[test]
     fn agent_run_purpose_check_constraint_mirrors_the_parser() {
         let log = AuditLog::open_in_memory().unwrap();
@@ -1223,11 +1148,8 @@ mod tests {
         assert!(log.agent_run_for_session(other).unwrap().is_none());
     }
 
-    /// A session, how many runs it has, and whether the log knows it at
-    /// all. `runs` deliberately reaches 3 so ties are reachable: every
-    /// run in a session below is written at the *same* `requested_at`,
-    /// which is the case `LATEST_RUN_ORDER`'s tiebreak exists for and
-    /// the one a `requested_at`-only order answers arbitrarily.
+    // Give all runs in a session the same timestamp to exercise the run ID
+    // tie-breaker.
     #[derive(Clone, Debug)]
     struct SessionPlan {
         opened: bool,
@@ -1277,15 +1199,8 @@ mod tests {
     }
 
     proptest! {
-        /// The batched lookup answers exactly what the per-session
-        /// methods answer, for any mix of sessions and any chunk size.
-        ///
-        /// Those methods are the reference implementation: they are what
-        /// `/v1/agent-vms` called before, so any disagreement is a
-        /// behaviour change to the endpoint, not merely an internal
-        /// inconsistency. Chunk sizes from 1 upward mean the multi-chunk
-        /// path is exercised on almost every case rather than only when
-        /// someone runs 257 VMs.
+        // Use single-session lookups as the reference for the VM list. Small chunk
+        // sizes exercise multiple queries even with a few VMs.
         #[test]
         fn the_batched_lookup_agrees_with_the_per_session_reference(
             plans in proptest::collection::vec(session_plan(), 0..8),
@@ -1314,9 +1229,7 @@ mod tests {
 
     }
 
-    /// A repeated id is answered once, not counted twice — the caller
-    /// hands us whatever the VM daemon listed, and `IN (?, ?)` with a
-    /// duplicate returns one row.
+    // The daemon may list the same session more than once.
     #[test]
     fn a_repeated_id_yields_one_consistent_entry() {
         let log = AuditLog::open_in_memory().unwrap();
@@ -1337,8 +1250,7 @@ mod tests {
         );
     }
 
-    /// No ids means no queries and an empty map, rather than a
-    /// syntactically invalid `IN ()`.
+    // Skip the query when the list of sessions is empty.
     #[test]
     fn an_empty_request_is_not_a_query() {
         let log = AuditLog::open_in_memory().unwrap();
