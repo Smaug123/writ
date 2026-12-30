@@ -1,90 +1,52 @@
-//! One bounded, supervised read of a host tool's stdout.
-//!
-//! Two subsystems need the same thing and must not disagree about it: the
-//! locked profile's admission evidence
-//! ([`crate::agent_vm_locked_admission`]) reads five host tools to decide
-//! whether a session may start at all, and the guest record channel
-//! ([`crate::agent_vm_guest_log`]) reads `container logs` to decide whether a
-//! started guest may be released. Both run a tool the host chose, both must
-//! stop waiting inside a deadline, and both must refuse rather than read a
-//! prefix of an output that overran its cap.
-//!
-//! The policy is [`run_bounded_probe`]'s, in one place, so a change to it
-//! reaches both. What each caller does with the result is its own: a probe
-//! that yields nothing closes admission for one, and leaves a workload
-//! unreleased for the other.
+//! Run a host command with limits on time and captured output. The host uses
+//! these checks when deciding whether it can start a locked VM and when
+//! waiting for messages from a guest.
 
 use std::time::Duration;
 
 use crate::agent_vm_lifecycle::ProcessInvocation;
 use crate::process_supervisor::{self, StderrMode, StdoutMode, SupervisedOutcome, SupervisorError};
 
-/// One probe: what to run, how much of its output to accept, how long to
-/// wait for it.
-///
-/// Inert data with no invariant between its fields, so the fields are public:
-/// this describes a command, it does not authorise one.
+/// A command to run and the limits to apply while reading its output.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BoundedProbe {
+    /// The program and arguments to run.
     pub invocation: ProcessInvocation,
+    /// Maximum number of stdout bytes to accept.
     pub byte_cap: usize,
+    /// How long the caller can wait for the result.
     pub timeout: Duration,
 }
 
-/// Why a probe produced no output.
-///
-/// Every one of these is a fact about the *run*, not about what was run: the
-/// detail behind [`ProbeRunFailure::Spawn`] (the `std::io::Error`) is logged
-/// by [`run_bounded_probe`] rather than carried here, because a caller
-/// deciding what to do next needs to know that the tool said nothing, not the
-/// errno behind it. A probe that ran and printed something unreadable is a
-/// success here; parsing is the caller's, and its failure is the caller's to
-/// describe.
+/// Why the host couldn’t collect the command’s output. A successful command
+/// can still produce text the caller can’t parse.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum ProbeRunFailure {
     /// The tool could not be started at all.
     #[error("the probe could not be started")]
     Spawn,
-    /// The tool did not exit within the probe's deadline and was killed.
+    /// The deadline expired before the host obtained a result.
     #[error("the probe did not finish within its deadline")]
     TimedOut,
-    /// The tool wrote more than the probe's byte cap and was killed.
+    /// Stdout exceeded the configured byte limit.
     #[error("the probe wrote more output than its cap allows")]
     OutputTooLarge,
     /// The tool exited non-zero, or on a signal.
     #[error("the probe exited unsuccessfully")]
     Failed,
-    /// The tool started, but the host lost the ability to supervise it — it
-    /// could not be waited on, or its process group could not be killed. The
-    /// run's outcome is unknown, which is not a fact.
+    /// The host couldn’t wait for the process or stop its process group. Its
+    /// outcome is unknown.
     #[error("the probe could not be supervised to completion")]
     Unsupervised,
 }
 
-/// Run one probe under its cap and deadline, yielding its stdout or why there
-/// is none.
+/// Run `probe` and return stdout as text, replacing invalid UTF-8 sequences.
+/// The caller parses that text. `what` describes the check in any warning
+/// written to the log.
 ///
-/// Through `process_supervisor::run_supervised`, so the probe is spawned as
-/// the leader of its own process group and the whole group is SIGKILLed when
-/// the deadline expires or the capture is rejected. Killing only the direct
-/// child would not do: the privileged admission probes are `sudo` wrapping
-/// the helper wrapping `pfctl`, and a wedged `pfctl` would outlive a `sudo`
-/// we killed on its own, holding the captured pipe open and accumulating with
-/// every refused start.
-///
-/// The one thing the group kill cannot promise is the privileged half. `sudo`
-/// puts a *root* process on the other side of the boundary — its own, since
-/// it `exec`s the command directly when no policy close hook is needed — and
-/// an unprivileged daemon's `kill(2)` on that is `EPERM`. The supervisor
-/// bounds the reap that follows such a kill rather than waiting on it, so the
-/// deadline still holds for the daemon; what it does not hold for is the root
-/// process, whose lifetime is the helper's own bounds to keep. The guarantee
-/// is therefore the weaker, stated one: the daemon stops waiting inside its
-/// deadline and reports the fact as unread — and it may leave a wedged root
-/// helper behind while doing so.
-///
-/// `what` names the caller's purpose in the warning this logs, so an operator
-/// reading the daemon's log can tell an admission probe from a log read.
+/// A timeout bounds how long the daemon waits. A privileged process started
+/// by `sudo` may still be running after that deadline. Use this for
+/// observations where an unknown outcome is safe.
 pub async fn run_bounded_probe(
     probe: &BoundedProbe,
     what: &'static str,
@@ -93,6 +55,9 @@ pub async fn run_bounded_probe(
     command
         .args(probe.invocation.args())
         .stdin(std::process::Stdio::null());
+    // Stop the process group on timeout so an ordinary descendant can’t keep
+    // a pipe open after its parent exits. The daemon may lack permission to
+    // stop a root process.
     let outcome = process_supervisor::run_supervised(
         &mut command,
         probe.timeout,

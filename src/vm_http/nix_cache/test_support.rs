@@ -1,12 +1,5 @@
-//! Shared fixtures for the `nix_cache` test modules.
-//!
-//! Hoisted here so the per-concern `*_tests` modules and the inline `spec`
-//! modules in `route`/`nar_verify` reuse one set of service constructors, NAR
-//! and narinfo builders, and signing-key helpers instead of each re-defining
-//! them. `super::*` re-exports the production items (and the `crate::nix_binary_cache`
-//! parsers the parent pulls in privately); the explicit `use`s below cover the
-//! `vm_http` test harness and the extra `crate::nix_binary_cache` value types these
-//! helpers construct.
+//! Build test caches, signed metadata and compressed Nix archives. The same
+//! fixtures drive the HTTP handlers and the archive verifier.
 
 use std::io::Write as _;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -46,10 +39,10 @@ pub(super) const TEST_RAW_NAR_BASE64: &str = concat!(
 );
 pub(super) const TEST_SIGNING_KEY_NAME: &str = "cache.example";
 
-// A dead upstream: any fallthrough to the proxy fails to connect, so a 200
-// proves the response was served entirely from the local archive.
+/// An unreachable upstream. A successful download must come from local storage.
 pub(super) const DEAD_UPSTREAM: &str = "http://127.0.0.1:9";
 
+/// Configure the Nix cache as the only service for the test guest.
 pub(super) fn services_with_nix_cache(
     nix_cache: VmHttpNixCacheService<Box<dyn SecretStore>>,
 ) -> VmHttpServices<Box<dyn SecretStore>> {
@@ -64,6 +57,7 @@ pub(super) fn services_with_nix_cache(
     }
 }
 
+/// Use a mock cache with no trusted signing keys and a 1 KiB archive limit.
 pub(super) fn nix_cache_service_for_test(
     state: &Arc<BrokerState<Box<dyn SecretStore>>>,
     server: &MockServer,
@@ -72,6 +66,7 @@ pub(super) fn nix_cache_service_for_test(
     nix_cache_service_for_test_with_limits(state, server, max_metadata_bytes, 1024)
 }
 
+/// Set separate metadata and archive limits, trusting no signing keys.
 pub(super) fn nix_cache_service_for_test_with_limits(
     state: &Arc<BrokerState<Box<dyn SecretStore>>>,
     server: &MockServer,
@@ -89,6 +84,7 @@ pub(super) fn nix_cache_service_for_test_with_limits(
     )
 }
 
+/// Trust the fixture's public key and allow archives up to 1 KiB.
 pub(super) fn signed_nix_cache_service_for_test(
     state: &Arc<BrokerState<Box<dyn SecretStore>>>,
     server: &MockServer,
@@ -97,6 +93,7 @@ pub(super) fn signed_nix_cache_service_for_test(
     signed_nix_cache_service_for_test_with_limits(state, server, max_metadata_bytes, 1024)
 }
 
+/// Trust the fixture's public key and use the specified size limits.
 pub(super) fn signed_nix_cache_service_for_test_with_limits(
     state: &Arc<BrokerState<Box<dyn SecretStore>>>,
     server: &MockServer,
@@ -115,6 +112,7 @@ pub(super) fn signed_nix_cache_service_for_test_with_limits(
     )
 }
 
+/// Trust only `trusted_key` and limit metadata to 4 KiB.
 pub(super) fn signed_nix_cache_service_for_test_with_key(
     state: &Arc<BrokerState<Box<dyn SecretStore>>>,
     server: &MockServer,
@@ -133,6 +131,7 @@ pub(super) fn signed_nix_cache_service_for_test_with_key(
     )
 }
 
+/// Look in `cache_dir` before querying the upstream cache.
 pub(super) fn nix_cache_service_with_local_cache(
     state: &Arc<BrokerState<Box<dyn SecretStore>>>,
     upstream_url: &str,
@@ -152,9 +151,8 @@ pub(super) fn nix_cache_service_with_local_cache(
     )
 }
 
-/// A local-archive service that also trusts `trusted_keys`, so the local path
-/// can admit a *signed* input-addressed narinfo (a pre-warmed devShell-closure
-/// path), not only a self-certifying content-addressed one.
+/// Allow a local entry signed by any of `trusted_keys`, such as a compiled
+/// package in a prepared development shell.
 pub(super) fn nix_cache_service_with_local_cache_and_trusted_keys(
     state: &Arc<BrokerState<Box<dyn SecretStore>>>,
     upstream_url: &str,
@@ -173,9 +171,8 @@ pub(super) fn nix_cache_service_with_local_cache_and_trusted_keys(
     )
 }
 
-/// A service serving an ordered list of local archives (pre-warm dir first,
-/// then flake-input dir) that also trusts `trusted_keys`. The vehicle for the
-/// PW2 multi-dir, local-first serving and per-dir NAR routing.
+/// Search local directories in the supplied order. Each accepted NAR must come
+/// from the directory that supplied its metadata.
 pub(super) fn nix_cache_service_with_local_cache_dirs_and_trusted_keys(
     state: &Arc<BrokerState<Box<dyn SecretStore>>>,
     upstream_url: &str,
@@ -211,6 +208,7 @@ pub(super) fn trusted_public_key_for_test(
     )
 }
 
+/// Format the hash of the uncompressed bytes as a `NarHash` value.
 pub(super) fn nar_hash_for_body(body: &[u8]) -> String {
     let digest = ring::digest::digest(&ring::digest::SHA256, body);
     let digest: [u8; 32] = digest
@@ -223,6 +221,7 @@ pub(super) fn nar_hash_for_body(body: &[u8]) -> String {
     )
 }
 
+/// Build signed metadata for a store path with no references.
 pub(super) fn signed_test_narinfo(
     key_pair: &ring::signature::Ed25519KeyPair,
     store_hash: &str,
@@ -263,6 +262,7 @@ pub(super) fn xz_nar_body_for(raw: &[u8]) -> Vec<u8> {
     encoder.finish().unwrap()
 }
 
+/// Encode the two halves of `raw` as consecutive xz streams.
 pub(super) fn multi_stream_xz_body_for(raw: &[u8]) -> Vec<u8> {
     let split = raw.len() / 2;
     let mut body = xz_nar_body_for(&raw[..split]);
@@ -289,6 +289,7 @@ pub(super) fn zstd_nar_body_with_window_log(raw: &[u8], window_log: u32) -> Vec<
     encoder.finish().unwrap()
 }
 
+/// Encode the two halves of `raw` as consecutive zstd frames.
 pub(super) fn multi_stream_zstd_body_for(raw: &[u8]) -> Vec<u8> {
     let split = raw.len() / 2;
     let mut body = zstd_nar_body_for(&raw[..split]);
@@ -296,6 +297,7 @@ pub(super) fn multi_stream_zstd_body_for(raw: &[u8]) -> Vec<u8> {
     body
 }
 
+/// Derive the expected size and hash from the uncompressed bytes.
 pub(super) fn admitted_nar_for_body(
     file: &str,
     compression: NixNarCompression,
@@ -309,6 +311,7 @@ pub(super) fn admitted_nar_for_body(
     }
 }
 
+/// Parse the signed fixture and check it against the fixture's public key.
 pub(super) fn test_signed_narinfo() -> NixNarInfo {
     let expected_hash = NixStoreHashPart::new("rzv95bakh41zrn5ji23pfc11x5vq2z4d").unwrap();
     let keys = NixTrustedPublicKeys::from_strings([TEST_NIX_CACHE_PUBLIC_KEY]).unwrap();
@@ -316,6 +319,8 @@ pub(super) fn test_signed_narinfo() -> NixNarInfo {
         .unwrap()
 }
 
+/// Let the test request the upstream NAR as if it had already fetched the signed
+/// metadata.
 pub(super) fn admit_test_nar(service: &VmHttpNixCacheService<Box<dyn SecretStore>>) {
     service
         .admit_narinfo(&test_signed_narinfo(), VmNixCacheNarSource::Upstream)
@@ -336,6 +341,8 @@ pub(super) fn nix_cache_request(
     )
 }
 
+/// Send a cache request through the authenticated dispatcher and collect the
+/// response.
 pub(super) async fn route_nix_cache_with_service(
     session: &VmHttpSession,
     method: &str,
@@ -358,14 +365,10 @@ pub(super) async fn route_nix_cache_with_service(
     .into_buffered()
 }
 
-/// Write a pre-warm-style local entry: a *signed*, **input-addressed** narinfo
-/// (no `CA` field at all — exactly what a compiled devShell-closure path is,
-/// unlike a self-certifying flake input) signed by `key_pair` under
-/// [`TEST_SIGNING_KEY_NAME`], plus the xz-compressed NAR at `nar/<file>`. The
-/// store hash is the caller's (input-addressed paths are not content-derived).
-/// Returns the narinfo and compressed-NAR bytes the served responses must
-/// match. Trust the key with `trusted_public_key_for_test(TEST_SIGNING_KEY_NAME,
-/// key_pair)`.
+/// Write a local entry like a compiled package in a prepared development shell.
+/// The caller supplies the store hash. The metadata is signed with `key_pair`
+/// under [`TEST_SIGNING_KEY_NAME`] and has no `CA` field. Return the metadata and
+/// xz-compressed bytes expected in the replies.
 pub(super) fn write_local_signed_entry(
     cache_dir: &std::path::Path,
     key_pair: &ring::signature::Ed25519KeyPair,
@@ -395,12 +398,9 @@ pub(super) fn write_local_signed_entry(
     (narinfo.into_bytes(), compressed)
 }
 
-/// Write a `nix flake archive`-style local entry: an unsigned narinfo whose
-/// `CA: fixed:r:sha256:<digest>` self-certifies against its NarHash and whose
-/// StorePath is the Nix fixed-output path derived from that content (so it
-/// passes the broker's full self-certification), plus the xz-compressed NAR
-/// at `nar/<file>`. Returns the derived store hash and the narinfo and
-/// compressed-NAR bytes the served responses must match.
+/// Write an unsigned local entry like a flake input. Derive the store hash from
+/// the NAR and store name. Return that hash, the metadata and the xz-compressed
+/// bytes expected in the replies.
 pub(super) fn write_local_ca_entry(
     cache_dir: &std::path::Path,
     store_name: &str,

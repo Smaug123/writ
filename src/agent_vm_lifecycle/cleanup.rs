@@ -1,12 +1,7 @@
-//! Session-teardown execution for the agent-VM lifecycle.
-//!
-//! Once a [`super::AgentVmSessionStopPlan`] (or a partial-start failure) says
-//! *what* to tear down, these helpers *run* it: they issue the stop
-//! invocations, poll `container`/network resources until each is provably
-//! absent (bounded retries), and fold the per-step [`super::ProcessInvocationError`]s
-//! into a single [`super::CleanupErrors`]. The plan construction lives in
-//! [`super::plan`]; the shared low-level helpers this module leans on stay at
-//! the module root and are reached via `super`.
+//! Clean up a stopped VM or a failed start. A removal command can return
+//! before the resource disappears, so check the host’s VM and network lists
+//! and retry for a bounded time. If cleanup fails, report the errors together
+//! so the caller can keep the session record for a retry.
 
 use super::*;
 
@@ -24,16 +19,10 @@ pub(super) fn fail_after_cleanup<T>(
     }
 }
 
-/// Refine the outcome→phase mapping by failure kind. Almost always the outcome
-/// alone determines cleanup, because each creating step runs only after its
-/// resource was proven absent. The one exception: a *creating command* that never
-/// spawned (`ProcessInvocationError::Run`, which is spawn-only) created nothing,
-/// so it must be demoted below its own resource. This matters when the container
-/// tool becomes unavailable between the absence probe and the create/run command
-/// (removed or made non-executable): routing cleanup through the same missing
-/// tool would otherwise fail and strand a recovery record for infrastructure that
-/// never existed. A post-spawn `WaitOutput` or a nonzero `Failed` exit may have
-/// created the resource, so those still use the outcome's phase.
+/// Skip cleanup for a resource if its creation command never started. For
+/// example, if `container run` could not start, remove the firewall and
+/// network only. Once the command has started, even an error reading its
+/// output leaves the VM’s existence uncertain.
 pub(super) fn cleanup_phase_for_failure(
     outcome: StartOutcome,
     original: &StartFailure,
@@ -58,19 +47,8 @@ pub(super) fn cleanup_phase_for_failure(
     cleanup_step_after_start_outcome(outcome)
 }
 
-/// Cleanup after a *start* failure, by phase. Each resource is removed by name;
-/// no ownership check is attempted.
-///
-/// The `writ.owner` label stamped on the network and VM is informational only
-/// (visible via `container inspect`). It deliberately does *not* gate cleanup:
-/// making failure cleanup safe against a concurrent same-name owner would require
-/// host-global coordination the per-`--state-dir` design lacks, and that only
-/// matters when a session id is *deliberately reused* across state directories
-/// (or the raw runner) — normal session ids are random v4 UUIDs that never
-/// collide. The prove-absence steps make the common conflict (the resource
-/// already exists when the start begins) fail cleanly without any teardown; the
-/// residual is the narrow window where two concurrent reused-id starts both
-/// probe absent, which we accept may fail messily. See [`AgentVmOwnerToken`].
+/// Remove the resources this attempt may have created. Cleanup uses names, so
+/// callers must follow the session ID restrictions on [`AgentVmOwnerToken`].
 fn run_cleanup_for_phase(
     plan: &AgentVmSessionPlan,
     phase: Option<CompletedStartStep>,
@@ -106,18 +84,11 @@ pub(super) fn run_stop_plan_cleanup(plan: &AgentVmSessionStopPlan) -> Result<(),
     finish_cleanup_errors(errors)
 }
 
-/// Sequence the stop-plan teardown so the host PF anchor outlives the agent VM.
-///
-/// The PF anchor is the *only* thing isolating the (untrusted) agent VM from host
-/// services: an `--internal` network blocks internet egress but not host
-/// reachability, so a live guest with no anchor can reach arbitrary host
-/// services. The firewall — and, in host placement, the shared network — is
-/// therefore removed **only once the agent VM is proven absent** from the
-/// container list. If absence cannot be proven (the VM still lists, or the
-/// presence probe itself errored), the anchor is preserved and only the
-/// VM-cleanup error is surfaced; the removal is retried by a later idempotent
-/// stop/reconcile once the VM is gone. Fail closed: never widen a possibly-live
-/// guest's reach to the host by dropping its firewall before the VM it isolates.
+/// Keep the firewall and network until the host confirms the agent VM is
+/// gone. An internal network still lets a guest reach the host, so removing
+/// the firewall while a VM might be running would expose host services. If
+/// the VM still appears or the check itself fails, return that error and let
+/// a later stop retry.
 pub(super) fn stop_plan_cleanup_errors(
     vm_cleanup: Result<(), ProcessInvocationError>,
     remove_firewall_then_network: impl FnOnce() -> Vec<ProcessInvocationError>,
@@ -168,19 +139,10 @@ fn run_vm_cleanup_until_absent(
     )
 }
 
-/// Idempotent, absence-based teardown of a vm session's broker resources, matching
-/// the agent VM/network cleanup: each resource — the broker VM, then its egress
-/// network, then the shared internal network — is removed and probed out of the
-/// container / network list, so a removal that lags after the command returns and
-/// a resource already absent on a retry both resolve to success rather than a
-/// fatal error. The shared internal network is removed last, and only when
-/// `remove_shared_network` — set by the caller once the agent VM (which also joins
-/// that network) is proven absent. While the agent VM cannot be proven gone the
-/// shared network is preserved, mirroring the agent-side fail-closed rule in
-/// [`stop_plan_cleanup_errors`]: never drop a network a possibly-live agent still
-/// sits on. The broker VM and its egress network are always removed (killing the
-/// broker VM revokes its authority source). Failures are collected. All names
-/// derive from session identity (no launch plan).
+/// Remove the broker VM and its outbound network. Set `remove_shared_network`
+/// only once the agent VM is gone, since both VMs use that network. Check for
+/// each resource after removal. An already absent resource counts as success,
+/// so a later attempt can finish an interrupted cleanup.
 pub(super) fn run_broker_vm_cleanup_until_absent(
     container_tool: &Path,
     session_id: SessionId,

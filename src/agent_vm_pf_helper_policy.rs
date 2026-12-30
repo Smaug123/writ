@@ -1,29 +1,14 @@
-//! The PF helper's policy file: the bounds the privileged helper validates
-//! every session against, read from a fixed root-owned path rather than
-//! taken from the unprivileged caller.
+//! The privileged PF helper checks each session’s network and broker ports
+//! against a policy owned by root. Only the helper chooses the policy file,
+//! so the requesting daemon cannot change its own limits.
 //!
-//! The helper runs under `sudo` for `writd`. Until protocol v2, the pools and
-//! the broker-port range it validated a session's subnet and ports against
-//! were command-line arguments, so the caller it was meant to bound was the
-//! one supplying the bounds: a compromised daemon could name any RFC1918 pool
-//! and any port range and the helper would load rules for them. The policy
-//! file closes that. It lives at [`PF_HELPER_POLICY_PATH`], and the helper
-//! refuses to run unless it is a root-owned regular file, reached without
-//! following a symlink at the final component, writable by neither group nor
-//! world, in a directory that is likewise root-owned and unwritable by others.
-//! The session facts that remain arguments (session id, subnet, ports, broker
-//! host) are validated against the file exactly as they were validated against
-//! the arguments before.
+//! Keep [`PF_HELPER_POLICY_PATH`] in sync with the pools in
+//! `agent_vm.lifecycle` and the port range in `agent_vm.vm_http`. For
+//! example, if `writd` allocates a subnet outside the policy’s pool, the
+//! helper refuses to install its rules.
 //!
-//! The file must agree with `writd`'s own `agent_vm.lifecycle` pools and
-//! `agent_vm.vm_http` port range: a subnet the daemon allocates outside the
-//! policy's pool is refused by the helper, which is the point.
-//!
-//! The admitted interface-name policy (which host interfaces the IPv6 deny may
-//! ever scope to) is *not* in this file: it stays compiled into the discovery
-//! (`bridgeN` with `vmenetN` members, see `parse_bridge_for_gateway`), because
-//! a fixed rule is stronger than a configurable one and there is no second
-//! interface shape to admit.
+//! The helper discovers interfaces independently. It accepts a `bridgeN` with
+//! `vmenetN` members. The policy file cannot change that requirement.
 
 use std::fs::File;
 use std::io::Read;
@@ -202,10 +187,10 @@ impl PfHelperPolicy {
         text
     }
 
-    /// Parse policy file contents. Whitespace and key order are free (an
-    /// operator writes this file by hand); unknown fields, another format
-    /// version, an unparseable CIDR, and any bound the core refuses (a
-    /// non-private pool, an inverted or privileged port range) are errors.
+    /// Read the policy from JSON. Keys may appear in any order. An unknown
+    /// field, unsupported version, invalid CIDR or disallowed range is an
+    /// error. For example, the broker port range must exclude privileged
+    /// ports.
     pub fn parse(path: &Path, text: &str) -> Result<Self, PfHelperPolicyError> {
         let wire: Wire =
             serde_json::from_str(text).map_err(|source| PfHelperPolicyError::Malformed {
@@ -313,23 +298,18 @@ fn has_acl(_file: &File) -> std::io::Result<bool> {
     ))
 }
 
-/// Load the policy at `path`, refusing anything but a regular file owned by
-/// `required_owner` (uid), writable by nobody else, carrying no access
-/// control list, reached without following a symlink at the final component,
-/// in a directory owned by `required_owner`, writable by nobody else, and
-/// likewise without an ACL. Production passes
-/// [`PF_HELPER_POLICY_REQUIRED_OWNER`]; tests in a temporary directory pass
-/// their own uid, which is the only reason the owner is a parameter.
-///
-/// Every check runs on an opened descriptor (`fstat`, `acl_get_fd_np`), not
-/// on the path, so the file inspected is the file read. The open is
-/// non-blocking so that a FIFO in the file's place is refused as not a
-/// regular file instead of parking the helper until someone writes to it.
+/// Read and validate the policy file. Pass
+/// [`PF_HELPER_POLICY_REQUIRED_OWNER`] in production. The file and its
+/// directory must belong to this user, without group or world write
+/// permissions or access control lists. The final path component must be a
+/// regular file and cannot be a symlink.
 pub fn load_pf_helper_policy(
     path: &Path,
     required_owner: u32,
 ) -> Result<PfHelperPolicy, PfHelperPolicyError> {
     let owned = || path.to_path_buf();
+    // Check the open file so the descriptor we inspect is the one we read. A
+    // non-blocking open lets us reject a FIFO without waiting for a writer.
     let mut file = match File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)

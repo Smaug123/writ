@@ -1,8 +1,6 @@
-//! Example/edge-case tests for NAR length validation and xz/zstd verification:
-//! a missing/oversized declared length, a decoded body shorter than the signed
-//! size, legitimately concatenated streams, and a zstd frame whose advertised
-//! window exceeds the decoder's ceiling. The all-inputs round-trip spec lives
-//! inline in `nar_verify.rs`.
+//! Check the download length and decoded size independently. Test valid
+//! concatenated xz and zstd streams as well as a zstd frame that requests too
+//! much decoder memory.
 
 use super::nar_verify::{
     VmHttpNixCacheNarLengthError, VmHttpNixCacheNarVerifyError, ZSTD_DECODER_WINDOW_LOG_MAX,

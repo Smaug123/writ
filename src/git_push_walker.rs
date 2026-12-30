@@ -1,76 +1,18 @@
-//! Per-commit GitHub upload walker for staged push replay.
+//! Find new commits in a guest’s Git bundle and recreate them on GitHub.
 //!
-//! After the approve path (`git_push_approve`) stands up the staging repo and
-//! unbundles the objects, the staging repo holds
-//! every git object the bundle declared, with the bundle's commits
-//! reachable from the bundle's new tip. This module walks a
-//! caller-supplied list of those commits in topological order and
-//! uploads each one's blobs, trees, and the commit object itself to
-//! GitHub via the Git Database REST API, returning the App-side SHA the
-//! published branch will point at.
+//! Start with [`plan_fast_forward_via_rev_list`]. For example, suppose the branch
+//! points at commit A and a bundle adds B followed by C. The plan lists B, then
+//! C. The [`ShaMap`] already knows A because both repositories use the same ID
+//! for it.
 //!
-//! The walker is parameterised over a [`GitObjectSource`] so its core
-//! orchestration can be exercised against an in-memory fixture without
-//! shelling out to git; the production source is
-//! [`crate::git_push_objects_cat_file::CatFileObjectSource`].
+//! [`replay_commits`] reads the bundle’s objects from a [`GitObjectSource`]. It
+//! uploads the files and trees, then recreates B with the requested trailers and
+//! signature. Those changes can give B a different ID. When recreating C, the
+//! walker uses the new ID of B as its parent.
 //!
-//! [`plan_fast_forward_via_rev_list`] handles topology discovery. It
-//! shells out to `git rev-list --topo-order --reverse --boundary
-//! ^<expected_remote_head> <bundle_tip>` against the staging repo and
-//! parses the output into the new-commits list and the boundary-commit
-//! seed. The `^<expected_remote_head>` exclusion is what makes this
-//! correct where a parent-pointer DFS inside the walker was not:
-//!
-//! * The bundle's tip forks from an older upstream commit. The
-//!   merge-base is excluded with everything reachable from it, so the
-//!   walker only emits the genuinely new commits.
-//! * The bundle's tip is a merge whose parents have different ages
-//!   upstream. Each ancestor reachable from `expected_remote_head` is
-//!   excluded regardless of which merge parent leads there, so no
-//!   already-published commit gets re-uploaded.
-//!
-//! Pre-conditions: the staging repo must already contain
-//! `expected_remote_head` reachable as a commit object (the orchestrator
-//! fetches it before calling the planner) plus the full bundle history
-//! the agent shipped. That fetch must retrieve full ancestry, not a
-//! shallow `--depth=1` clone: rev-list treats shallow boundaries as
-//! roots, which would silently truncate the merge-base computation and
-//! surface a wrong verdict. The planner runs
-//! `rev-parse --is-shallow-repository` first and refuses a shallow repo
-//! via [`FastForwardPlanError::ShallowStagingRepo`].
-//!
-//! Signing (the detached SSH signature that drives GitHub's Verified
-//! badge) is produced inline when [`replay_commits`] is called with
-//! `signing_key: Some(...)`. The walker builds a
-//! [`crate::git_commit_sign::CommitSigningInput`] from the same fields
-//! it sends in [`crate::github_git_db::CommitRequest`] — same tree,
-//! same parents, same author, same committer, same rendered message —
-//! and the resulting [`crate::core::SshSignature`] goes in the
-//! request's `signature` field. Because GitHub re-canonicalises the
-//! wire fields into the same byte form
-//! [`crate::git_commit_sign::canonical_commit_bytes`] produces, the
-//! signature verifies against the commit GitHub assembles and the
-//! published commit's `verification.verified` flag is true.
-//!
-//! That last step is *checked*, not assumed:
-//! [`crate::github_git_db::GitDataClient::create_commit`] reads
-//! GitHub's `verification` verdict back off the create response and
-//! refuses to return a SHA it declined to verify, so a walk that
-//! completes has published only Verified commits and a walk that hits
-//! an unverified one fails before its caller can move the branch ref.
-//!
-//! Callers that do not want signed commits (test fixtures) pass `None`
-//! and the request goes out with `signature: None`.
-//!
-//! ## Topological pre-condition
-//!
-//! `replay_commits` takes its commit list in parents-before-children
-//! order. Any parent that is *not* in the list must already be present
-//! in the seed [`ShaMap`] (typically the upstream tip on a fast-forward,
-//! whose App-side SHA equals its bundle-side SHA). Encountering a
-//! parent that satisfies neither condition is reported as
-//! [`ReplayError::UnmappedParent`] rather than silently producing a
-//! commit with no parent.
+//! Replay returns the new tip and the ID mappings. The caller still needs to
+//! update the branch. A signing or verification failure stops the replay before
+//! that update.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -89,78 +31,69 @@ use crate::github_git_db::{
 use crate::signing::WritSigningKey;
 use crate::vm_git::{GitObjectId, GitObjectIdError};
 
-/// Stdout byte cap for the `git rev-list --boundary` walk over a staged,
-/// guest-controlled bundle.
-///
-/// The output is one object id per line (~41 bytes for SHA-1, ~66 with the
-/// SHA-256 and boundary `-` prefix), and [`parse_rev_list_boundary_output`]
-/// allocates one [`GitObjectId`] per line, so the memory a walk consumes is
-/// proportional to this bound. 16 MiB admits on the order of a quarter-million
-/// commits — orders of magnitude more than any legitimate push replay, each of
-/// whose commits is uploaded to GitHub one REST call at a time — while capping
-/// the broker's stdout buffer plus parsed vectors at a few tens of MiB. A
-/// bundle that packs enough commits to exceed it is refused
-/// ([`FastForwardPlanError::RevListOutputTooLarge`]) rather than allowed to
-/// drive broker memory unbounded.
+/// Maximum output the broker accepts from `git rev-list --boundary`. The guest
+/// controls the history, so reject an oversized listing before trying to use a
+/// partial list of parents.
 pub(crate) const REV_LIST_STDOUT_BYTE_CAP: usize = 16 * 1024 * 1024;
 
-/// One commit, as the walker needs to see it after parsing out of the
-/// staging repository's object database.
-///
-/// Parents are listed in the order Git stores them on the commit
-/// object — left-first for ordinary commits, first-parent first for
-/// merges. The walker preserves that order on the wire.
+/// A commit as read from the staging repository, before replay changes its ID.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StagingCommit {
+    /// Root tree of the committed files.
     pub tree: GitObjectId,
+    /// Parent commits in Git’s original order. The first parent of a merge stays
+    /// first during replay.
     pub parents: Vec<GitObjectId>,
+    /// Author recorded in the bundle.
     pub author: CommitIdentity,
+    /// Committer recorded in the bundle.
     pub committer: CommitIdentity,
+    /// Original message before adding any replay trailers.
     pub message: String,
 }
 
-/// One tree, as the walker needs to see it after parsing out of the
-/// staging repository's object database.
+/// A directory in the staged Git tree.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StagingTree {
+    /// Files and subdirectories in Git tree order.
     pub entries: Vec<StagingTreeEntry>,
 }
 
-/// One row in a [`StagingTree`].
-///
-/// `kind` jointly fixes the file mode and the object type (blob vs.
-/// subtree vs. submodule); see [`TreeEntryKind`].
+/// One entry in a [`StagingTree`]. Its kind determines both the file mode and the
+/// Git object type.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StagingTreeEntry {
+    /// Name within the containing directory.
     pub path: String,
+    /// How Git represents this entry, including executable and symlink modes.
     pub kind: TreeEntryKind,
+    /// ID of the object named by this entry.
     pub sha: GitObjectId,
 }
 
-/// Read-only access to commits, trees, and blobs in the staging
-/// repository, addressed by bundle SHA.
-///
-/// The walker reads every object by SHA — it never traverses refs or
-/// HEAD. That keeps tests trivial (an in-memory `HashMap` is enough)
-/// and the production implementation (`git cat-file --batch`) is just
-/// another implementation of the same trait.
+/// Read objects by their IDs in the staging repository. The walker uses this
+/// interface for both local Git and in-memory test repositories.
 pub trait GitObjectSource {
+    /// Read a commit and preserve its parent order.
     fn read_commit(
         &self,
         sha: &GitObjectId,
     ) -> impl Future<Output = Result<StagingCommit, GitObjectSourceError>>;
 
+    /// Read one directory’s entries.
     fn read_tree(
         &self,
         sha: &GitObjectId,
     ) -> impl Future<Output = Result<StagingTree, GitObjectSourceError>>;
 
+    /// Read the exact bytes of a file or symlink target.
     fn read_blob(
         &self,
         sha: &GitObjectId,
     ) -> impl Future<Output = Result<Vec<u8>, GitObjectSourceError>>;
 }
 
+/// Why an object could not be read from the staging repository.
 #[derive(Debug, thiserror::Error)]
 pub enum GitObjectSourceError {
     #[error("object {sha} not found in staging repo")]
@@ -192,19 +125,9 @@ pub enum GitObjectSourceError {
     },
 }
 
-/// Bundle SHA → App SHA mapping built up during replay.
-///
-/// Three sub-maps, one per object type, because the wire object the
-/// walker plugs the SHA into is type-specific: a remapped blob SHA
-/// goes into a tree's `blob` entry, a remapped tree SHA goes into a
-/// tree's `tree` entry or a commit's root, and a remapped commit SHA
-/// goes into a commit's `parents` list.
-///
-/// The commit sub-map is also the seed slot. On a fast-forward
-/// replay, the caller pre-inserts the upstream tip's commit SHA as
-/// mapping to itself, so when a bundle commit names that SHA as its
-/// parent the walker finds an App-side mapping without needing to
-/// upload it.
+/// Look up the GitHub object ID for each original bundle ID. Replaying a commit
+/// can change its ID, so subsequent commits need this mapping when naming their
+/// parents.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ShaMap {
     blobs: HashMap<GitObjectId, GitObjectId>,
@@ -213,13 +136,13 @@ pub struct ShaMap {
 }
 
 impl ShaMap {
+    /// Start with no known objects.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Seed a commit SHA that already exists on the App side under
-    /// the same SHA — typically the upstream tip on a fast-forward
-    /// replay, whose objects are unchanged between bundle and remote.
+    /// Record a commit already on GitHub with the same ID. For example,
+    /// initialise the map with the expected branch tip.
     pub fn seed_commit_identity(&mut self, sha: GitObjectId) {
         self.commits.insert(sha.clone(), sha);
     }
@@ -241,19 +164,23 @@ impl ShaMap {
         self.commits.get(bundle)
     }
 
+    /// Number of known commits, including those already on GitHub before replay.
     pub fn commit_count(&self) -> usize {
         self.commits.len()
     }
 
+    /// Number of blobs with a known GitHub ID.
     pub fn blob_count(&self) -> usize {
         self.blobs.len()
     }
 
+    /// Number of trees with a known GitHub ID.
     pub fn tree_count(&self) -> usize {
         self.trees.len()
     }
 }
 
+/// Why a commit could not be recreated on GitHub.
 #[derive(Debug, thiserror::Error)]
 pub enum ReplayError {
     #[error("read from staging repo failed: {0}")]
@@ -268,18 +195,7 @@ pub enum ReplayError {
         bundle_sha: GitObjectId,
         parent_sha: GitObjectId,
     },
-    /// Signing the canonical bytes of a commit that the walker
-    /// already built failed. Surfaces only when `replay_commits` was
-    /// called with `signing_key: Some(...)`. `bundle_sha` is the
-    /// staging-repo SHA of the commit whose signature failed so the
-    /// caller can correlate the failure with the agent's bundle.
-    ///
-    /// All three [`CommitSignError`] variants indicate bugs (a
-    /// [`CommitIdentity`] that bypassed validation, an `ssh-key`
-    /// crate failure, or an SSHSIG armorer that produced output the
-    /// wire-validation regex rejects) — none should occur with input
-    /// the walker itself constructs. The variant exists so the
-    /// failure surfaces with context rather than panicking.
+    /// Signing failed for the staged commit identified by `bundle_sha`.
     #[error("signing replayed commit {bundle_sha} failed: {source}")]
     Sign {
         bundle_sha: GitObjectId,
@@ -288,31 +204,16 @@ pub enum ReplayError {
     },
 }
 
-/// Walk a topo-sorted list of bundle commit SHAs and upload each
-/// commit's full object closure to GitHub.
+/// Recreate a nonempty sequence of commits on GitHub. Supply the commits
+/// reachable from the bundle tip in parent-first order. Each parent must occur
+/// earlier in the list or already have an entry in `seed`.
 ///
-/// Returns the App-side SHA of the *last* commit in `commits`, which
-/// is the SHA the replay caller will publish under
-/// `refs/heads/<branch>`. The returned [`ShaMap`] reflects every
-/// blob, tree, and commit the walk created or seeded, so callers
-/// that want to record replay accounting (e.g. how many commits were
-/// uploaded versus reused) have the data without rebuilding it.
+/// Append the supplied trailers to each message. With a signing key, sign each
+/// new commit and require GitHub to confirm verification. Without a key, upload
+/// unsigned commits.
 ///
-/// Pre-conditions:
-///
-/// * `commits` is non-empty.
-/// * `commits` is topologically sorted — every commit's parents
-///   appear either earlier in `commits` or as a key in `seed`.
-/// * Each commit in `commits` is reachable from the bundle tip in the
-///   staging repo (so `source.read_commit` will find it).
-///
-/// `signing_key` controls whether each replayed commit is published
-/// with a detached SSH signature in its `signature` field. `Some(key)`
-/// signs every commit in the chain (so GitHub publishes them with
-/// `verification.verified == true`); `None` sends each commit
-/// unsigned, the original behaviour. The same key is reused for every
-/// commit in the walk — signing different commits with different keys
-/// in a single walk is not supported.
+/// Return the GitHub ID of the last commit and the complete object map. The
+/// caller decides when to update the branch.
 pub async fn replay_commits<S: GitObjectSource>(
     client: &GitDataClient,
     repo: &RepoRef,
@@ -344,17 +245,8 @@ pub async fn replay_commits<S: GitObjectSource>(
     Ok((final_sha, map))
 }
 
-/// Upload one commit and its required object closure. Idempotent
-/// per-object: if a blob, tree, or commit's App-side SHA is already
-/// in `map`, no upload is performed.
-///
-/// When `signing_key` is `Some`, the canonical bytes of the
-/// already-built `CommitRequest` are signed and the resulting
-/// `SshSignature` is attached to the same request. The
-/// [`CommitSigningInput`] is built from the exact same fields the
-/// request carries (root App-side tree, App-side parents in order,
-/// author, committer, and the trailer-rendered message), so the
-/// signature matches the commit GitHub reassembles from the wire.
+/// Upload one commit with its files and trees. Reuse known objects and require an
+/// existing mapping for each parent.
 async fn replay_one_commit<S: GitObjectSource>(
     client: &GitDataClient,
     repo: &RepoRef,
@@ -418,17 +310,8 @@ async fn replay_one_commit<S: GitObjectSource>(
     Ok(new_sha)
 }
 
-/// Upload every blob and subtree reachable from `root` (in
-/// post-order) and the root tree itself, inserting App-side SHAs
-/// into `map`. Subsequent calls naming an already-uploaded subtree
-/// short-circuit on the `map` lookup.
-///
-/// Iterative DFS rather than recursion: each tree gets two stack
-/// entries, one `Enter` that reads its children and pushes them,
-/// and one `Exit` that uploads it after its children have been
-/// processed. This keeps the future type concrete and bounded — no
-/// `Box::pin` boxing per recursion level, no risk of stack overflow
-/// on pathological tree depth.
+/// Upload the tree at `root`, including all nested trees and blobs. Visit
+/// children first so each parent can use the GitHub IDs of its entries.
 async fn upload_tree_closure<S: GitObjectSource>(
     client: &GitDataClient,
     repo: &RepoRef,
@@ -522,42 +405,22 @@ async fn ensure_blob_uploaded<S: GitObjectSource>(
     Ok(new_sha)
 }
 
-/// Result of [`plan_fast_forward_via_rev_list`].
-///
-/// Two shapes, distinguished by whether the bundle introduces any
-/// commits the App side doesn't already have:
-///
-/// * [`Replay`](FastForwardPlan::Replay) — the bundle contains
-///   genuinely new commits between `expected_remote_head` and
-///   `bundle_tip`. The orchestrator must run them through
-///   [`replay_commits`] and then `update_ref` the App-side branch.
-/// * [`AlreadyAtExpected`](FastForwardPlan::AlreadyAtExpected) — the
-///   bundle's tip equals `expected_remote_head`. A push of an
-///   unchanged ref is a no-op for replay; the orchestrator can skip
-///   both the walker and the ref-update entirely.
-///
-/// Encoding the two shapes as an enum makes the noop case unmissable
-/// for the caller; a struct with an `Option<commits>` would let the
-/// orchestrator silently forget the ref update when commits were absent.
+/// What is needed to advance a branch to the bundle’s tip.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FastForwardPlan {
-    /// The bundle introduces new commits. `commits` is topologically
-    /// sorted (parents before children), suitable as the `commits`
-    /// argument to [`replay_commits`]. `seed` is pre-populated with
-    /// the boundary commits' identity mappings — for a strict
-    /// fast-forward the boundary is `expected_remote_head` itself
-    /// (plus any older ancestors that appear as a parent slot of a
-    /// merge commit on the new side).
+    /// Recreate these commits in order. The seed map contains their
+    /// already-published parents, including the expected remote tip and any older
+    /// ancestors named by merges.
     Replay {
         commits: Vec<GitObjectId>,
         seed: ShaMap,
     },
-    /// `bundle_tip` equals `expected_remote_head` — a noop push of an
-    /// unchanged ref. The orchestrator only needs to record the audit
-    /// outcome; nothing has to land on GitHub.
+    /// The proposed tip is the expected remote tip. Verify the branch still
+    /// points there before recording approval.
     AlreadyAtExpected { tip: GitObjectId },
 }
 
+/// Why Git could not establish a fast-forward from the expected remote tip.
 #[derive(Debug, thiserror::Error)]
 pub enum FastForwardPlanError {
     /// The `git rev-list` subprocess itself failed (unknown SHA,
@@ -569,31 +432,9 @@ pub enum FastForwardPlanError {
          {line:?} ({reason})"
     )]
     InvalidRevListOutput { line: String, reason: String },
-    /// The bundle is not a fast-forward of `expected_remote_head`:
-    /// `expected_remote_head` is not an ancestor of `bundle_tip`.
-    ///
-    /// Three shapes collapse to this variant:
-    ///
-    /// * Orphan / disjoint: `rev-list --boundary
-    ///   ^expected_remote_head bundle_tip` emits interesting commits
-    ///   but no boundary at all — the two histories share no commits.
-    /// * Fork from older ancestor: `rev-list` emits interesting commits
-    ///   plus a boundary, but the boundary is an ancestor older than
-    ///   `expected_remote_head` (e.g. `c0 → expected` on one side,
-    ///   `c0 → bundle_tip` on the other). Detected by checking that
-    ///   `expected_remote_head` itself appears among the boundaries.
-    /// * Rewind: `bundle_tip` is a strict ancestor of
-    ///   `expected_remote_head`. `rev-list ^expected bundle_tip`
-    ///   emits nothing because `bundle_tip` is reachable from
-    ///   `expected_remote_head`. Distinguished from the noop case
-    ///   (`AlreadyAtExpected`) by SHA inequality.
-    ///
-    /// Either the agent force-pushed, or the bundle was constructed
-    /// against a different baseline than the `expected_remote_head`
-    /// the staged receipt declares. Refusing here keeps the broker
-    /// from publishing a chain that doesn't descend from the branch
-    /// tip the agent claimed to be advancing — which is the broker's
-    /// correctness contract for fast-forward promotion.
+    /// The bundle would rewind the remote branch or replace some of its history.
+    /// For example, both tips might descend from A while neither descends from
+    /// the other.
     #[error(
         "bundle history is not a fast-forward of expected_remote_head {expected_remote_head}: \
          {expected_remote_head} is not an ancestor of {bundle_tip}"
@@ -602,15 +443,8 @@ pub enum FastForwardPlanError {
         expected_remote_head: String,
         bundle_tip: String,
     },
-    /// The staging repo is shallow (it has a `.git/shallow` file).
-    ///
-    /// `rev-list` cannot traverse past a shallow boundary: Git treats
-    /// the shallow commit as a root, so any older ancestor is
-    /// invisible and the planner would falsely report the wrong
-    /// outcome (probably `DivergedHistory`) if the bundle's fork point
-    /// is older than the shallow depth. The orchestrator must fetch
-    /// `expected_remote_head` with full ancestry (no `--depth`) before
-    /// calling; the planner deliberately has no remote to recover with.
+    /// Git stops traversing history at shallow commits. Fetch the complete
+    /// ancestry of the expected remote tip before trying again.
     #[error(
         "staging repo at {staging_repo} is shallow: `git rev-list --boundary` cannot \
          traverse past the shallow boundary so we cannot tell which bundle commits are \
@@ -632,41 +466,16 @@ pub enum FastForwardPlanError {
     RevListOutputTooLarge { cap: usize },
 }
 
-/// Plan the per-commit walk for a fast-forward push by shelling out
-/// `git rev-list --topo-order --reverse --boundary
-/// ^<expected_remote_head> <bundle_tip>` against the staging repo.
+/// Plan how to replay a bundle that descends from `expected_remote_head`. Supply
+/// a bare staging repository containing both commits and their full history, and
+/// the path to the host’s Git executable.
 ///
-/// A fast-forward push requires that `expected_remote_head` is an
-/// ancestor of `bundle_tip`; the planner verifies that explicitly
-/// rather than inferring it from rev-list output shape:
+/// If the tips match, return [`FastForwardPlan::AlreadyAtExpected`]. A rewind, a
+/// fork from an older ancestor or an unrelated history returns
+/// [`FastForwardPlanError::DivergedHistory`].
 ///
-/// * `bundle_tip == expected_remote_head` → noop, surfaces as
-///   [`FastForwardPlan::AlreadyAtExpected`]. Detected before
-///   inspecting boundary output: the empty rev-list output also
-///   occurs on a rewind (bundle_tip is a strict ancestor of
-///   expected_remote_head), so SHA equality is the only reliable
-///   noop signal.
-/// * `rev-list` emits non-empty `commits` and lists
-///   `expected_remote_head` itself among the boundaries → normal
-///   replay. The boundary commits seed the `ShaMap` as identity
-///   maps so the walker recognises them as already-published
-///   parents.
-/// * Anything else (empty `commits` with unequal SHAs; non-empty
-///   `commits` without `expected_remote_head` among the boundaries)
-///   → [`FastForwardPlanError::DivergedHistory`]. This covers
-///   rewinds, orphan histories, and forks from an older common
-///   ancestor.
-///
-/// Pre-conditions: `staging_repo` is a bare repository the broker
-/// controls and contains both `bundle_tip` (from unbundling) and
-/// `expected_remote_head` (fetched by the orchestrator with full
-/// ancestry); the repo must not be shallow. `git_program` is the
-/// resolved path to the host's `git` binary.
-///
-/// `stdout_byte_cap` bounds the `rev-list --boundary` output the broker will
-/// buffer and parse (one object per line); output past the cap is refused
-/// with [`FastForwardPlanError::RevListOutputTooLarge`] so a guest-controlled
-/// bundle cannot drive broker memory unbounded. Pass `REV_LIST_STDOUT_BYTE_CAP`.
+/// Each Git command has its own `step_timeout`. The listing of commits must fit
+/// in `stdout_byte_cap` bytes or the planner rejects it.
 pub async fn plan_fast_forward_via_rev_list(
     bundle_tip: &GitObjectId,
     expected_remote_head: &GitObjectId,
@@ -717,11 +526,9 @@ pub async fn plan_fast_forward_via_rev_list(
     };
 
     if commits.is_empty() {
-        // `rev-list ^expected_remote_head bundle_tip` with no output
-        // means `bundle_tip` is reachable from `expected_remote_head`.
-        // Two cases collapse onto this: bundle_tip == expected
-        // (noop, accept) and bundle_tip is a strict ancestor (rewind,
-        // reject). SHA equality is the only reliable discriminator.
+        // Excluding all commits reachable from the expected tip produces an empty
+        // list for both an unchanged tip and a rewind. Compare the IDs to
+        // distinguish them.
         if bundle_tip == expected_remote_head {
             return Ok(FastForwardPlan::AlreadyAtExpected {
                 tip: bundle_tip.clone(),
@@ -816,15 +623,8 @@ fn build_rev_list_boundary_invocation(
     )
 }
 
-/// Parse one `rev-list --boundary` stdout into two SHA buckets:
-/// interesting commits (no prefix, in emission order) and boundary
-/// commits (lines prefixed with `-`).
-///
-/// Each non-empty line is exactly one SHA (optionally with a `-`
-/// prefix). Anything else — a malformed SHA, a non-ASCII byte — is
-/// surfaced as [`FastForwardPlanError::InvalidRevListOutput`]
-/// rather than silently dropped, so a future Git change that adds
-/// noise to this output cannot regress to producing a wrong walk.
+/// Separate the new commits from the boundary commits that Git marks with a
+/// leading hyphen. Preserve the order of new commits.
 fn parse_rev_list_boundary_output(
     stdout: &[u8],
 ) -> Result<(Vec<GitObjectId>, Vec<GitObjectId>), FastForwardPlanError> {
@@ -861,24 +661,8 @@ fn parse_rev_list_boundary_output(
     Ok((commits, boundaries))
 }
 
-/// Render the replayed commit message: the original body plus
-/// trailers expanded from the supplied [`TrailerSource`] slice.
-///
-/// Two cases distinguished by inspecting the existing message's
-/// final paragraph:
-///
-/// * If the last paragraph already looks like a trailer block (each
-///   line matches `^[A-Za-z][A-Za-z0-9-]*: `), the new trailers are
-///   appended to it without an extra blank line, so the result has a
-///   single trailer block at the end of the message.
-/// * Otherwise, a blank line is inserted and the new trailers form
-///   their own block.
-///
-/// The first case is what `git interpret-trailers --where end` does
-/// for `Co-authored-by:` and friends; matching its semantics lets
-/// `git interpret-trailers --parse` see *all* trailers on the
-/// replayed commit, including those that were already on the bundle
-/// commit.
+/// Append trailers to the message. Extend an existing trailer paragraph when
+/// possible. Otherwise separate the new block from the message with a blank line.
 fn render_message(
     original: &str,
     trailers: &[TrailerSource],
@@ -931,25 +715,9 @@ fn render_trailer_line(source: &TrailerSource, bundle_commit_sha: &GitObjectId) 
     }
 }
 
-/// Does this message end with a paragraph whose every line is a
-/// well-formed trailer, *separated from earlier content by a blank
-/// line*?
-///
-/// The blank-line separation matters: `git interpret-trailers` only
-/// recognises a trailer block when it is the final paragraph of a
-/// message that has more than one paragraph. A single-paragraph
-/// message — even one whose subject line happens to match trailer
-/// syntax (`Fix: bug`, conventional-commits subjects like
-/// `feat: …`) — is treated as the subject only, with no trailer
-/// block. If we joined the appended trailer to that subject with a
-/// single newline we would produce `Fix: bug\nReplay-from: …` and
-/// `git interpret-trailers --parse` would silently drop the
-/// provenance trailer, defeating the replay traceability contract.
-///
-/// We use stricter "every line must match" matching rather than git's
-/// 75% heuristic so that a near-trailer block (one prose line
-/// followed by trailers) is treated as prose and gets its own
-/// blank-line-separated trailer block on output.
+/// Does every line of a separate final paragraph look like a trailer? For
+/// example, `Fix: typo` alone is a subject. Adding trailers directly below that
+/// line would make Git skip them when parsing the message.
 fn ends_with_trailer_block(message: &str) -> bool {
     let trimmed = message.trim_end_matches('\n');
     let Some((_, last_paragraph)) = trimmed.rsplit_once("\n\n") else {

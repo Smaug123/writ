@@ -1,5 +1,5 @@
-//! Example-based tests for the per-commit upload walker
-//! (`replay_commits`) and its `ShaMap` accounting.
+//! Check which objects replay uploads and how it maps local object IDs to the IDs
+//! GitHub returns.
 
 use super::test_fixture::InMemoryGitObjectSource;
 use super::test_support::*;
@@ -90,13 +90,9 @@ async fn replay_uploads_single_initial_commit_with_empty_tree() {
     assert_eq!(map.blob_count(), 0);
 }
 
-/// Three commits in a chain: c0 -> c1 -> c2. Each modifies a
-/// single file. Verifies that:
-///   * the seed commit is not re-uploaded (c0's parent equals
-///     the seed),
-///   * each commit's parent in the wire body is the *App-side*
-///     SHA of the previous commit,
-///   * the blob and tree maps grow once per new object.
+/// Replay three commits that each change one file. The first should reuse the
+/// existing parent. Each later commit must name the GitHub ID of the preceding
+/// commit. Check that each new blob and tree adds one mapping.
 #[tokio::test]
 async fn replay_walks_linear_chain_and_remaps_parents() {
     let server = MockServer::start().await;

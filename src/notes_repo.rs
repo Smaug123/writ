@@ -1,94 +1,25 @@
-//! Bare-repo helpers shared by writ and bailiff for note storage.
+//! Store and retrieve Git notes in a bare repository owned by one service.
 //!
-//! Each daemon owns its own host-side bare repo: writ persists every
-//! signed run as a Git note
-//! in its repo, bailiff curates plan-shaped views in its repo, and
-//! bailiff fetches writ's notes refs as a Git remote rather than
-//! writing into a shared repo. This module is the thin wrapper both
-//! daemons use to open their repo, validate it matches the shape they
-//! expect, and attach note bodies to per-run seed OIDs under
-//! caller-supplied notes refs.
+//! Writ attaches a signed record to each agent run. Bailiff fetches those notes
+//! into its own repository and adds notes for its plans. A note is addressed by
+//! its ref and a target object ID. For example, a writer can use the run ID as
+//! the seed for that target. A reader with the same seed can then call
+//! [`NotesRepo::read_note_at_seed`] without maintaining a separate index.
 //!
-//! ## Threat model
+//! The repository preserves the note bytes exactly. Callers verify signatures.
+//! Use [`NotesRepo::open`] to check an existing repository or
+//! [`NotesRepo::init_or_open`] to create one on first use. These checks catch
+//! mistakes and damaged repositories. The host filesystem and repository owner
+//! must be trusted.
 //!
-//! Each daemon *owns* the bare repo it writes into and is the sole
-//! writer (via this module). The validation below defends against
-//! operator error and on-disk corruption, not against an attacker who
-//! can write to the daemon's filesystem: a host that can mutate the
-//! repo can also forge the signing key, so adversarial-config
-//! rejections buy nothing on top. The minimum check surface is:
+//! Within a process, all handles for the same canonical path serialise writes,
+//! fetches and compaction. Reads run without that lock. Arrange for a single
+//! writer across processes, since concurrent `git notes add` commands can lose
+//! updates.
 //!
-//! * `HEAD` present (a directory with no HEAD is not a Git repo).
-//! * `core.bare = true` via `git config --bool --get`, which uses
-//!   Git's own parser and gives us last-wins handling for free.
-//! * `objects/` and `refs/` exist as directories (so the bare layout
-//!   is at least plausibly intact).
-//! * `commondir` is absent at the top level (a worktree of a different
-//!   repo would have this file and is not what a `NotesRepo` is meant
-//!   to write into).
-//! * `extensions.objectformat` is unset or `sha1`. Wire-level
-//!   `GitObjectId` is 40-hex, so a SHA-256 repo would surface as a
-//!   parse failure later — rejecting at open time turns that into an
-//!   actionable boot error.
-//!
-//! Concurrency: every `write_note` call takes a process-wide mutex
-//! keyed on the canonical repo path. `git notes add` is not safe under
-//! concurrent invocation on the same ref — colliding writes silently
-//! lose notes — and serialising at the only writer keeps that
-//! property load-bearing instead of relying on operator discipline.
-//! `fetch_from_remote` and `compact_if_needed` take the same lock: any
-//! mutation of the repo goes through it, with no exceptions for the
-//! ones that only rearrange objects.
-//!
-//! ## Compaction
-//!
-//! Writ suppresses git's background auto-maintenance in the repos it
-//! owns (`writ_core::git_env`), which means nothing packs them unless
-//! writ asks. `compact_if_needed` is where it asks; see its docstring
-//! for what holds still while a repack runs and why it is inline
-//! rather than backgrounded.
-//!
-//! Host-config isolation: every child `git` runs under `env_clear`
-//! plus the shared hardened recipe (`writ_core::git_env`, applied via
-//! `apply_clean_git_config` — see there for what each variable denies
-//! and why the list is not repeated here). So neither an inherited
-//! `GIT_DIR` / `GIT_DEFAULT_HASH` nor a host-wide
-//! `safe.bareRepository` / `init.defaultObjectFormat` setting can
-//! subvert the owning daemon's repo.
-//! We then point git at the repo via `--git-dir=<canonical_path>`
-//! instead of bare-repo discovery, which a hardened host can
-//! disable. See the `prepare_git_command` helper.
-//!
-//! The set of env vars to inherit (just `PATH` today) is captured at
-//! construct time as an `InheritedEnv` value rather than read
-//! implicitly inside command builders. Production code uses
-//! `InheritedEnv::from_process`; tests can pass synthetic values and
-//! inspect the resulting `Command` without mutating real process env.
-//!
-//! ## Resource bounds
-//!
-//! Every child `git` runs under `crate::process_supervisor`, so each
-//! invocation carries a wall-clock deadline (`NOTES_GIT_TIMEOUT`), a
-//! stdout cap (`NOTES_GIT_STDOUT_CAP`), a tail-capped stderr, and a
-//! process-group SIGKILL on the way out.
-//!
-//! Bailiff drives these calls as workflow steps, so a `git` that wedges
-//! (a fetch source on a stalled filesystem, a stuck `index.lock`) would
-//! hang a workflow forever with no diagnosis, and a `for-each-ref` over
-//! a corrupted ref namespace could buffer without bound. The spawn
-//! retry comes from `crate::process_spawn` and the supervision from
-//! `process_supervisor`, so neither can drift from the other callers.
-//!
-//! ## Replaying a killed invocation
-//!
-//! macOS occasionally discards a freshly spawned child (see `FLAKE.md`), and
-//! `process_supervisor` reports the signature of that event. It is only a
-//! signature: the probe behind it cannot distinguish a child that never started
-//! from one that ran, took effect, and was killed unreaped. So every invocation
-//! here passes an explicit `OnBornDead`, and each `Retry` is justified where it is
-//! written by a property of that argv — content-addressed, convergent, or refused
-//! outright on a second run. Adding a mutating invocation means making that
-//! judgement, because the argument is never "this child did nothing".
+//! Git runs with a time limit and bounded output. Background maintenance is
+//! disabled. Call [`NotesRepo::compact_if_needed`] after a successful write to
+//! keep the repository packed.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -102,55 +33,20 @@ use crate::core::{NotesRef, NotesRefError};
 use crate::process_supervisor::{self, StderrMode, StdoutMode, SupervisedOutcome, SupervisorError};
 use crate::vm_git::{GitObjectId, GitObjectIdError};
 
-/// Wall-clock bound on any single `git` invocation this module makes.
-///
-/// Every command here is local: a `notes add`, a `hash-object`, a
-/// `for-each-ref`, or a `fetch` from a filesystem path. None has any business
-/// taking minutes, but "local" is not the same as "cannot wedge" — a fetch source
-/// on a stalled network filesystem, a `.git` holding a fifo, or a stuck lock file
-/// all hang git indefinitely. Bailiff drives these calls as workflow steps, so an
-/// unbounded wait is a workflow that stops with no diagnosis. Generous enough that
-/// a loaded host never trips it; finite so a wedged host fails visibly instead.
+/// Time limit for ordinary Git commands. Even a local fetch can hang on a stalled
+/// filesystem. The repack has its own limit.
 const NOTES_GIT_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Cap on captured stdout from a `notes_repo` git command.
-///
-/// The largest legitimate output is a `for-each-ref` listing of the notes
-/// namespace — one refname plus an object id per line, so ~100 bytes per note.
-/// 64 MiB is far more than any real namespace and still bounds a corrupted repo
-/// (or a `git` that streams garbage) to something the host can hold. Exceeding it
-/// fails the call rather than truncating: `for-each-ref` output is parsed one
-/// refname per line, and a truncated prefix would read as a complete, shorter
-/// listing — silently losing notes.
+/// Reject output larger than 64 MiB. A partial `for-each-ref` listing could look
+/// like a complete list with some notes missing.
 const NOTES_GIT_STDOUT_CAP: usize = 64 * 1024 * 1024;
 
-/// Ceiling on how many entries the pack-directory scan will read.
+/// Maximum number of entries to inspect in `objects/pack`. Stop with an error on
+/// a larger directory. Reporting an artificially high pack count would trigger a
+/// full repack of a possibly damaged repository.
 ///
-/// Every *git* invocation in this module is bounded — a deadline and a stdout
-/// cap — precisely so that a damaged object directory costs one bounded attempt
-/// rather than wedging the daemon. The pack scan is in-process, so it inherits
-/// none of that, and an unbounded `read_dir` loop in a module whose whole
-/// discipline is boundedness is a gap whether or not anything reaches it today.
-///
-/// A repo with more than this many files in `objects/pack` is not a repo git
-/// would still be usable on: at ~4 files per pack that is over sixty thousand
-/// packs, against an auto-limit of fifty. So the cap is not a tuning knob, it is
-/// the point past which the directory is evidence of damage rather than of size.
-///
-/// Exceeding it is an **error**, not a saturated count. A saturated count would
-/// read as "far over the pack threshold" and provoke a full `gc` on a directory
-/// that plainly needs an operator instead; an error closes the retry gate for
-/// `COMPACTION_RETRY_BACKOFF` and degrades to "no compaction", which is what
-/// every other failure here does.
-///
-/// **What this does not bound**, stated because the difference matters: a
-/// *stalled* filesystem. `read_dir` blocks in the calling thread, so no
-/// in-process cap can interrupt it, and the notes-write mutex is held
-/// throughout. That is a property this module's in-process file access already
-/// had — the retry-gate read has it too — rather than something the pack scan
-/// introduces, and a filesystem wedged enough to hang a `read_dir` would hang
-/// the `count-objects` child's own directory walk as well. The cap bounds memory
-/// and iteration; it does not bound the kernel.
+/// This limits memory and iteration. A stalled filesystem can still block
+/// `read_dir` while we hold the write lock.
 const MAX_PACK_DIR_ENTRIES: usize = 250_000;
 
 /// Bound on retained stderr, re-exported from the supervisor so the tests assert
@@ -158,147 +54,41 @@ const MAX_PACK_DIR_ENTRIES: usize = 250_000;
 #[cfg(test)]
 use crate::process_supervisor::STDERR_CAPTURE_TAIL_CAP as NOTES_GIT_STDERR_TAIL_CAP;
 
-/// Attempts allowed for a child matching the phantom-SIGKILL signature (see
-/// [`crate::process_supervisor::matches_born_dead_signature`]).
-///
-/// An attempt count is right here, where a deadline is right for a transient
-/// spawn *refusal*: a refusal clears on the host's schedule, so we wait it out;
-/// a born-dead child is a per-spawn lottery at roughly 1-in-2000, so what we
-/// want is another ticket, not a wait. Three attempts put the residual odds past
-/// 1-in-10^10.
+/// Maximum attempts for commands safe to repeat after a suspected startup
+/// SIGKILL. The supervisor cannot tell whether a killed child already changed the
+/// repository.
 const BORN_DEAD_RETRY_ATTEMPTS: usize = 3;
 
-/// The exact `git` invocation [`NotesRepo::compact_if_needed`] uses to pack a
-/// repo, pinned as a constant because *which* flags are absent is the
-/// load-bearing part.
+/// Run `git gc` under Git’s `gc.pid` lock. `--force` would override that lock and
+/// `git maintenance` does not honour it. Avoid `--aggressive` because the write
+/// lock stays held for the entire repack.
 ///
-/// The prune date is *stated*, not inherited. The two-week grace on
-/// unreferenced objects is the only concurrent-writer mitigation this repo
-/// benefits from — git-gc(1) lists two, and the other one, reflog retention,
-/// does not apply, because these repos are bare and `core.logAllRefUpdates`
-/// defaults to false in a bare repo, so a ref update here writes no reflog at
-/// all. Writ therefore cannot afford for the grace to be a default that
-/// something else can move.
-///
-/// And something else can. The hardened recipe silences the system and global
-/// config files; nothing silences `<repo>/config`, by design. Measured on git
-/// 2.54: with `gc.pruneExpire=now` set there, a plain `gc --quiet` prunes a
-/// freshly-written unreferenced object immediately, and passing
-/// `--prune=2.weeks.ago` overrides it and the object survives. Writing the
-/// default out on the command line is what makes the documented grace a
-/// property of this invocation rather than of the repo it happens to run in.
-///
-/// `--cruft` is imposed for the same reason and against the same weakness.
-/// Measured on git 2.54: with `gc.cruftPacks=false` in `<repo>/config`, a `gc`
-/// leaves young unreachable objects loose, so it returns success having moved the
-/// count not at all — and writ's seed blobs are exactly such objects. Because
-/// success leaves the retry gate open, that is a full repack on every subsequent
-/// request until the blobs age out. `--cruft` restores the packing this policy
-/// assumes.
-///
-/// Where this stops: writ imposes the settings its documented guarantees rest on
-/// — the prune grace that protects a concurrent writer, and the cruft packing
-/// that makes compaction actually reduce the count — and no others. Repo-local
-/// config can still make a `gc` slower or pack less tightly. That is a
-/// performance matter, not a broken guarantee, and chasing every knob would be
-/// re-implementing git's configuration in argv.
-///
-/// Two flags must never appear, and a test asserts each one's absence:
-///
-/// * `--aggressive`. Unbounded CPU while holding the notes-write mutex, in
-///   exchange for a better packing of a repo whose contents are already small
-///   signed blobs.
-/// * `--force`. That is exactly the override that defeats the `gc.pid` lock
-///   described on [`NotesRepo::compact_if_needed`], which is what makes
-///   concurrent compaction of one repo impossible rather than merely unlikely.
-///
-/// `gc` rather than `maintenance run` for the same reason: `maintenance` repacks
-/// via `multi-pack-index` without consulting `gc.pid`, so two `maintenance`
-/// children — or a `maintenance` and a `gc` — do not exclude each other. Only
-/// `gc` participates in the lock.
+/// The repository’s local config still applies, so set two options explicitly.
+/// Bare repositories normally lack reflogs. A two-week prune grace period
+/// protects objects written by another process before its ref update, even if
+/// `gc.pruneExpire` is set to `now`. With `--cruft` Git also packs young
+/// unreachable objects, including our seed blobs, even if the repository disables
+/// cruft packs.
 const GC_ARGV: [&str; 4] = ["gc", "--quiet", GC_PRUNE_GRACE, "--cruft"];
 
-/// Wall-clock bound on the repack in [`NotesRepo::compact_if_needed`], in place
-/// of the [`NOTES_GIT_TIMEOUT`] every other invocation here takes.
-///
-/// Compaction is the one command in this module whose *legitimate* cost grows
-/// with the repo's total history: a plain `gc` rewrites all packs, while the
-/// threshold that fires it counts only the recent backlog. Bounded like a
-/// `notes add`, a repo could grow large enough that no attempt ever finishes,
-/// at which point compaction stops working permanently — the retry gate
-/// bounds the waste but cannot make the work fit.
-///
-/// So this deadline is not sized to a legitimate repack; it is sized to be past
-/// any of them, and its job is to catch a *wedged* git (a stuck lock file, a
-/// stalled object directory) rather than a busy one. Measured on git 2.54: a
-/// 3000-commit bare repo with 320 loose objects packs in 0.158s, so at that
-/// shape 120s corresponds to somewhere around two to three million notes and
-/// ten minutes to roughly ten times that. No fixed number survives unbounded
-/// history — that is inherent, not an oversight here — but it moves the cliff
-/// out past any plausible notes repo.
-///
-/// The cost of the larger number is paid only in the state that trips it. This
-/// holds the notes-write mutex throughout, so a repack killed at the deadline
-/// stalls note writes for that long; [`COMPACTION_RETRY_BACKOFF`] then holds off
-/// the next attempt, capping it at ten minutes per hour rather than per request.
-/// A repo compacting normally never reaches this bound at all.
-///
-/// ## Why not make the operation cheaper instead
-///
-/// Because the obvious substitution does not work. `git repack -d` looks like
-/// the fix — pack the loose
-/// objects without rewriting existing packs, so cost matches trigger — but writ
-/// needs `--cruft`, and git-repack(1) defines `--cruft` as "same as `-a`". A
-/// `repack -d --cruft` therefore runs `pack-objects --all --reflog
-/// --indexed-objects`, which is a full repack costing the same as the `gc`
-/// (measured: 0.100s against `gc`'s 0.158s on the repo above, the difference
-/// being `gc`'s cheap extra steps, not the repack).
-///
-/// And `--cruft` cannot simply be dropped, because [`NotesRepo::write_note`]
-/// persists a seed blob per note that nothing ever references — the note is
-/// keyed on that blob's id, which appears in the notes tree only as a filename —
-/// so every note leaves one permanently unreachable object. A plain `repack -d`
-/// leaves those loose (measured: 320 loose objects becomes 20, exactly the
-/// unreachable ones), giving the repo a loose-object floor equal to the number
-/// of notes ever written. That would make compaction cheap and permanently
-/// ineffective, which is worse than expensive and correct.
+/// Allow the repack ten minutes. It rewrites packs for the entire history even
+/// when only a few recent objects triggered it. An incremental `git repack -d`
+/// would leave unreachable seed blobs loose. Adding `--cruft` to include them
+/// also restores the full repack cost.
 const COMPACTION_GIT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
-/// How long a failed compaction holds off the next attempt.
-///
-/// A bound on wasted work, not an estimate of when the cause will clear —
-/// nothing here knows that. The failure worth sizing against is a `gc` killed at
-/// [`COMPACTION_GIT_TIMEOUT`]: an hour's pause makes that cost at most ten
-/// minutes an hour, against ten minutes on *every* agent run with no gate at
-/// all. A repo compacting normally never reaches this code, so the pause costs
-/// it nothing.
-///
-/// The ratio is deliberately not held fixed as the repack deadline grows. This
-/// number bounds how often writ retries something that just failed, which is a
-/// question about the failure, not about how long the attempt was allowed to
-/// take; tying them together would mean a longer deadline silently buying a
-/// longer blind spot.
+/// Delay the next attempt for an hour after a failure or an ineffective repack.
+/// Otherwise every note write could have to wait out a ten-minute timeout.
 const COMPACTION_RETRY_BACKOFF: Duration = Duration::from_secs(60 * 60);
 
-/// The prune date [`GC_ARGV`] imposes: git's own default, spelled out.
-///
-/// Deliberately identical to git's built-in `gc.pruneExpire` default, so this is
-/// not writ inventing a retention policy — it is writ refusing to let the policy
-/// be changed underneath it.
+/// Keep Git’s default two-week grace period even when repository settings
+/// override the default.
 const GC_PRUNE_GRACE: &str = "--prune=2.weeks.ago";
 
-/// What to do when an invocation comes back matching the phantom-SIGKILL
-/// signature.
-///
-/// This exists as an explicit per-invocation argument because the signature is
-/// evidence, not proof: `getpgid` answers `ESRCH` for an exited-but-unreaped
-/// child on this platform, so a child that ran, took effect, and was then killed
-/// is indistinguishable from one discarded before it started. See
-/// [`crate::process_supervisor::matches_born_dead_signature`].
-///
-/// Consequently the decision cannot live in the supervisor, which knows nothing
-/// about the command, and it must not default: a future mutating invocation added
-/// to this module has to choose, and the compiler makes it.
+/// Whether to repeat this command if the supervisor observes a possible startup
+/// failure. On macOS an exited but unreaped child can look just like one killed
+/// before it started. Choose `Retry` only if repeating a completed command is
+/// safe.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum OnBornDead {
     /// Re-run, up to [`BORN_DEAD_RETRY_ATTEMPTS`].
@@ -318,12 +108,7 @@ enum OnBornDead {
     Fail,
 }
 
-/// The bounds applied to one supervised `git` invocation.
-///
-/// A value rather than two loose constants so a caller cannot supply a timeout
-/// and forget the cap. Production always uses [`GitLimits::production`]; tests
-/// shrink both so a "child floods stdout" case is provoked in milliseconds
-/// instead of by spinning a shell against a 64 MiB bound.
+/// Deadline and maximum stdout size for one supervised Git command.
 #[derive(Copy, Clone, Debug)]
 struct GitLimits {
     timeout: Duration,
@@ -350,15 +135,8 @@ impl GitLimits {
     }
 }
 
-/// Snapshot of the parent-process environment values that flow into
-/// git child commands. Production code captures this once via
-/// [`InheritedEnv::from_process`]; tests can construct synthetic
-/// instances without mutating real process state.
-///
-/// Today the only inherited value is `PATH` (needed so the `git`
-/// binary itself is locatable). All other variables are either set
-/// explicitly to the clean recipe in `prepare_git_command` or wiped
-/// by `env_clear`.
+/// The parent’s `PATH` captured when the repository opens. Tests can supply a
+/// value without changing the process environment.
 #[derive(Clone, Debug)]
 pub(crate) struct InheritedEnv {
     path: Option<OsString>,
@@ -373,55 +151,27 @@ impl InheritedEnv {
     }
 }
 
-/// Result of an idempotent [`NotesRepo::write_note_if_absent`] call:
-/// either the operation attached a fresh note, or it observed an
-/// existing one at the target OID and did nothing.
-///
-/// Both variants expose the same target OID so callers can read the
-/// note body back regardless of which branch fired.
+/// Result of [`NotesRepo::write_note_if_absent`]. Either variant gives the target
+/// ID to pass to [`NotesRepo::read_note`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WriteOutcome {
-    /// No note was attached at the seed's target OID; the call wrote
-    /// `body` and returns the freshly-attached target.
+    /// This call attached the note.
     Written(GitObjectId),
-    /// A note already existed at the seed's target OID; nothing was
-    /// written. The wrapped OID matches the one a subsequent
-    /// [`NotesRepo::read_note_if_present`] would query.
+    /// The existing note remains unchanged. Its contents may differ from the
+    /// supplied body.
     AlreadyPresent(GitObjectId),
 }
 
-/// What [`NotesRepo::compact_if_needed`] did.
-///
-/// Returned rather than logged in place: this module has no opinion on how loud
-/// a compaction should be, and its callers do — the daemon logs it and carries
-/// on, because a note is already durably written by the time compaction runs and
-/// failing the request over housekeeping would be the wrong trade.
-///
-/// Distinct from the internal `CompactionDecision` on purpose. That is the
-/// inert *plan* the pure policy produces; this is the *outcome* of interpreting
-/// it. Collapsing them would mean the shell returning a value that reads as "we
-/// decided to compact" whether or not the repack actually ran.
+/// What [`NotesRepo::compact_if_needed`] did after a note write.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum CompactionOutcome {
-    /// The repo was under both thresholds; nothing was packed.
+    /// Both counts fell below their thresholds, so Git did no packing.
     Skipped { counts: ObjectCounts },
-    /// A recent attempt failed and the backoff has not elapsed, so this call did
-    /// nothing at all — not even measure.
-    ///
-    /// Not an error: the note write it followed succeeded, and housekeeping writ
-    /// is deliberately postponing is not a failed request. Carries no count
-    /// because none was taken: `count-objects` is one of the invocations that can
-    /// fail, so the gate has to come before it, and reporting a stale figure
-    /// would misrepresent when it was read.
+    /// A recent attempt failed or made no progress. Wait `retry_in` before trying
+    /// again. This call skipped even the measurements.
     Deferred { retry_in: Duration },
-    /// The repo was at or over a threshold and `git gc` ran to completion.
-    ///
-    /// Both readings are reported because completion is not the same as
-    /// effectiveness — a `gc` can return zero and leave the counts exactly where
-    /// they were — and an operator reading one number cannot tell the
-    /// difference. `trigger` says which axis put the repo over, which is the
-    /// difference between "this repo writes a lot" and "this repo fetches a
-    /// lot".
+    /// Git finished repacking. Compare `before` and `after` to see whether each
+    /// count that triggered the repack actually decreased.
     Compacted {
         before: ObjectCounts,
         after: ObjectCounts,
@@ -429,14 +179,8 @@ pub enum CompactionOutcome {
     },
 }
 
-/// A validated handle on a daemon-owned bare notes repo.
-///
-/// Construct via [`NotesRepo::open`] (validation only) or
-/// [`NotesRepo::init_or_open`] (initialise an empty bare repo on
-/// first run, then validate). The wrapped path is the canonicalised
-/// filesystem location; the canonical form is what the per-repo
-/// notes-write mutex is keyed on, so two `NotesRepo` handles for
-/// the same on-disk repo share the same lock.
+/// A validated bare repository for storing Git notes. Handles for the same
+/// canonical path share a write lock within this process.
 #[derive(Debug)]
 pub struct NotesRepo {
     canonical_path: PathBuf,
@@ -444,9 +188,9 @@ pub struct NotesRepo {
 }
 
 impl NotesRepo {
-    /// Open an existing bare repo at `path` after running the pinned
-    /// minimal validation. The path is canonicalised so multiple
-    /// handles for the same repo serialise on a shared mutex.
+    /// Open an existing bare SHA-1 repository. Require `HEAD`, the `objects` and
+    /// `refs` directories, and `core.bare=true`. Reject a linked worktree with a
+    /// `commondir` file.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, NotesRepoError> {
         Self::open_with_env(path.as_ref(), InheritedEnv::from_process())
     }
@@ -465,21 +209,13 @@ impl NotesRepo {
         })
     }
 
-    /// Initialise a bare repo at `path` if and only if `path` is absent
-    /// or is an existing empty directory, then call [`Self::open`].
-    /// An existing non-empty path is opened (and validated) verbatim —
-    /// never touched by `git init`.
-    ///
-    /// This split matters: `git init --bare` against a worktree root or
-    /// a worktree's `.git` directory leaves bare-layout files behind
-    /// (HEAD, config, objects/, refs/) at the target and can flip
-    /// `core.bare` to `true`, silently breaking the worktree. Refusing
-    /// to mutate any non-empty existing path makes accidental misuse —
-    /// "you pointed me at your repo by mistake" — surface as an
-    /// `Open*` validation error instead of as corruption.
+    /// Create a bare repository if `path` is missing or empty. For an existing
+    /// nonempty directory, call [`Self::open`] without reinitialising it.
     pub fn init_or_open(path: impl AsRef<Path>) -> Result<Self, NotesRepoError> {
         let path = path.as_ref();
         let inherited_env = InheritedEnv::from_process();
+        // Running git init --bare on an existing worktree could change core.bare
+        // and break that checkout.
         let needs_init = match std::fs::read_dir(path) {
             Ok(mut entries) => entries.next().is_none(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -524,23 +260,12 @@ impl NotesRepo {
         &self.canonical_path
     }
 
-    /// Write `body` as a note attached to a fresh seed blob hashed from
-    /// `seed`, under `notes_ref`. Returns the seed blob's OID — the
-    /// "target" the note is keyed on, which callers persist so they
-    /// can read the note back later.
+    /// Store the nonempty `body` byte for byte under `notes_ref`. Use a unique
+    /// `seed` for each note, such as a run ID. The returned object ID identifies
+    /// the seed and can be passed to [`Self::read_note`].
     ///
-    /// `seed` is expected to be unique per note (typically a small
-    /// canonical encoding of the run id) so each note attaches to a
-    /// distinct OID; the seed blob carries no payload of its own.
-    /// The bytes of `body` are the entire signed envelope (output
-    /// bytes + signed metadata + signature) — putting them in the
-    /// note body, not in a separate blob, keeps them reachable via
-    /// the notes ref under clone and fetch.
-    ///
-    /// Holds the process-wide notes-write mutex for this repo across
-    /// the whole operation. Concurrent `git notes add` against the
-    /// same ref silently drops one of the writes; serialising at the
-    /// only writer is the load-bearing race-correctness check.
+    /// An existing note at that target is an error. Use
+    /// [`Self::write_note_if_absent`] if a retry should accept an existing note.
     pub fn write_note(
         &self,
         notes_ref: &NotesRef,
@@ -580,29 +305,17 @@ impl NotesRepo {
         Ok(target_oid)
     }
 
-    /// Attach the blob `body_oid` as the note at `target_oid` under
-    /// `notes_ref`: the one `git notes add` both writers issue.
-    ///
-    /// `notes add` creates a commit on the notes ref, so it needs an author
-    /// identity. The hardened env recipe this runs under denies git every
-    /// config source except the repo's local file, so the identity comes in
-    /// via `-c` flags rather than operator gitconfig. The values are
-    /// placeholders: the commit author is not part of the audit trail; the
-    /// signed envelope inside the note body is.
-    ///
-    /// Without `-f`, `notes add` refuses when an annotation already exists
-    /// ("Cannot add notes. Found existing notes..."), so a born-dead replay
-    /// cannot double-apply: it either writes the note the killed child did
-    /// not, or fails loudly. The guarantee is *no silent double-apply*, not
-    /// *no spurious failure*: a child killed between committing the ref and
-    /// exiting would report the replay's refusal, which is the safe
-    /// direction.
+    /// Attach a previously stored blob to a target. Git refuses to overwrite an
+    /// existing note.
     fn notes_add(
         &self,
         notes_ref: &NotesRef,
         body_oid: &GitObjectId,
         target_oid: &GitObjectId,
     ) -> Result<(), NotesRepoError> {
+        // Using -C preserves the original blob bytes, including whitespace and a
+        // missing final newline. Retrying cannot overwrite a successful first
+        // write because we omit --force.
         run_git(
             &self.canonical_path,
             [
@@ -625,28 +338,13 @@ impl NotesRepo {
         .map(|_| ())
     }
 
-    /// Idempotent variant of [`Self::write_note`]: returns
-    /// [`WriteOutcome::AlreadyPresent`] if a note is already attached
-    /// at the seed's target OID under `notes_ref`, and only writes
-    /// (returning [`WriteOutcome::Written`]) when the target is
-    /// currently bare.
+    /// Attach a nonempty `body` only if this ref and seed have no note. Return
+    /// [`WriteOutcome::AlreadyPresent`] for any existing note without comparing
+    /// bodies.
     ///
-    /// The check-and-write is atomic in-process: both the existence
-    /// probe and the eventual write happen while holding the
-    /// per-repo notes-write mutex. A concurrent in-process caller
-    /// that arrives second observes the first write and returns
-    /// `AlreadyPresent`, not a `GitFailed` from `git notes add`.
-    /// Across processes the lock does not generalise (a separate
-    /// CLI invocation has its own mutex), so the second writer can
-    /// still see the in-process check pass and have `notes add`
-    /// reject the write; that residual race surfaces as a generic
-    /// `NotesRepoError::GitFailed` here. D1 accepts that
-    /// limitation; the typical bailiff workflow is sequential
-    /// operator commands, not concurrent CLI invocations.
-    ///
-    /// As with [`Self::write_note`], `body` must be non-empty: the
-    /// empty-blob OID corner case in `git notes add -C` would let an
-    /// empty body silently fail to attach.
+    /// The check and write share a lock within this process. Another process can
+    /// still win a race between them, in which case Git may report a write
+    /// failure.
     pub fn write_note_if_absent(
         &self,
         notes_ref: &NotesRef,
@@ -676,27 +374,13 @@ impl NotesRepo {
         Ok(WriteOutcome::Written(target_oid))
     }
 
-    /// Fetch one or more refs from a peer bare repo at `source` into
-    /// this repo. `refspecs` follow git's `<src>:<dst>` syntax (with
-    /// optional leading `+` for force); each one specifies a ref pair
-    /// to mirror locally. The peer is referenced by filesystem path —
-    /// git also accepts local paths as URLs — and never persisted
-    /// as a named remote, keeping the operation stateless.
+    /// Fetch the selected refs from a local repository without adding a named
+    /// remote or following tags. Supply a UTF-8 path and at least one Git refspec
+    /// in `source:destination` form, optionally prefixed by `+` to force the
+    /// update.
     ///
-    /// This is the bailiff side of the writ→bailiff handoff. Bailiff
-    /// fetches writ's `refs/notes/writ/v1/*` namespace into its own
-    /// repo under the same names; once present, the notes are
-    /// readable via [`Self::read_note`] under the same target OID
-    /// that writ wrote against.
-    ///
-    /// Holds the process-wide per-repo notes-write mutex across the
-    /// fetch. Git's index / refs / objects writes are not safe under
-    /// concurrent fetch+notes-add into the same destination, and the
-    /// mutex serialises every mutation through the one writer.
-    ///
-    /// `--no-tags` is unconditional: writ doesn't publish tags, and
-    /// fetching them would pollute bailiff's namespace with whatever
-    /// happens to be lying around in writ's repo.
+    /// For example, Bailiff copies `refs/notes/writ/v1/*` under the same names.
+    /// It can then read Writ’s notes with their original target IDs.
     pub fn fetch_from_remote(
         &self,
         source: impl AsRef<Path>,
@@ -727,95 +411,24 @@ impl NotesRepo {
         Ok(())
     }
 
-    /// Pack this repo's loose objects, if it has accumulated enough of them to
-    /// be worth it.
+    /// After a note write, check whether loose objects or pack files have reached
+    /// [`CompactionThreshold::GIT_DEFAULT`]. If either has, run `git gc`
+    /// synchronously and report both counts before and after the repack.
     ///
-    /// Writ suppresses git's own background auto-maintenance in every repo it
-    /// owns (see [`writ_core::git_env`]): a detached `git maintenance` child is
-    /// a writer writd never spawned, cannot wait for, and whose lifetime no
-    /// writd operation bounds. So writ compacts deliberately, here. Call it
-    /// after a note write; it is cheap when there is nothing to do (one
-    /// `count-objects -v`) and it decides for itself whether to spend a repack.
+    /// This holds the repository’s write lock while measuring and repacking. The
+    /// repack can take up to ten minutes. A failed attempt, or one that leaves a
+    /// triggering count unchanged or higher, delays further attempts for an hour.
+    /// A housekeeping failure leaves the preceding note write intact.
     ///
-    /// ## What holds still while this runs
-    ///
-    /// The per-repo notes-write mutex, for the whole measure-and-pack — the same
-    /// lock [`Self::write_note`] and [`Self::fetch_from_remote`] take, because
-    /// compaction *is* another mutation and gets no special treatment. So
-    /// in-process it is fully serialised against every other writer here.
-    ///
-    /// Across processes the mutex does not generalise (as
-    /// [`Self::write_note_if_absent`] already documents), and two further
-    /// mechanisms cover what it cannot, both verified against git 2.54 rather
-    /// than assumed:
-    ///
-    /// * **Against another `git gc`:** git's own `<repo>/gc.pid`. A second gc
-    ///   whose recorded pid looks live on this host refuses outright — `fatal: gc
-    ///   is already running on machine '...' pid N`. So concurrent compaction of
-    ///   one repo is impossible, not merely unlikely. (Note this is specific to
-    ///   `gc`: `git maintenance` does *not* consult `gc.pid`, which is one more
-    ///   reason the argv this runs is a `gc` and not a `maintenance run`.)
-    /// * **Against another writer mid-write:** the prune grace period. git-gc(1)
-    ///   keeps every object whose mtime is newer than the prune date (two weeks)
-    ///   along with everything reachable from it. Our risk window —
-    ///   `hash-object` writes a blob, `notes add` references it moments later —
-    ///   sits inside that by a factor of about a million. Writ *imposes* that
-    ///   date on the command line rather than inheriting it, because the default
-    ///   is overridable from `<repo>/config`, which the hardened recipe
-    ///   deliberately does not silence. See `GC_ARGV`.
-    ///
-    /// git's documentation is candid that these "fall short of a complete
-    /// solution, so users who run commands concurrently have to live with some
-    /// risk of corruption (which seems to be low in practice)". This writer is
-    /// bounded, logged, and serialised against every in-process writer, which
-    /// git's own detached maintenance would not be.
-    ///
-    /// ## Why not spawn it in the background
-    ///
-    /// Because that is precisely the thing being fixed. A background compactor
-    /// is a second writer in a repo writd owns, and the only difference from
-    /// git's detached maintenance would be whose code spawned it. Running
-    /// inline costs the one request that crosses the threshold a repack —
-    /// roughly one in two thousand, in a request that already takes minutes.
-    ///
-    /// ## What this does not guarantee
-    ///
-    /// That the repo stays packed. A plain `gc` rewrites *all* packs, so its cost
-    /// grows with total history while the threshold that triggers it counts only
-    /// the recent backlog, and no fixed deadline survives unbounded growth. The
-    /// `gc` gets `COMPACTION_GIT_TIMEOUT` rather than the module's ordinary
-    /// bound precisely because of that mismatch — which moves the point where a
-    /// repo becomes permanently uncompactable out past any plausible notes repo,
-    /// but does not abolish it. That constant records the measurements, and why
-    /// making the operation cheaper instead does not work.
-    ///
-    /// What is bounded is the damage: `COMPACTION_RETRY_BACKOFF` holds off the
-    /// next attempt, so that state costs one killed `gc` per hour rather than one
-    /// per request, and the repo merely stops being compacted. The gate covers
-    /// the whole attempt, not just the repack: it is
-    /// consulted before anything runs (measuring is a git invocation against the
-    /// same object directory and can itself be the slow thing), it closes on any
-    /// failure whichever step raised it, and it closes on a `gc` that returns
-    /// success while moving the count not at all — otherwise a full repack per
-    /// request for as long as the cause lasts. That "whichever step" is
-    /// structural rather than remembered: the inner `attempt_compaction` is not
-    /// given the state, so no exit of it can fail to record.
-    ///
-    /// The stall that buys is real and bounded: this holds the notes-write mutex
-    /// throughout, so a repack killed at the deadline blocks note writes for that
-    /// long, once per `COMPACTION_RETRY_BACKOFF`.
+    /// Git can eventually prune an unreachable seed blob. A note remains readable
+    /// because the notes tree uses the target ID as a key and retains the note
+    /// body itself.
     pub fn compact_if_needed(&self) -> Result<CompactionOutcome, NotesRepoError> {
         self.compact_if_needed_with(CompactionThreshold::GIT_DEFAULT)
     }
 
-    /// The repo's true loose-object and pack counts, straight from
-    /// `count-objects -v`.
-    ///
-    /// Called twice per compaction — once to decide, once to check the repack
-    /// achieved something — so it is one function rather than two spellings of
-    /// the same parse. Both axes come from one invocation, which is why they are
-    /// one struct: a `before` on one axis paired with an `after` on the other
-    /// would compare two different readings.
+    /// Measure loose objects with `git count-objects -v` and count eligible local
+    /// packs separately. Take the same measurements before and after compaction.
     fn count_objects(&self) -> Result<ObjectCounts, NotesRepoError> {
         let stdout = run_git(
             &self.canonical_path,
@@ -836,18 +449,8 @@ impl NotesRepo {
         })
     }
 
-    /// How many packs count towards the auto-pack limit, read from the pack
-    /// directory rather than from `count-objects -v`.
-    ///
-    /// The `packs:` line counts every pack; git's limit sees a narrower set —
-    /// local packs that are *indexed* and *not* marked `.keep` — and
-    /// `<repo>/objects/pack` is exactly the directory git looks at. The rule
-    /// itself is [`compaction::count_packs_towards_the_limit`], which takes
-    /// names so it is testable without a repo full of packs, and states there
-    /// why each clause is git's rather than writ's.
-    ///
-    /// A missing pack directory is zero packs, not an error: git creates it
-    /// lazily, so a repo that has never been packed simply has none.
+    /// Count indexed local packs that Git may consolidate. Git’s `packs:` total
+    /// also includes packs protected by a `.keep` file.
     fn count_packs_towards_the_limit(&self) -> Result<compaction::PackCount, NotesRepoError> {
         self.count_packs_towards_the_limit_capped(MAX_PACK_DIR_ENTRIES)
     }
@@ -1018,11 +621,8 @@ impl NotesRepo {
         }
     }
 
-    /// Read the body of the note attached to `target_oid` under
-    /// `notes_ref`. Errors if no note is attached at that target.
-    /// Does not take the notes-write mutex: reads never collide with
-    /// each other and the lockless read is what callers want for the
-    /// verification path.
+    /// Return the exact bytes of the note, including any trailing whitespace. A
+    /// missing note is an error. The caller must verify any signature.
     pub fn read_note(
         &self,
         notes_ref: &NotesRef,
@@ -1049,25 +649,15 @@ impl NotesRepo {
         )
     }
 
-    /// Same byte-exact recovery as [`Self::read_note`] when a note
-    /// exists, but folds the two "no note here" cases — `notes_ref`
-    /// doesn't exist yet, or it exists but has no annotation at
-    /// `target_oid` — into `Ok(None)`. Other failure modes (git not
-    /// installed, repo permission errors) still propagate as
-    /// `NotesRepoError`.
-    ///
-    /// Both absent cases share git's same stderr signature
-    /// (`error: no note found for object <oid>.`), so we match on
-    /// the substring `"no note found for object"`. The phrasing has
-    /// been stable since `git notes` shipped and is what gates the
-    /// returned `Ok(None)`; an exit-1 failure carrying a different
-    /// stderr surfaces unchanged so a genuinely broken repo doesn't
-    /// silently masquerade as "absent".
+    /// Return the same bytes as [`Self::read_note`], or `Ok(None)` if the ref or
+    /// note is absent. Other Git failures remain errors.
     pub fn read_note_if_present(
         &self,
         notes_ref: &NotesRef,
         target_oid: &GitObjectId,
     ) -> Result<Option<Vec<u8>>, NotesRepoError> {
+        // Git reports the same diagnostic for both ways a note can be missing. An
+        // unsuccessful exit alone might also mean a permissions error.
         match self.read_note(notes_ref, target_oid) {
             Ok(body) => Ok(Some(body)),
             Err(NotesRepoError::GitFailed { stderr, .. })
@@ -1079,19 +669,9 @@ impl NotesRepo {
         }
     }
 
-    /// Read the body of the note attached to the seed's target OID
-    /// under `notes_ref`. Bundles the seed-to-target-OID derivation
-    /// (`git hash-object`) with the absent-classifying read, so a
-    /// caller that holds the seed (and not the target OID) gets the
-    /// same `Option<Vec<u8>>` shape [`Self::read_note_if_present`]
-    /// returns without having to re-implement the hashing step.
-    ///
-    /// Sibling to [`Self::write_note_if_absent`]: the writer hashes
-    /// the same seed bytes to pick the attach OID, so a reader that
-    /// hashes those bytes again recovers the same OID and locates
-    /// the writer's note. Determinism of `git hash-object` is the
-    /// load-bearing property — content-addressed storage means
-    /// no separate registry is needed to map seeds to targets.
+    /// Look up a note using the same `seed` bytes the writer supplied. Return
+    /// `Ok(None)` when no note exists. This lookup also works on a read-only
+    /// repository.
     pub fn read_note_at_seed(
         &self,
         notes_ref: &NotesRef,
@@ -1110,23 +690,12 @@ impl NotesRepo {
         self.read_note_if_present(notes_ref, &target_oid)
     }
 
-    /// Enumerate every ref whose full name starts with `prefix`,
-    /// in git's lexicographic `for-each-ref` order.
+    /// List matching refs in Git’s lexicographic order. Include the trailing
+    /// slash to restrict the search to one directory. For example,
+    /// `refs/notes/foo/` excludes `refs/notes/foo2`.
     ///
-    /// Used by reader-side helpers — `bailiff plan list` walks every
-    /// plan-id under `refs/notes/bailiff/v1/plans/` this way. The
-    /// caller passes the trailing slash explicitly: `for-each-ref`
-    /// matches its argument as a literal path prefix when no glob
-    /// chars are present, so `refs/notes/foo/` matches only refs
-    /// inside that directory, not a sibling named `refs/notes/foo2`.
-    ///
-    /// An empty repo or a prefix that matches no refs returns
-    /// `Ok(vec![])` — neither is an error. If git emits a refname
-    /// our [`NotesRef`] validator refuses (the operator-corruption
-    /// case: someone planted a malformed loose ref by hand), the
-    /// helper surfaces it as `ForEachRefRefnameInvalid` rather than
-    /// silently dropping the row, so callers cannot conflate
-    /// "corrupted ref namespace" with "nothing here yet".
+    /// No matches returns an empty vector. An invalid ref reported by Git is an
+    /// error, since dropping it could hide a damaged repository.
     pub fn list_refs_under_prefix(&self, prefix: &str) -> Result<Vec<NotesRef>, NotesRepoError> {
         let (stdout, stderr) = run_git_capturing_stderr(
             &self.canonical_path,
@@ -1399,15 +968,9 @@ where
     Ok((stdout, stderr))
 }
 
-/// Run one `git` child under the supervisor, re-running it while the child
-/// provably ran nothing, and map the non-exit outcomes to this module's errors.
-///
-/// Both git call sites in this module go through here — including the
-/// config-validation children on the `NotesRepo::open` path, where the born-dead
-/// flake was first seen as `GitFailed { args: ["config"], status: signal 9 }`.
-/// Returning the raw `ExitStatus` rather than judging it is what lets `git
-/// config` keep its own reading of exit 1 ("key not set") without a second copy
-/// of the retry.
+/// Supervise Git with the supplied retry policy. Return its exit status so
+/// callers can interpret it. For example, `git config` uses exit code 1 for an
+/// unset key.
 fn supervised_git(
     command: &mut Command,
     limits: GitLimits,
@@ -1641,46 +1204,16 @@ fn hash_object_stdin(
 /// way of anything listing the layout.
 const COMPACTION_RETRY_FILE: &str = ".writ-compaction-retry-after";
 
-/// Per-repo state that only a notes-write lock holder may read or write.
-///
-/// It lives *inside* the lock rather than beside it so that "consult the
-/// compaction gate without holding the write lock" cannot be written down. The
-/// alternative — a field on [`NotesRepo`] — would also have given each handle
-/// its own gate, whereas the lock is deliberately keyed on the canonical path so
-/// that two handles on one repo share it. State that gates a repo-wide operation
-/// has to be shared the same way.
-///
-/// Holding this is the permission to touch the compaction retry gate.
-///
-/// The gate itself is *durable* — a file in the repo — because the process it
-/// bounds is not always long-lived. It began as an `Instant` in this struct,
-/// which was correct for `writd` and quietly useless for bailiff: bailiff is a
-/// one-shot CLI, so the gate was born empty on every `plan submit`/`review`/
-/// `implement`/`decide` and discarded at exit. A repo in the failing state then
-/// paid a full `NOTES_GIT_TIMEOUT` twice per command, under a held lock, instead
-/// of once an hour — precisely the unbounded degradation the gate exists to
-/// prevent. (The same held for `writd` across a restart, which is why the
-/// documented "one attempt per hour" was already stronger than the mechanism.)
-///
-/// It stays *behind* this struct, reachable only through `&self`/`&mut self`,
-/// so consulting or moving the gate without holding the notes-write lock remains
-/// unwriteable. That property is why the field became methods rather than a free
-/// function taking a path.
+/// State accessed only while holding the repository’s write lock. Persist the
+/// retry time in the repository so it survives daemon restarts and separate
+/// Bailiff invocations.
 #[derive(Debug)]
 struct NotesRepoState;
 
 impl NotesRepoState {
-    /// How long the caller must wait, or `None` if the gate is open.
-    ///
-    /// Fails *open* on anything unreadable or unparseable: a corrupt gate that
-    /// disabled compaction for ever would be a worse failure than one extra
-    /// attempt, and there is nothing to distinguish a truncated write from a
-    /// hostile one here anyway.
-    ///
-    /// A deadline further out than `COMPACTION_RETRY_BACKOFF` is treated as
-    /// expired. Wall clocks move — that is the price of durability over
-    /// `Instant` — and a backwards jump would otherwise strand the gate closed
-    /// for however long the clock was wrong.
+    /// Return the remaining delay, if any. Missing or unreadable state allows
+    /// another attempt. Ignore times more than one backoff interval ahead, since
+    /// the system clock may have moved.
     fn compaction_retry_in(&self, repo: &Path, now: SystemTime) -> Option<Duration> {
         let raw = std::fs::read_to_string(repo.join(COMPACTION_RETRY_FILE)).ok()?;
         let millis: u64 = raw.trim().parse().ok()?;
@@ -1749,6 +1282,7 @@ fn lock_notes_write(canonical_path: &Path) -> MutexGuard<'static, NotesRepoState
         .expect("per-repo notes-write mutex poisoned")
 }
 
+/// Why a repository could not be opened, read, updated or compacted.
 #[derive(Debug, thiserror::Error)]
 pub enum NotesRepoError {
     #[error("cannot canonicalise repo path {path:?}: {source}")]

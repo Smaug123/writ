@@ -1,16 +1,11 @@
-//! The `AgentVmDaemon` method surface: session start/stop/reconcile
-//! orchestration and its network-health, broker-VM, and cleanup helpers.
-//!
-//! This is one inherent `impl AgentVmDaemon` block, separate from the daemon's
-//! runtime-config/report types and free functions so each is legible on its
-//! own. The struct itself and everything the methods reference (config/report
-//! types, the `choose_subnet_index` and `*_url_for_broker_url` free functions,
-//! the guest_command/materialize/run_outcome submodules) live in the parent
-//! module and are reached via `super`.
+//! Start, stop and recover sessions for [`AgentVmDaemon`].
 
 use super::*;
 
 impl AgentVmDaemon {
+    /// Create an idle daemon. Call [`Self::reconcile_persisted_sessions`]
+    /// before accepting new requests so a subnet still in use cannot be
+    /// reassigned.
     pub fn new(config: AgentVmDaemonRuntimeConfig) -> Self {
         Self {
             config,
@@ -85,14 +80,10 @@ impl AgentVmDaemon {
         &self.config
     }
 
-    /// What a new session may start as on this host, or the reason none may.
-    ///
-    /// No longer cheap, and no longer pure: deciding the locked profile means
-    /// reading six facts off this host, which is five probes. So it is asked
-    /// **once** per start and threaded onward, where before it was asked
-    /// again wherever the answer was wanted. A refusal still costs only those
-    /// probes — no network, no VM, no state record — which is what keeps it
-    /// safe to ask before the session has an identity.
+    /// Check whether this host can start a session under the configured IPv6
+    /// profile. The locked profile requires five host probes. Use the result
+    /// for this start only. The check creates no VM, network or session
+    /// record.
     pub async fn admitted_profile(&self) -> Result<AdmittedProfile, AgentVmDaemonError> {
         // One gathering at a time: see `admission_lock`. Held across the
         // probes, which is the whole point — for every profile but the locked
@@ -107,6 +98,14 @@ impl AgentVmDaemon {
         .await?)
     }
 
+    /// Start a new session and wait for the guest to finish setup, including
+    /// workspace preparation if requested. Supply the program and its
+    /// arguments in `guest_command`. An empty command, a dedicated broker VM
+    /// or an unsupported IPv6 profile fails before the daemon opens an audit
+    /// session.
+    ///
+    /// Use the returned session ID to stop the VM. Success means setup
+    /// completed. The command itself may still be running.
     pub async fn start_session<S: SecretStore + Send + Sync + 'static>(
         &self,
         state: Arc<BrokerState<S>>,
@@ -177,40 +176,15 @@ impl AgentVmDaemon {
         outcome
     }
 
-    /// Accept an agent run: answer everything answerable, take a place in the
-    /// queue, decide what it may start as, and mint its ids.
+    /// Reserve a place in the queue and return the session and run IDs. A
+    /// full queue rejects the request before the daemon checks the host’s
+    /// IPv6 support. If those checks fail, the daemon releases the
+    /// reservation.
     ///
-    /// The one thing it awaits is the admission decision, which for the locked
-    /// profile is five host probes. That used to be free, and this function
-    /// used to await nothing at all — but a decision that *is* work cannot be
-    /// made anywhere cheaper, and it belongs here rather than in the caller
-    /// for the reason every other refusal does: it has to happen inside the
-    /// queue bound. A request the bound refuses must not be able to make writd
-    /// run five subprocesses on its behalf first.
-    ///
-    /// What the old signature was protecting survives: writd still starts
-    /// nothing before the caller is told the run's name. Probing is what
-    /// decides whether there is a run to name.
-    ///
-    /// > An accepted run has been *named*, not started. Nothing is recorded
-    /// > about it, no VM exists, and it holds no slot: only a place in the
-    /// > admission queue.
-    ///
-    /// Nothing recorded is the deliberate part, and it is where this departs
-    /// from the obvious design (open the audit session here, so the ids the
-    /// caller holds are durable immediately). Opening it here would leave an
-    /// open audit session with no VM behind it for the whole queue wait, and
-    /// boot reconciliation is driven by the lifecycle state store — which a
-    /// queued run has no record in — so a crash while queued would strand that
-    /// session open across restarts. Recording nothing keeps the audit log's
-    /// claim true: a session row means writd started something. What the caller
-    /// holds is the name of everything writd could start, which is what makes
-    /// [`AgentVmDaemon::stop_session`] reachable for a run that has not started.
-    ///
-    /// Accepting imposes no obligation: the returned value owns its queue place
-    /// and its registry entry, so dropping it instead of handing it to
-    /// [`AgentVmDaemon::complete_agent_run_session`] gives both back rather than
-    /// leaving either behind.
+    /// The caller can now stop the queued run by its session ID. While
+    /// queued, a run has no VM, active slot or audit record. Pass it to
+    /// [`Self::complete_agent_run_session`] to start it, or drop it to cancel
+    /// the reservation.
     #[allow(clippy::too_many_arguments)]
     pub async fn accept_agent_run_session<S: SecretStore + Send + Sync + 'static>(
         &self,
@@ -222,32 +196,17 @@ impl AgentVmDaemon {
         prompt: AgentPrompt,
         tags: AgentRunTags,
     ) -> Result<AcceptedAgentRun, AgentVmDaemonError> {
-        // Everything refusable is refused before the run has an identity, so a
-        // refusal names no session that never existed. Placement is the most
-        // specific answer and the cheapest, so it comes first: a vm config
-        // under a profile this host refuses would otherwise be told about the
-        // profile — and made to wait out its probes — when this route does not
-        // exist on the v1 broker VM under any profile.
+        // A dedicated broker VM cannot serve agent runs under any profile.
+        // Reject these requests before doing any work on the host.
         if let BrokerPlacement::Vm = self.config.lifecycle.broker_placement {
             return Err(AgentVmDaemonError::AgentRunUnsupportedForVmBroker);
         }
         let session_id = SessionId::new();
         let run_id = AgentRunId::new();
-        // Everything that can refuse this request happens before the per-session
-        // lock is registered, so a refusal leaves nothing behind. Session ids are
-        // fresh UUIDs that no later request reuses, so an entry added for a start
-        // that never happened is never collected — the map would grow by one per
-        // rejection for the daemon's lifetime.
-        //
-        // Answers this request already has come first, before it can be made to
-        // wait for one it does not. Discovered *after* the slot was acquired,
-        // they would instead put a request whose fate is already decided — a
-        // malformed workspace destination, or an agent run under a broker
-        // placement that cannot serve one — behind other people's agents at
-        // capacity, before telling it what was wrong with it.
-        //
-        // Recomputed rather than threaded onward: the checks are cheap and pure,
-        // and a second call cannot disagree with the first.
+        // Validate the workspace before queueing or registering a session
+        // lock. A rejected request would otherwise leave an unused entry in
+        // the lock map. We can cheaply rebuild the same audit record when the
+        // run starts.
         workspace_bootstrap_audit_record(session_id, &workspace).map_err(|source| {
             AgentVmDaemonError::StartFailed {
                 session_id,
@@ -255,29 +214,18 @@ impl AgentVmDaemon {
             }
         })?;
 
-        // The bound, and the reason it is consulted here rather than alongside
-        // the wait it guards: past this line the run has a name, and a name its
-        // caller may already be acting on. So it is consulted in the same
-        // breath as the malformed-request answers above — a run writd will not
-        // queue learns so now, before it is told what it would have been
-        // called.
-        //
-        // It is also the last cheap thing, and everything after it is inside
-        // it. That ordering became load-bearing when admission started reading
-        // the host: `place` is held across the probes, so the number of
-        // requests that can have writd probing on their behalf at once is the
-        // number of runs it will admit, rather than the number of clients that
-        // can connect.
+        // Hold a place during the host probes so only a bounded number of
+        // requests can ask for them at once.
         let place = state
             .agent_run_slots
             .enqueue()
             .map_err(AgentVmDaemonError::AgentRunQueueFull)?;
 
-        // What this run's session may start as. Under the locked profile this
-        // is five host probes; under the others it is a match on the
-        // configured spelling and costs nothing.
         let admitted = self.admitted_profile().await?;
 
+        // Keep queued runs in memory. A crash here would strand an open audit
+        // session because recovery can only find sessions with a saved VM
+        // record.
         let registration = self.register_accepted_agent_run(session_id);
         Ok(AcceptedAgentRun {
             session_id,
@@ -294,30 +242,17 @@ impl AgentVmDaemon {
         })
     }
 
-    /// Start an accepted run: wait for a slot, record it, and boot its VM.
+    /// Wait for a slot, open the audit session and boot the VM for an
+    /// accepted run. There is no deadline on the queue wait.
     ///
-    /// This is the slow half, and the half nobody is necessarily listening to —
-    /// `StartAgentRun` answers from [`Self::accept_agent_run_session`] and runs
-    /// this in the background. A failure here therefore has to be legible
-    /// *afterwards*, not just returned: it leaves the audit session closed with
-    /// an unpaired `agent_run` row, which is this codebase's established reading
-    /// of "this run did not complete", plus an error-level log line.
+    /// A stop while queued returns
+    /// [`AgentVmDaemonError::AgentRunStoppedBeforeStart`] and leaves no audit
+    /// record. Once startup begins, a stop waits for startup to finish and
+    /// then tears down the session. Workspace setup can take twenty minutes,
+    /// so the CLI may time out while the stop is pending.
     ///
-    /// Waits for a slot however long it takes. There is no per-caller budget
-    /// because there is no caller with a deadline: the socket client has already
-    /// been answered, and `RunAgent`'s VM arm holds its connection for the whole
-    /// run by design. A queued run cannot outlive the operator's patience
-    /// unnoticed — it is stoppable by name from the moment it is accepted.
-    ///
-    /// "Stoppable" reaches exactly as far as the queue. Past the claim below
-    /// this holds the session lock through `start_session_after_audit_opened`,
-    /// whose workspace bootstrap is allowed twenty minutes, and `stop_session`
-    /// wants that same lock — so a stop arriving mid-start does not interrupt
-    /// it, it waits and then tears down what the start produced. That is
-    /// correct and it is what the old shape did too, but it outlasts the CLI's
-    /// call timeout, so the operator's stop can report a timeout against a start
-    /// that is still going. Interrupting a start in progress is a separate
-    /// question, and one `start_session` shares.
+    /// If boot fails after the run is recorded, the daemon tries to close the
+    /// audit session. The run then has no recorded outcome.
     pub async fn complete_agent_run_session<S: SecretStore + Send + Sync + 'static>(
         &self,
         state: Arc<BrokerState<S>>,
@@ -337,12 +272,9 @@ impl AgentVmDaemon {
             mut registration,
         } = accepted;
 
-        // Two ways to learn this run was stopped while it queued, and both are
-        // needed. This one wakes the wait, so a stop does not leave the run
-        // sitting in the queue — holding admission that the refusal message in
-        // `AgentRunQueueFull` counts — until some unrelated run happens to
-        // finish. The check under the session lock below is the one that makes
-        // it *correct*; this one makes it prompt.
+        // Wake on cancellation so the run gives up its place immediately. A
+        // slot may become available at the same time, so check again under
+        // the lock below.
         let run_slot = tokio::select! {
             slot = place.wait_for_slot() => slot,
             // `Infallible` payload: the only way this resolves is the sender
@@ -356,14 +288,9 @@ impl AgentVmDaemon {
         let outcome = async {
             let _session_guard = session_lock.lock().await;
 
-            // The decisive check, and the reason it is here rather than before
-            // the lock: `stop_session` clears this registration while holding
-            // the same lock. So either this claim wins, and the stop that
-            // follows blocks until the start finishes and then tears down a
-            // real session; or the stop wins, and this finds nothing and
-            // abandons before recording anything. There is no ordering in which
-            // a stopped run still boots a VM, which is the property the early
-            // reply is worth having.
+            // Both start and stop take this lock before removing the entry.
+            // If stop got here first, there is nothing to start. Otherwise
+            // stop waits until startup finishes.
             if !self.accepted_agent_runs.take(session_id) {
                 return Err(AgentVmDaemonError::AgentRunStoppedBeforeStart { session_id });
             }
@@ -433,11 +360,9 @@ impl AgentVmDaemon {
         outcome
     }
 
-    /// Accept a run and start it, as one await.
-    ///
-    /// For callers that hold their client for the whole run and so have nothing
-    /// to do with the ids any earlier. `StartAgentRun` deliberately does not use
-    /// this: it answers from the accept and completes in the background.
+    /// Queue the run and wait for its VM to start. To return the IDs before a
+    /// slot opens, use [`Self::accept_agent_run_session`] and
+    /// [`Self::complete_agent_run_session`] separately.
     #[allow(clippy::too_many_arguments)]
     pub async fn start_agent_run_session<S: SecretStore + Send + Sync + 'static>(
         &self,
@@ -489,6 +414,14 @@ impl AgentVmDaemon {
         self.accepted_agent_runs.entries().len()
     }
 
+    /// Cancel a queued run or shut down a managed VM and its broker. If
+    /// startup is already under way, wait for it to finish before tearing
+    /// down the session.
+    ///
+    /// A queued run releases its place when it handles the cancellation. A
+    /// replacement request may briefly find the queue full. For a started
+    /// session, a cleanup failure leaves the record available for another
+    /// stop or a retry at the next boot. An unknown ID is an error.
     pub async fn stop_session<S: SecretStore + Send + Sync + 'static>(
         &self,
         state: &Arc<BrokerState<S>>,
@@ -772,22 +705,10 @@ impl AgentVmDaemon {
         }
     }
 
-    /// Start a locked session's VM, release it, and wait for what it reports.
-    ///
-    /// The shared prefix has run and the broker is listening, which is what
-    /// `broker` is: the release is how a locked guest learns the broker
-    /// exists, because this profile has no broker-ready file for it to wait
-    /// on. What is left is [`run_locked_start`]'s sequence — create, read
-    /// back, start, install the attached anchor, wait for `security-ready`,
-    /// record, release — and then the post-release wait, which here is
-    /// another read of the guest's log rather than a `container exec`. A
-    /// locked session therefore has no `exec` in its life at all.
-    ///
-    /// The two waits are two channels because they have two standings. The
-    /// first reads a log with one trusted writer for the fact that gates the
-    /// release; the second reads a log that repository-controlled code is
-    /// writing to, for an outcome that ends this wait and reaches an operator
-    /// and does nothing else.
+    /// Start a locked VM once the broker is listening, release the guest and
+    /// wait for its bootstrap result. The initializer is the only writer of
+    /// the log before release. After release, repository code can write to
+    /// it, so the result can inform the operator but cannot grant access.
     async fn run_locked_session(
         &self,
         plan: &AgentVmSessionPlan,
@@ -1025,24 +946,17 @@ impl AgentVmDaemon {
         Ok(())
     }
 
-    /// Treat every persisted session as a cleanup obligation and drive it to
-    /// completion: tear down the VM/firewall/network via the persisted facts and
-    /// close the audit row (revoking broker authority) — each attempted regardless
-    /// of the other's outcome — then remove the per-session material dir (copied
-    /// secrets), and finally remove the state record.
+    /// Clean up saved sessions before [`crate::server::run_with_agent_vm`]
+    /// accepts connections. Starting a new session during cleanup could let
+    /// it claim a subnet that an old VM still uses.
     ///
-    /// MUST be called before [`crate::server::run_with_agent_vm`] begins
-    /// accepting connections. Subnet selection in `start_session` is driven
-    /// by `state_store.load_all()`; accepting new starts before reconcile
-    /// completes would race the new session against the persisted one that
-    /// is about to be freed, either colliding on the subnet index (rejected,
-    /// noisy) or — worse — letting the new session win and leaking the old
-    /// VM's network.
+    /// For each session, try to close the audit record and tear down its VM,
+    /// firewall and network. Remove the broker’s files and then the session
+    /// record only after both steps succeed.
     ///
-    /// Per-session failures are collected into the report; the sweep keeps
-    /// going. A failed session keeps its state record so the next boot
-    /// retries. `LoadAll` failure aborts before any session is touched and
-    /// is surfaced as the outer `Err`.
+    /// An error loading the records stops cleanup before it begins. Otherwise
+    /// the report lists each success and failure. Failed sessions keep their
+    /// records for the next boot.
     pub async fn reconcile_persisted_sessions(
         &self,
         audit: &Arc<AuditLog>,
@@ -1136,6 +1050,12 @@ impl AgentVmDaemon {
         Ok(())
     }
 
+    /// List saved sessions, including any still starting or awaiting cleanup.
+    /// Runs waiting for a slot have no saved record and do not appear here.
+    ///
+    /// The list can change while a session starts or stops. An unreadable
+    /// record fails the whole request. A session without an attached broker
+    /// has unknown network health.
     pub async fn list_sessions(&self) -> Result<Vec<AgentVmSessionInfo>, AgentVmDaemonError> {
         // Listing is observational. Avoid the lifecycle mutex so an operator
         // can inspect persisted cleanup obligations while a start/stop is slow
@@ -1179,10 +1099,9 @@ impl AgentVmDaemon {
             .collect())
     }
 
-    /// The guest environment variables shared by both broker placements: the
-    /// broker URL and bearer token the agent authenticates with, the nix-cache
-    /// proxy and trust config (served by the broker wherever it runs), the
-    /// egress-gate IPv6 posture, and the strict pre-warm substituter when set.
+    /// Build the guest environment for either broker placement. Include the
+    /// broker credentials, Nix cache settings and the IPv6 check to run at
+    /// boot.
     fn build_agent_guest_env(
         &self,
         ipv6_mode: Ipv6IsolationMode,
@@ -1477,22 +1396,10 @@ impl AgentVmDaemon {
         )?)
     }
 
-    /// The `broker_placement = vm` start arm: bring up a dedicated broker VM, point
-    /// the agent VM at it, and reap everything on any failure.
-    ///
-    /// Unlike the host arm there is no in-process broker. The broker VM must come
-    /// up first (it creates the shared `--internal` network the agent joins), so
-    /// the order is: reserve the subnet (claim, under the lock) → materialise the
-    /// broker session material + launch the broker VM (unlocked, slow) → discover
-    /// its IP → boot the agent VM with the broker URL + bearer + PF allow target →
-    /// promote to Running → release and wait for bootstrap.
-    ///
-    /// The agent boot uses `start_agent_vm_session` + `mark_running` rather than
-    /// `complete_agent_vm_session_start`: the latter removes the claimed record on
-    /// a boot failure, but here the record (Vm placement) is exactly what lets one
-    /// `cleanup_failed_started_session` reap the agent VM *and* the broker VM and
-    /// its material (see the persisted-state teardown). So any failure past the
-    /// claim routes through that single rollback.
+    /// Start a dedicated broker VM before its agent. The broker creates their
+    /// shared network and supplies the address the agent needs. Keep the
+    /// session record until cleanup can account for both VMs and the broker’s
+    /// files.
     async fn start_vm_broker_session<S: SecretStore + Send + Sync + 'static>(
         &self,
         ipv6_mode: Ipv6IsolationMode,

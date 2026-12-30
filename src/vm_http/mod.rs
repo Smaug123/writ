@@ -1,8 +1,12 @@
-//! VM-facing broker HTTP endpoint.
+//! Serve one guest VM's requests to the broker over HTTP.
 //!
-//! This is deliberately separate from the host Unix-socket protocol. The VM
-//! endpoint authenticates one managed agent VM session with a bearer secret and
-//! a source-subnet check, then exposes only VM-safe broker operations.
+//! The broker checks the source subnet and session token before handling a
+//! request. Guests can use operations such as Git clone and Nix cache downloads.
+//! The host controls the session over a separate Unix socket.
+//!
+//! Call [`prepare_vm_http_session_with_agent_runs`] to reserve a port and
+//! generate a token. Install the packet filter rules and configure the guest with
+//! the matching port and token before calling [`PreparedVmHttpSession::spawn`].
 
 mod agent_runs;
 mod broker_effect;
@@ -75,6 +79,8 @@ const VM_HTTP_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 const EPHEMERAL_BIND_ATTEMPTS: usize = 32;
 const MAX_VM_HTTP_CONNECTIONS: usize = 256;
 
+/// Which session owns the endpoint, which source addresses may use it and how the
+/// guest authenticates.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VmHttpSession {
     session_id: SessionId,
@@ -82,25 +88,27 @@ pub struct VmHttpSession {
     bearer_token: VmHttpBearerToken,
 }
 
+/// A secret shared by the broker and one guest. `Debug` redacts it.
 #[derive(Clone, Eq, PartialEq)]
 pub struct VmHttpBearerToken(String);
 
+/// A TCP listener holding the broker port open before the server starts accepting
+/// requests.
 #[derive(Debug)]
 pub struct BoundVmHttpListener {
     listener: TcpListener,
     broker_port: BrokerPort,
 }
 
+/// The request details used to choose a route and authenticate a guest before
+/// reading the body.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VmHttpRequest {
     method: String,
     target: String,
     authorization: Option<String>,
     content_length: Option<usize>,
-    /// What the guest declared about its VM-HTTP contract version, parsed once
-    /// at the boundary beside `authorization` rather than re-derived from
-    /// `headers` wherever it is wanted. Parse, don't validate: the dispatcher
-    /// matches on a value.
+    /// The contract version declared in the headers, if any.
     contract: GuestContract,
     headers: Vec<VmHttpHeader>,
     peer_addr: SocketAddr,
@@ -112,6 +120,8 @@ struct VmHttpHeader {
     value: String,
 }
 
+/// Where the broker listens and which Git, Nix and model services it offers to a
+/// guest.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VmHttpRuntimeConfig {
     bind_addr: Ipv4Addr,
@@ -122,19 +132,16 @@ pub struct VmHttpRuntimeConfig {
     openai_proxy: Option<VmHttpOpenAiProxyConfig>,
     git_push_staging_root: PathBuf,
     git_push_body_limits: VmGitPushBodyLimits,
-    /// Flake-input provisioning. `None` disables the `/v1/nix/flake/provision`
-    /// endpoint (it answers `404`); it is enabled only when the `(repo, rev)`
-    /// mirror cache that backs it is configured, since provisioning re-derives
-    /// the checkout from a retained mirror.
+    /// Provisioning needs a retained mirror from which to check out the flake.
     flake_provision: Option<VmHttpFlakeProvisionConfig>,
-    /// The operator-managed pre-warm cache dir, when configured. The serving
-    /// side only sees the role-agnostic ordered dir list inside `nix_cache`;
-    /// this records the *role* so the daemon can tell whether pre-warming is in
-    /// effect (and so advertise the strict `/v1/nix/prewarm` substituter to the
-    /// guest warm). `None` leaves the warm on the proxied view, as before.
+    /// The cache service sees only a list of directories. Keep the role of this
+    /// directory here so the daemon knows when to advertise the local-only
+    /// `/v1/nix/prewarm` route to the guest.
     nix_prewarm_cache_dir: Option<PathBuf>,
 }
 
+/// A bound listener and its services. No request is handled until
+/// [`Self::spawn`].
 pub struct PreparedVmHttpSession<S: SecretStore + Send + Sync + 'static> {
     listener: BoundVmHttpListener,
     session: VmHttpSession,
@@ -146,6 +153,7 @@ pub struct PreparedVmHttpSession<S: SecretStore + Send + Sync + 'static> {
     flake_provision: Option<VmHttpFlakeProvisionService<S>>,
 }
 
+/// The model services enabled for this session.
 pub(in crate::vm_http) struct VmHttpProxies<S: SecretStore + Send + Sync + 'static> {
     pub(in crate::vm_http) claude: Option<VmHttpClaudeProxyService<S>>,
     pub(in crate::vm_http) openai: Option<VmHttpOpenAiProxyService<S>>,
@@ -170,6 +178,8 @@ struct VmHttpServices<S: SecretStore + Send + Sync + 'static> {
     flake_provision: Option<VmHttpFlakeProvisionService<S>>,
 }
 
+/// Owns the server task. Call [`Self::shutdown`] to wait for it to exit and
+/// observe errors. Dropping the handle aborts the task.
 pub struct RunningVmHttpSession {
     broker_port: BrokerPort,
     bearer_token: VmHttpBearerToken,
@@ -177,50 +187,37 @@ pub struct RunningVmHttpSession {
     task: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
 }
 
-/// Proof that a session's broker is up and naming the port it answers on.
+/// Evidence that the broker has started on a particular port.
 ///
-/// The only constructor is [`RunningVmHttpSession::listening`], and the only
-/// way to a [`RunningVmHttpSession`] is [`PreparedVmHttpSession::spawn`], so
-/// the value cannot be produced by a caller that has not started the broker.
-///
-/// It exists because the locked profile has no broker-ready file: being
-/// released *is* how a locked guest learns the broker exists, so a release
-/// ordered before the broker is up gives the guest an egress gate whose
-/// positive control has nothing to connect to. A doc comment saying "release
-/// last" is the shape Stage E1 refused for the release signal, and this is
-/// the same move — the ordering is a value the earlier step produces.
+/// A locked guest tries to reach the broker as soon as it is released. Obtain
+/// this value from [`RunningVmHttpSession::listening`] so the launcher can check
+/// the port against the guest's start plan before release.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct BrokerListening {
     broker_port: BrokerPort,
 }
 
 impl BrokerListening {
-    /// Claim a broker is listening without having started one.
-    ///
-    /// `#[cfg(test)]`, so it is not a hole in the guarantee: production code
-    /// cannot name it, and a test of the locked start need not stand a broker
-    /// up to reach the code under test.
+    /// Let a test exercise the locked guest's startup without running a server.
     #[cfg(test)]
     pub(crate) fn claimed_for_test(broker_port: BrokerPort) -> Self {
         Self { broker_port }
     }
 
-    /// The port the broker this proof is about answers on.
-    ///
-    /// Carried so a holder's claim is about one session's broker rather than
-    /// "some broker somewhere": the locked start checks it against the port
-    /// its own plan advertises to the guest.
+    /// The port to compare with the one advertised to the guest.
     pub fn broker_port(&self) -> BrokerPort {
         self.broker_port
     }
 }
 
+/// Whether the request passed the session's source and credential checks.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum VmHttpAuthorization {
     Allow,
     Deny(VmHttpAuthError),
 }
 
+/// Why the request failed authentication.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum VmHttpAuthError {
     MissingCredentials,
@@ -228,6 +225,7 @@ pub enum VmHttpAuthError {
     SourceOutsideSessionSubnet,
 }
 
+/// Why a supplied session token cannot be used.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum VmHttpConfigError {
     #[error("VM HTTP bearer token must not be empty")]
@@ -236,6 +234,7 @@ pub enum VmHttpConfigError {
     InvalidBearerToken,
 }
 
+/// Why the broker could not reserve a listener.
 #[derive(Debug, thiserror::Error)]
 pub enum VmHttpBindError {
     #[error("cannot bind VM HTTP listener: {0}")]
@@ -244,6 +243,7 @@ pub enum VmHttpBindError {
     NoAllowedPort { attempts: usize, min: u16, max: u16 },
 }
 
+/// Why the broker could not prepare the listener or its HTTP clients.
 #[derive(Debug, thiserror::Error)]
 pub enum VmHttpRuntimeError {
     #[error(transparent)]
@@ -254,6 +254,7 @@ pub enum VmHttpRuntimeError {
     OpenAiProxyClient(reqwest::Error),
 }
 
+/// An error reported while waiting for the broker task to finish.
 #[derive(Debug, thiserror::Error)]
 pub enum VmHttpRuntimeShutdownError {
     #[error("VM HTTP task join failed: {0}")]
@@ -325,6 +326,7 @@ enum VmHttpDispatch {
 }
 
 impl VmHttpSession {
+    /// Associate a session with its guest subnet and secret.
     pub fn new(
         session_id: SessionId,
         source_ipv4: Ipv4Cidr,
@@ -337,20 +339,24 @@ impl VmHttpSession {
         }
     }
 
+    /// Session to which the broker attributes requests.
     pub fn session_id(&self) -> SessionId {
         self.session_id
     }
 
+    /// IPv4 subnet from which requests may arrive.
     pub fn source_ipv4(&self) -> Ipv4Cidr {
         self.source_ipv4
     }
 
+    /// The secret the guest must present to the broker.
     pub fn bearer_token(&self) -> &VmHttpBearerToken {
         &self.bearer_token
     }
 }
 
 impl VmHttpBearerToken {
+    /// Create a fresh random token for one guest session.
     pub fn generate() -> Self {
         Self(format!(
             "writ-vm-{}{}",
@@ -359,6 +365,8 @@ impl VmHttpBearerToken {
         ))
     }
 
+    /// Check a supplied token. It must contain at least one character and use
+    /// only ASCII letters, digits, `-`, `.`, `_` and `~`.
     pub fn new(raw: impl Into<String>) -> Result<Self, VmHttpConfigError> {
         let raw = raw.into();
         if raw.is_empty() {
@@ -370,6 +378,7 @@ impl VmHttpBearerToken {
         Ok(Self(raw))
     }
 
+    /// The unredacted token, without the `Bearer ` prefix.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -382,20 +391,26 @@ impl std::fmt::Debug for VmHttpBearerToken {
 }
 
 impl BoundVmHttpListener {
+    /// The reserved port to include in the packet filter rules.
     pub fn broker_port(&self) -> BrokerPort {
         self.broker_port
     }
 
+    /// The listener's local address and port as reported by the OS.
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
         self.listener.local_addr()
     }
 
+    /// Take ownership of the bound TCP socket.
     pub fn into_listener(self) -> TcpListener {
         self.listener
     }
 }
 
 impl VmHttpRequest {
+    /// Assemble a request without a body length or contract declaration. Pass the
+    /// full `Authorization` header value, including the scheme, and the address
+    /// of the connecting peer.
     pub fn new(
         method: impl Into<String>,
         target: impl Into<String>,
@@ -416,6 +431,7 @@ impl VmHttpRequest {
         }
     }
 
+    /// The remote end of the TCP connection.
     pub fn peer_addr(&self) -> SocketAddr {
         self.peer_addr
     }
@@ -471,6 +487,8 @@ impl<S: SecretStore + Send + Sync + 'static> Clone for VmHttpServices<S> {
 }
 
 impl VmHttpRuntimeConfig {
+    /// Configure the listener and Git and Nix services. Both model proxies and
+    /// flake provisioning start disabled.
     pub fn new(
         bind_addr: Ipv4Addr,
         broker_port_range: BrokerPortRange,
@@ -517,78 +535,89 @@ impl VmHttpRuntimeConfig {
         self
     }
 
+    /// Settings for `/v1/nix/flake/provision`, if enabled.
     pub fn flake_provision(&self) -> Option<&VmHttpFlakeProvisionConfig> {
         self.flake_provision.as_ref()
     }
 
-    /// Record the configured pre-warm cache dir (see the field docs). The same
-    /// path must already lead the nix-cache config's ordered local dir list;
-    /// this records only the role.
+    /// Tell the daemon which directory contains packages prepared for the guest.
+    /// Put it first in the Nix cache configuration as well. This method alone
+    /// does not change where the cache service looks.
     pub fn with_nix_prewarm_cache_dir(mut self, dir: Option<PathBuf>) -> Self {
         self.nix_prewarm_cache_dir = dir;
         self
     }
 
+    /// Directory of packages prepared for the guest, if configured.
     pub fn nix_prewarm_cache_dir(&self) -> Option<&Path> {
         self.nix_prewarm_cache_dir.as_deref()
     }
 
+    /// Host address on which to listen for guest requests.
     pub fn bind_addr(&self) -> Ipv4Addr {
         self.bind_addr
     }
 
+    /// Ports available when preparing a listener for a new session.
     pub fn broker_port_range(&self) -> BrokerPortRange {
         self.broker_port_range
     }
 
+    /// Settings used to clone repositories for guests.
     pub fn git_clone(&self) -> &VmHttpGitCloneConfig {
         &self.git_clone
     }
 
+    /// Cache sources and limits used for Nix requests.
     pub fn nix_cache(&self) -> &VmHttpNixCacheConfig {
         &self.nix_cache
     }
 
+    /// Settings for forwarding requests to Anthropic, if enabled.
     pub fn claude_proxy(&self) -> Option<&VmHttpClaudeProxyConfig> {
         self.claude_proxy.as_ref()
     }
 
+    /// Settings for forwarding requests to OpenAI, if enabled.
     pub fn openai_proxy(&self) -> Option<&VmHttpOpenAiProxyConfig> {
         self.openai_proxy.as_ref()
     }
 
+    /// Directory where pushes wait for approval.
     pub fn git_push_staging_root(&self) -> &Path {
         &self.git_push_staging_root
     }
 
+    /// Size limits for incoming Git push requests.
     pub fn git_push_body_limits(&self) -> VmGitPushBodyLimits {
         self.git_push_body_limits
     }
 }
 
 impl<S: SecretStore + Send + Sync + 'static> PreparedVmHttpSession<S> {
+    /// The reserved port to include in the guest configuration and packet filter
+    /// rules.
     pub fn broker_port(&self) -> BrokerPort {
         self.listener.broker_port()
     }
 
+    /// The session secret to pass to the guest.
     pub fn bearer_token(&self) -> &VmHttpBearerToken {
         self.session.bearer_token()
     }
 
+    /// The session whose requests this listener will accept.
     pub fn session(&self) -> &VmHttpSession {
         &self.session
     }
 
+    /// The bound address and port before starting the server task.
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
         self.listener.local_addr()
     }
 
-    /// Start accepting VM HTTP requests.
-    ///
-    /// Call this only after installing PF rules for [`Self::broker_port`] and
-    /// after the VM start plan has the matching bearer token. The prepared
-    /// listener is already bound before `spawn`, but no guest connection can be
-    /// accepted until this method hands the listener to the runtime task.
+    /// Start accepting guest requests. First install the packet filter rules for
+    /// [`Self::broker_port`] and put [`Self::bearer_token`] in the VM start plan.
     pub fn spawn(self) -> RunningVmHttpSession {
         let broker_port = self.listener.broker_port();
         let bearer_token = self.session.bearer_token().clone();
@@ -614,27 +643,25 @@ impl<S: SecretStore + Send + Sync + 'static> PreparedVmHttpSession<S> {
 }
 
 impl RunningVmHttpSession {
+    /// The port reserved for this session.
     pub fn broker_port(&self) -> BrokerPort {
         self.broker_port
     }
 
-    /// Say that this broker is accepting, in a form another step can take as
-    /// a precondition. See [`BrokerListening`].
+    /// Obtain the evidence needed to release a locked guest. This does not probe
+    /// the server.
     pub fn listening(&self) -> BrokerListening {
         BrokerListening {
             broker_port: self.broker_port,
         }
     }
 
+    /// The session secret the server expects from the guest.
     pub fn bearer_token(&self) -> &VmHttpBearerToken {
         &self.bearer_token
     }
 
-    /// Request graceful shutdown and wait for the VM HTTP runtime task to exit.
-    ///
-    /// Prefer this explicit path during lifecycle teardown. Dropping the handle
-    /// still signals shutdown and aborts the task as a last-resort cleanup path,
-    /// but `shutdown` is the path that observes runtime failures.
+    /// Signal shutdown and wait for the server task, returning any failure.
     pub async fn shutdown(mut self) -> Result<(), VmHttpRuntimeShutdownError> {
         let _ = self.shutdown.send(true);
         if let Some(task) = self.task.take() {
@@ -653,6 +680,8 @@ impl Drop for RunningVmHttpSession {
     }
 }
 
+/// Reserve a free port in `allowed_ports`. The broker first tries ports assigned
+/// by the OS, then searches the range itself.
 pub async fn bind_ephemeral_vm_http_listener(
     bind_addr: Ipv4Addr,
     allowed_ports: BrokerPortRange,
@@ -698,12 +727,9 @@ pub async fn bind_ephemeral_vm_http_listener(
     Err(VmHttpBindError::NoAllowedPort { attempts, min, max })
 }
 
-/// Bind the VM HTTP listener on a *specific* broker port (vs.
-/// [`bind_ephemeral_vm_http_listener`], which lets the OS pick within a range).
-///
-/// Used when the broker URL must be known ahead of time rather than discovered
-/// after binding — e.g. a broker that runs in its own VM, whose `host:port` the
-/// host launcher hands to the agent VM before the broker is reachable.
+/// Reserve a specific broker port. For example, when the broker runs in its own
+/// VM the launcher may need to tell the guest which port to use before the broker
+/// starts.
 pub async fn bind_vm_http_listener(
     bind_addr: Ipv4Addr,
     port: BrokerPort,
@@ -715,12 +741,11 @@ pub async fn bind_vm_http_listener(
     })
 }
 
-/// Bind and prepare a per-session VM HTTP runtime without accepting traffic.
+/// Reserve a port in the configured range, generate a session token and prepare
+/// the services. Pass `None` to disable agent runs or Git pushes.
 ///
-/// The returned listener owns a concrete broker port before the VM is started.
-/// Lifecycle code should install PF rules for [`PreparedVmHttpSession::broker_port`],
-/// pass [`PreparedVmHttpSession::bearer_token`] to the guest, and only then
-/// call [`PreparedVmHttpSession::spawn`].
+/// Use the port and token to configure the firewall and guest before calling
+/// [`PreparedVmHttpSession::spawn`].
 pub async fn prepare_vm_http_session_with_agent_runs<S: SecretStore + Send + Sync + 'static>(
     state: Arc<BrokerState<S>>,
     config: &VmHttpRuntimeConfig,
@@ -743,16 +768,11 @@ pub async fn prepare_vm_http_session_with_agent_runs<S: SecretStore + Send + Syn
     )
 }
 
-/// Assemble a per-session VM HTTP runtime on an already-bound listener with a
-/// caller-supplied bearer token.
+/// Prepare the services on a listener the caller has already bound. Use this when
+/// the launcher has selected both the port and token in advance, for example when
+/// starting the broker and agent in separate VMs.
 ///
-/// [`prepare_vm_http_session_with_agent_runs`] is the host-broker path: it binds
-/// an ephemeral port and generates the bearer itself, since the daemon owns both.
-/// This variant takes the listener and bearer as inputs, for when both must be
-/// fixed ahead of time and shared — e.g. a broker that runs in its own VM
-/// (`broker_placement = vm`), where the host launcher hands the *same* broker URL
-/// (a fixed port) and bearer token to the agent VM. The service assembly is
-/// identical; only how the listener and bearer are obtained differs.
+/// Call [`PreparedVmHttpSession::spawn`] to start serving requests.
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_vm_http_session_on_listener<S: SecretStore + Send + Sync + 'static>(
     state: Arc<BrokerState<S>>,
@@ -874,6 +894,12 @@ async fn run_vm_http_runtime_until_shutdown<S: SecretStore + Send + Sync + 'stat
     Ok(())
 }
 
+/// Check the peer's IPv4 address against the session subnet, then check the
+/// route's credentials. Nix uses HTTP Basic with [`VM_NIX_BASIC_LOGIN`] and the
+/// token as its password. Other routes expect a bearer token.
+///
+/// An allowed request still needs the handler's permission for the requested
+/// operation.
 pub fn authorize_vm_http_request(
     session: &VmHttpSession,
     request: &VmHttpRequest,
@@ -1261,20 +1287,15 @@ fn log_vm_http_request(session: &VmHttpSession, method: &str, target: &str, stat
     );
 }
 
-/// Refuse a request whose guest declares a contract this broker does not speak.
-///
-/// `None` — the overwhelmingly common answer — means "carry on": the route is
-/// exempt, or the declaration matches.
-///
-/// This is guest-*declared*, so it is skew protection between builds we control
-/// and not a security control: a compromised guest can claim any version it
-/// likes. The security boundary is unchanged — the broker re-validates every
-/// field of every request before using host authority.
+/// Return a refusal if a required version is missing or incompatible. Return
+/// `None` for a match or an exempt route.
 fn refuse_contract_mismatch(
     route: &VmHttpRoute,
     request: &VmHttpRequest,
     session: &VmHttpSession,
 ) -> Option<VmHttpResponse> {
+    // The guest can claim any version. This catches mismatched builds. Each
+    // handler still has to check its inputs and permissions.
     match route.contract_check() {
         ContractCheck::Exempt(_) => None,
         ContractCheck::Required => {
@@ -1330,28 +1351,8 @@ fn auth_error_response(scheme: VmHttpAuthScheme, err: VmHttpAuthError) -> VmHttp
     }
 }
 
-/// Dispatch an authenticated request to its resolved route.
-///
-/// The `match` is exhaustive over [`VmHttpRoute`], so a new route is a compile
-/// error until it is handled here, and a `Brokered` arm reaches its effect's IO
-/// only through a writer that owns the whole audit pair. That is what makes
-/// "every effect is audited" a property of the routing table rather than of each
-/// handler remembering.
-///
-/// Which writer depends on whether the effect confers authority, and both are
-/// pair-forcing:
-///
-/// - **Two-phase**, via the `broker_effect` driver: the driver holds the
-///   `#[must_use]` guard across the effect, so the request row is durable
-///   *before* the effect and the outcome cannot be skipped. Every arm below but
-///   one.
-/// - **Coalesced**, via `AuditLog::record_effect_coalesced`: one commit for both
-///   rows, used where the effect grants nothing and so needs no pre-durable
-///   request row. `NixCache` is the one arm on this path — it calls its handler
-///   directly rather than the driver, which is why the driver is not the
-///   universal statement here. (The plan's `Durability::Coalesced` driver path
-///   would fold it in; the guarantee is the same either way, since the coalesced
-///   writer is atomic.)
+/// Dispatch an authenticated request. Each brokered operation records both a
+/// request and an outcome.
 async fn route_authenticated_vm_http_request<S>(
     route: &VmHttpRoute,
     session: &VmHttpSession,
@@ -1362,6 +1363,8 @@ async fn route_authenticated_vm_http_request<S>(
 where
     S: SecretStore + Send + Sync + 'static,
 {
+    // Match every route explicitly so adding a route also requires deciding which
+    // handler owns the audit entries.
     match route {
         VmHttpRoute::Brokered(BrokeredRoute::NixCache) => {
             // The cache serve grants nothing, so its pair is written in one

@@ -1,16 +1,12 @@
-//! Process-execution primitive for the agent-VM lifecycle.
-//!
-//! [`ProcessInvocation`](super::ProcessInvocation) is the one place that turns
-//! a `(program, args)` pair into a spawned child and captures its output —
-//! plain, stdout-only, byte-bounded, or merged-tail. The lifecycle planners
-//! construct invocations (see [`super::AgentVmSessionPlan`]) and the
-//! orchestration/cleanup code runs them; this module holds only the execution
-//! mechanics. The `ProcessInvocation` struct itself, its error type, and the
-//! `BoundedOutput`/`CapturedTail` result types live in the parent module.
+//! Run the commands in a VM session plan. Choose how much output to keep
+//! based on what you need to read. For example, keep a complete, bounded JSON
+//! reply for an inspection or the final lines of a crash log for diagnosis.
 
 use super::*;
 
 impl ProcessInvocation {
+    /// Prepare a command without starting it. Pass each argument separately,
+    /// without shell quoting.
     pub fn new(
         program: impl Into<PathBuf>,
         args: impl IntoIterator<Item = impl Into<OsString>>,
@@ -29,6 +25,8 @@ impl ProcessInvocation {
         &self.args
     }
 
+    /// Return arguments for display, replacing invalid UTF-8. Use
+    /// [`Self::args`] to preserve the original bytes.
     pub fn args_lossy(&self) -> Vec<String> {
         self.args
             .iter()
@@ -36,6 +34,8 @@ impl ProcessInvocation {
             .collect()
     }
 
+    /// Format the command with shell quoting for logs or a dry run. Paths and
+    /// arguments that contain invalid UTF-8 may lose information.
     pub fn display_shell(&self) -> String {
         std::iter::once(shell_quote(&self.program.display().to_string()))
             .chain(
@@ -47,6 +47,9 @@ impl ProcessInvocation {
             .join(" ")
     }
 
+    /// Run the command and wait for success. On failure, distinguish a
+    /// command that never started from one that ran and may already have
+    /// changed the host.
     pub fn run(&self) -> Result<(), ProcessInvocationError> {
         let output = self.output()?;
         if output.status.success() {
@@ -55,9 +58,8 @@ impl ProcessInvocation {
         Err(self.failed_from_output(output))
     }
 
-    /// Run the invocation and return its captured stdout on success (used to
-    /// parse `container inspect` output). Errors identically to [`Self::run`] on
-    /// a non-zero exit.
+    /// Return standard output on success. A non-zero exit returns the same
+    /// error as [`Self::run`].
     pub fn run_capturing_stdout(&self) -> Result<String, ProcessInvocationError> {
         let output = self.output()?;
         if output.status.success() {
@@ -67,29 +69,14 @@ impl ProcessInvocation {
         }
     }
 
-    /// Run the invocation via `tokio::process` and capture both streams and the
-    /// exit status, capping each stream at `max_bytes` — unlike
-    /// [`Self::run_capturing_stdout`], a non-zero exit does not discard the output.
+    /// Capture up to `max_bytes` each from standard output and standard
+    /// error. A non-zero exit still returns the captured output. Check
+    /// `status` to see how the command ended. Starting the command or reading
+    /// its output can fail.
     ///
-    /// Two properties matter for the broker readiness path:
-    /// - **Bounded memory.** At most `max_bytes` per stream is buffered; a child
-    ///   that keeps writing past the cap is killed rather than drained, so a
-    ///   chatty process cannot force an unbounded host allocation. `truncated`
-    ///   records whether the cap was hit and `status` is `None` if the child was
-    ///   killed before exiting.
-    /// - **Cancellation kills the child.** `kill_on_drop(true)` means that if the
-    ///   caller drops this future (e.g. an outer `tokio::time::timeout` fires
-    ///   because `container inspect` wedged), the child process is killed instead
-    ///   of leaking.
-    ///
-    /// Only a failure to *spawn* the process is an error; the caller inspects
-    /// `status` itself.
-    ///
-    /// **Deadlock-free even for a one-sided flood.** Both streams are drained
-    /// concurrently with cancel-safe `read`s; the moment *either* buffer reaches
-    /// the cap the child is killed, so a child that floods one pipe past the OS
-    /// pipe buffer (and would otherwise block on the write we stopped draining,
-    /// never closing the other stream) cannot wedge the capture.
+    /// If either stream exceeds the limit, the reader sets `truncated` and
+    /// asks the child to stop. Dropping the future also stops the child. Set
+    /// an outer timeout for commands that may hang without producing output.
     pub async fn run_capturing_output_bounded(
         &self,
         max_bytes: usize,
@@ -189,15 +176,8 @@ impl ProcessInvocation {
         })
     }
 
-    /// Spawn the invocation with stdin closed and both streams piped, killed on
-    /// drop so that cancelling a capture future (e.g. via an outer
-    /// `tokio::time::timeout`) kills the child rather than leaking it. Shared by
-    /// the bounded capture readers.
-    ///
-    /// Goes through [`process_spawn::spawn_async`] so it retries a transient
-    /// `ETXTBSY` ("Text file busy") on the spawn, consistent with the sync
-    /// [`Self::output`] path — a freshly written tool racing a sibling thread's
-    /// `fork` would otherwise flakily fail the spawn.
+    /// Start a child with no input and both output streams piped. Dropping
+    /// the handle stops the child.
     async fn spawn_piped(&self) -> Result<tokio::process::Child, ProcessInvocationError> {
         let mut command = tokio::process::Command::new(&self.program);
         command
@@ -206,24 +186,20 @@ impl ProcessInvocation {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
+        // Use the shared retry for a transient `ETXTBSY`. This can happen if
+        // a sibling thread forks while we are preparing a newly written
+        // executable.
         process_spawn::spawn_async(&mut command)
             .await
             .map_err(|source| self.run_error(source))
     }
 
-    /// Capture the *last* `max_bytes` of the child's merged stdout+stderr — a
-    /// byte-exact tail. Unlike [`Self::run_capturing_output_bounded`], which
-    /// keeps the *head* and is right for output parsed from the start (e.g.
-    /// `container inspect` JSON), this keeps the *newest* bytes, which is what a
-    /// crash-log tail wants: the final lines carry the actual error.
+    /// Keep the last `max_bytes` of standard output and standard error
+    /// combined. Use this for a crash log when the final lines explain the
+    /// failure. If older bytes were discarded, `truncated` is true.
     ///
-    /// Both streams are drained to EOF (never stopped early), discarding all but
-    /// the last `max_bytes` via a ring buffer. Because we never stop draining, a
-    /// child flooding one pipe can neither block on a full pipe (no deadlock) nor
-    /// force an unbounded allocation (memory is bounded by `max_bytes`). Total
-    /// *work* on a pathologically chatty child is bounded by the caller's outer
-    /// timeout, which — via `kill_on_drop` — kills a runaway when the future is
-    /// dropped. `truncated` records whether any older bytes were discarded.
+    /// The reader keeps draining both streams until they close. Set a timeout
+    /// to bound how long it runs. Dropping the future stops the child.
     pub async fn run_capturing_merged_tail(
         &self,
         max_bytes: usize,

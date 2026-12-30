@@ -1,24 +1,14 @@
-//! Read-side primitive for observing an agent run's recorded outcome.
-//!
-//! [`wait_for_agent_run_outcome`] polls the audit log for the outcome row
-//! the guest POSTs to `/v1/agent-runs/<id>/outcome`; it drives no VM
-//! lifecycle. The parent daemon's synchronous `RunAgent` dispatch wires it
-//! between starting the run and reading the result.
+//! Wait for an agent to report its result through
+//! `/v1/agent-runs/<id>/outcome`. The broker writes the result to the audit
+//! log, which lets `RunAgent` read it without contacting the guest.
 
 use crate::agent_run::AgentRunId;
 
-/// Errors returned by [`wait_for_agent_run_outcome`].
-///
-/// `Timeout` carries the elapsed deadline rather than a free-form
-/// message so the synchronous `RunAgent` dispatch arm can
-/// format a stable operator-facing message and verifiers can assert on
-/// the structured fields. `Audit` propagates the underlying audit
-/// failure verbatim — a poll that surfaces an audit error is almost
-/// always a sign the broker is wedged (the in-memory SQLite handle is
-/// poisoned, the disk is gone), not a transient miss.
+/// Why the daemon stopped waiting for a result.
 #[derive(Debug, thiserror::Error)]
 pub enum WaitForAgentRunOutcomeError {
     #[error("agent run {run_id} did not complete within {timeout:?}")]
+    /// The request reached its deadline before a result appeared.
     Timeout {
         run_id: AgentRunId,
         timeout: std::time::Duration,
@@ -27,21 +17,12 @@ pub enum WaitForAgentRunOutcomeError {
     Audit(#[from] crate::audit::AuditError),
 }
 
-/// Poll the audit log for `run_id`'s outcome row until it appears, the
-/// audit lookup fails, or `timeout` elapses. The wait helper does not
-/// drive the VM's lifecycle — it is a one-shot read-side primitive for
-/// the synchronous-wait shape the `RunAgent` dispatch
-/// arm needs (the guest POSTs `/v1/agent-runs/<id>/outcome`, which
-/// writes the row from `route_agent_run_outcome_request`; this helper
-/// observes that write).
+/// Poll the audit log for `run_id` until a result appears, a lookup fails or
+/// `timeout` elapses. A timeout leaves the VM running.
 ///
-/// `poll_interval` bounds how often the audit table is queried; the
-/// final sleep is clamped to the remaining deadline so an oversized
-/// `poll_interval` cannot stretch the call past `timeout`. `Duration::ZERO`
-/// for either parameter is legal: with zero timeout the helper checks
-/// once and returns Timeout if the row is absent; with zero interval
-/// the helper spins (only sensible when the row is expected to be
-/// already present).
+/// A zero timeout checks once. A zero `poll_interval` polls continuously.
+/// Otherwise each pause lasts at most `poll_interval` or the time left before
+/// the deadline, whichever is shorter.
 pub async fn wait_for_agent_run_outcome(
     audit: &crate::audit::AuditLog,
     run_id: AgentRunId,

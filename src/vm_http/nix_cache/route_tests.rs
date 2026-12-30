@@ -1,8 +1,6 @@
-//! Example/edge-case tests for the Nix-cache request surface that needs no
-//! upstream: Basic-auth gating and challenge, the synthetic `nix-cache-info`
-//! and controlled-miss responses, the path classifier's rejection table, and
-//! the no-body guarantee. The arbitrary-input classification spec lives inline
-//! in `route.rs`.
+//! Exercise the cache without an upstream server. Check HTTP Basic
+//! authentication, allowed paths and methods, `nix-cache-info` replies and cache
+//! misses.
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 

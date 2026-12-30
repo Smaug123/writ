@@ -1,48 +1,23 @@
-//! Crash points: deterministic fault injection for the approve
-//! pipeline (and any future multi-store effect sequence).
+//! Simulate a crash or a change to the remote branch during push approval.
 //!
-//! Production code marks the boundary after every durable effect with
-//! `crash_point::point("name").await`. In non-test builds that call is
-//! an empty inline function — zero cost, zero behaviour, but visible
-//! and greppable at every call site. In test builds it consults a
-//! tokio task-local [`CrashPlan`]; with no plan installed it is still
-//! a no-op, so the rest of the suite never notices the points exist.
+//! Call `crash_point::point("name").await` after each change that survives a
+//! restart. The call does nothing outside a test with a plan installed.
 //!
-//! A harness installs a plan with [`run_until_crash`]: in counting
-//! mode the future runs to completion and the plan reports how many
-//! points it passed (and their names, in order); in crash mode the
-//! plan parks the future forever at the chosen point and
-//! `run_until_crash` **drops** it — abandoning all subsequent code,
-//! including error handling and cleanup, exactly as a crash would.
-//! The sweep pattern is: one counting run to learn `N`, then a crash
-//! run for each `k ∈ 0..N`. Adding a new point later automatically
-//! widens the sweep; no manual index list exists to go stale.
-//!
-//! A third mode, [`CrashPlan::act_at`], keeps the handler alive but
-//! runs an injected action at the chosen point — the *rival actor*:
-//! the world changes under the handler mid-pipeline (a branch moves,
-//! say) and the run continues to whatever outcome the production code
-//! reaches. Same points, same sweep pattern, different adversary.
+//! First run the operation to completion to count the points it visits. Then
+//! repeat the operation once per point. A crash plan stops at the chosen point and
+//! drops the future. A test can also change the remote state at a point and let
+//! approval continue.
 //!
 //! See `docs/design/approve-crash-injection-harness.md` for the full
-//! design. Two caveats from there are load-bearing:
+//! design. Two limits matter for these tests.
 //!
-//! * **Drop honesty.** Dropping a future runs `Drop` impls; a real
-//!   crash does not. This is sound only while no type on an
-//!   instrumented path performs *observable* cleanup in `Drop`
-//!   (`StagingRepo` deliberately has none). A reviewer adding a
-//!   self-cleaning guard type to an instrumented path must extend the
-//!   harness first.
-//! * **Spawn survival.** `tokio::spawn`ed work outlives the dropped
-//!   future but would not outlive a real crash, and task-locals do
-//!   not propagate into `tokio::spawn` or `spawn_blocking`. Points
-//!   must therefore live in the instrumented function's own async
-//!   control flow — after the `.await` on a `spawn_blocking`, never
-//!   inside its closure — and before any `tokio::spawn`.
+//! Dropping a future runs its destructors. A real crash would skip them. Extend
+//! the harness before adding a destructor that cleans up persistent state on a
+//! path under test.
 //!
-//! Review convention: **a new durable effect on an instrumented path
-//! gets a new `point` after it.** The sweep can only see the
-//! boundaries it is told about.
+//! Spawned tasks can outlive the dropped future and don't inherit the plan. Keep
+//! points in the instrumented task. Place them after awaiting `spawn_blocking` and
+//! before starting another task with `tokio::spawn`.
 
 /// Mark the boundary after a durable effect.
 ///

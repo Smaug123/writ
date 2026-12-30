@@ -1,33 +1,16 @@
-//! The PF helper's documents: the bounded JSON lines the privileged helper
-//! answers with, and the host-side parsers that read them.
+//! JSON replies from the privileged PF helper. Each parser accepts exactly
+//! one bounded document in the form the helper prints, with an optional final
+//! newline. Even a different spelling of the same JSON value is an error.
 //!
-//! The helper renders them; the daemon (from Stage D of the
-//! `ipv4_only_locked_v1` plan) parses the probe and the preflight report as
-//! admission evidence, and the locked start path (Stage E2) parses the install
-//! report. Both directions live here so the two binaries cannot drift: each
-//! parser accepts *exactly* the strings its renderer produces (optionally
-//! followed by the single newline `println!` adds), and nothing else — no
-//! trailing data, no second object, no unknown protocol name, no non-canonical
-//! spelling of the same object.
+//! Before starting a locked session, the daemon reads [`PfHelperProtocolDoc`]
+//! and [`PfHelperPreflightDoc`] to check the helper version and host
+//! firewall. Version 2 requires a root-owned policy file, verifies the loaded
+//! rules and checks the interface names again after installation.
 //!
-//! Four documents:
-//! - [`PfHelperProtocolDoc`], the answer to `protocol-version`;
-//! - [`PfHelperPreflightDoc`], the answer to `preflight`: the host-local PF
-//!   facts an install is conditional on, read without loading anything;
-//! - [`PfHelperInstallReportDoc`], what a successful `install` prints: the
-//!   anchor whose readback matched, the interfaces it was resolved to, and the
-//!   last phase completed;
-//! - [`PfHelperCountersDoc`], the answer to `counters`: one session anchor's
-//!   labelled rule counters, the host-owned evidence the vertical proof
-//!   grades on.
-//!
-//! Version 2 is what the shipped helper speaks, and it *means* the whole of
-//! Stage C2's boundary: the pools and broker-port range come from the
-//! root-owned policy file rather than the caller, every load is read back and
-//! compared exactly with the intent, and the interfaces are resolved again
-//! after the load. Version 1 is the helper before any of that, which still
-//! took its bounds from the unprivileged caller; the daemon's
-//! `ipv4_only_locked_v1` admission requires 2.
+//! A successful install returns [`PfHelperInstallReportDoc`] with the session
+//! anchor, interfaces and last completed step. [`PfHelperCountersDoc`]
+//! reports the host’s packet counters for the session’s labelled rules. The
+//! isolation check uses these counters to assess traffic from the guest.
 
 use serde::{Deserialize, Serialize};
 
@@ -51,10 +34,9 @@ pub const PF_HELPER_PROTOCOL_VERSION: u16 = 2;
 /// fixed byte cap, applied before any parsing.
 pub const PF_HELPER_PROTOCOL_MAX_BYTES: usize = 256;
 
-/// Maximum `preflight` response the host reads. The report quotes the main
-/// ruleset lines ahead of the session anchor and every `pass` translation rule
-/// loaded, so it grows with the host's PF configuration; a host whose report
-/// does not fit is one whose PF state the daemon cannot vouch for.
+/// Maximum size of a `preflight` reply in bytes. A large host ruleset can
+/// produce a longer report. The daemon refuses the session if it cannot read
+/// the complete report.
 pub const PF_HELPER_PREFLIGHT_MAX_BYTES: usize = 16 * 1024;
 
 /// Maximum `install` report the host reads: one anchor path and a handful of

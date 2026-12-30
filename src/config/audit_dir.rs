@@ -1,25 +1,11 @@
-//! Audit-directory dedication check and legacy audit-DB migration.
-//!
-//! The broker VM read-write-mounts the audit directory; this module verifies
-//! it holds nothing but the audit DB and its sidecars, and detects a legacy
-//! audit DB that predates the dedicated-directory layout.
+//! Check the directory a broker VM will mount read-write and detect audit databases
+//! that still need to move into a dedicated directory.
 
 use std::path::{Path, PathBuf};
 
-/// The audit DB directory the broker VM read-write-mounts holds something other
-/// than the audit database and its SQLite sidecars, so the mount would expose
-/// that file to the guest. This enforces the dedicated-directory invariant
-/// *directly* (an allowlist over the directory's real contents), rather than
-/// trying to enumerate every sensitive path that must not be inside it: any host
-/// file the operator places under the mount — a config file, an executable writd
-/// runs (`container`/`pf_helper`/`sudo`/`spawn_command`), a socket or bearer
-/// file, the secret store, per-session broker material — would otherwise be
-/// replaceable through the read-write mount and then re-read or executed by the
-/// host. See `docs/design/apple-container-agent-vm.md`.
-///
-/// This is authoritative only when run at the moment the broker VM mount is
-/// created (every lazily-written file already exists); the daemon also runs it
-/// at startup as best-effort early feedback.
+/// The broker VM cannot safely mount the audit directory. Give the database and its
+/// SQLite files a directory of their own. Otherwise the guest could replace other
+/// files the host uses, such as a configuration file or an executable.
 #[derive(Debug, thiserror::Error)]
 pub enum AuditDirNotDedicated {
     /// A non-audit entry was found in the mounted directory.
@@ -35,7 +21,7 @@ pub enum AuditDirNotDedicated {
         /// The offending non-audit entry within it.
         foreign: PathBuf,
     },
-    /// The directory could not be read to verify it — fail closed.
+    /// Writ could not read the directory or inspect an entry.
     #[error("cannot read the audit DB directory {audit_dir:?} to verify it is dedicated: {source}")]
     Io {
         /// The directory the read failed on.
@@ -44,8 +30,8 @@ pub enum AuditDirNotDedicated {
         #[source]
         source: std::io::Error,
     },
-    /// The audit DB path is not a plain regular file (it is a symlink or a hard
-    /// link), so opening it could redirect writes outside the mounted directory.
+    /// The database path is a symlink, a non-regular file or a file with multiple
+    /// hard links.
     #[error(
         "the audit database path {path:?} is a symlink or hard link, not a plain regular file; \
          refusing to open it, since it could redirect the audit log outside the mounted directory \
@@ -57,19 +43,9 @@ pub enum AuditDirNotDedicated {
     },
 }
 
-/// Whether directory entry `name` is the audit database `basename` or one of its
-/// SQLite sidecar files. Exact matches only (`<basename>`, `<basename>-wal`,
-/// `<basename>-shm`, `<basename>-journal`): an arbitrary `<basename>-…` suffix is
-/// *not* accepted, so a host file sharing the prefix (e.g. a `spawn_command`
-/// named `audit.db-helper`) is still treated as foreign.
-///
-/// This is a *name* test, so it cannot distinguish a real sidecar from a
-/// host-control file the operator deliberately placed at the exact sidecar path
-/// (e.g. configuring the `container` executable at `<audit>/audit.db-wal`). That
-/// residual is out of scope: it requires an adversarial *operator* configuration
-/// — the operator already owns the host — not a compromised guest, which is the
-/// boundary this guard defends. Provenance-checking every entry, or re-adding an
-/// (unbounded) blocklist of every host path, is not worth that non-threat.
+/// Match the database name and SQLite's three exact suffixes. For example,
+/// `audit.db-wal` is allowed but `audit.db-helper` is foreign. The host operator
+/// must reserve these filenames for SQLite.
 fn is_audit_artifact(name: &std::ffi::OsStr, basename: &std::ffi::OsStr) -> bool {
     const SIDECAR_SUFFIXES: [&[u8]; 3] = [b"-wal", b"-shm", b"-journal"];
     let name = name.as_encoded_bytes();
@@ -84,36 +60,26 @@ fn is_audit_artifact(name: &std::ffi::OsStr, basename: &std::ffi::OsStr) -> bool
     })
 }
 
-/// Whether `meta` (a regular file's) has exactly one hard link, i.e. no alias
-/// under another name/directory. A SQLite database and its sidecars are singly
-/// linked; a multiply-linked file in the audit directory would expose (and let
-/// the guest overwrite) the same inode elsewhere on the host.
+/// Check that no other directory entry names the same file.
 fn has_single_link(meta: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
     meta.nlink() == 1
 }
 
-/// The filesystem identity (device, inode) of `meta`, used to recognise a
-/// directory entry regardless of the (possibly case-differing) name it was
-/// opened under.
+/// Identify a file independently of how the caller capitalised its name.
 fn file_identity(meta: &std::fs::Metadata) -> (u64, u64) {
     use std::os::unix::fs::MetadataExt;
     (meta.dev(), meta.ino())
 }
 
-/// Preflight, run **before** `AuditLog::open` under vm placement: if the audit
-/// DB path already exists it must be a plain regular file with a single hard
-/// link — not a symlink or multiply-linked file. `AuditLog::open` follows
-/// symlinks, so a link planted at the path (e.g. by a compromised broker VM that
-/// outlived a prior daemon and still holds the audit directory mounted
-/// read-write) would otherwise let the host initialise or migrate an unintended
-/// target before the post-open dedicated-directory scan could reject it. A
-/// not-yet-created path is fine (`open` creates a regular file there); an
-/// unreadable path fails closed.
+/// Call before `AuditLog::open` when using a broker VM. A missing database is fine.
+/// An existing entry must be a regular file with a single link. Writ refuses
+/// symlinks and reports errors inspecting the path.
 pub fn ensure_audit_db_entry_is_regular_file(audit_db: &Path) -> Result<(), AuditDirNotDedicated> {
     let abs = std::path::absolute(audit_db).unwrap_or_else(|_| audit_db.to_path_buf());
-    // `symlink_metadata` does not follow the final symlink, so a symlink at the
-    // path reports as such rather than as its target.
+    // Opening the database can already initialise or migrate it. Check the entry
+    // itself first so a link left behind by a broker VM cannot redirect those
+    // writes before the directory scan.
     let metadata = match std::fs::symlink_metadata(&abs) {
         Ok(metadata) => metadata,
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -130,38 +96,20 @@ pub fn ensure_audit_db_entry_is_regular_file(audit_db: &Path) -> Result<(), Audi
     Ok(())
 }
 
-/// Enforce that the audit DB's directory — the one the broker VM mounts
-/// read-write — contains only the audit database and its SQLite sidecars, so
-/// nothing else host-owned is reachable read-write inside the broker VM.
+/// Check the directory a broker VM will mount. It may contain only the audit
+/// database and SQLite's `-wal`, `-shm` and `-journal` files. Each must be a
+/// regular file with a single link. A missing directory passes. Other read errors
+/// prevent the mount.
 ///
-/// The *scanned* directory is the real form of what the broker actually mounts:
-/// [`crate::agent_vm_daemon`]'s `resolve_broker_audit_paths` mounts
-/// `absolute(audit_db).parent()`, so this canonicalises **that parent** (not the
-/// DB — the DB's own final symlink could resolve into a different directory than
-/// the one mounted). Case-insensitive collisions collapse to filesystem identity
-/// once the directory exists.
-///
-/// An allowed entry must be a **regular file** (a directory, symlink, or other
-/// object using a sidecar name is rejected), **singly linked** (no hard-link
-/// alias to an external inode), and either **the audit DB itself** — matched by
-/// filesystem identity, so a case-aliased config name like `AUDIT.DB` opening the
-/// on-disk `audit.db` still matches — or a `-{wal,shm,journal}` sidecar of the DB.
-/// Sidecar names are checked against both the configured basename and the DB
-/// entry's on-disk basename: SQLite names a sidecar after the path it was opened
-/// with, but on a case-insensitive filesystem an existing sidecar keeps its
-/// original spelling; both refer to the same file there and coincide on a
-/// case-sensitive filesystem, so accepting either widens nothing.
-///
-/// A not-yet-created directory is not a violation (nothing is mounted yet); a
-/// directory that cannot be read fails closed (`Io`). Callers gate this on
-/// `broker_placement == Vm` and open the audit DB first; it is authoritative at
-/// broker-VM mount time, when every lazily-written file already exists.
+/// Call after opening the database and again immediately before mounting. Files
+/// created after startup are visible to the guest too.
 pub fn ensure_audit_dir_is_dedicated(audit_db: &Path) -> Result<(), AuditDirNotDedicated> {
     let abs = std::path::absolute(audit_db).unwrap_or_else(|_| audit_db.to_path_buf());
     let Some(parent) = abs.parent() else {
         return Ok(());
     };
-    // The real directory the broker plan mounts (virtiofs resolves the parent).
+    // Resolve the parent as virtiofs will. Resolving the database first could
+    // follow a final symlink into a different directory from the mount.
     let mount_dir = match parent.canonicalize() {
         Ok(dir) => dir,
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -172,14 +120,13 @@ pub fn ensure_audit_dir_is_dedicated(audit_db: &Path) -> Result<(), AuditDirNotD
             });
         }
     };
-    // The configured DB basename and the DB's filesystem identity (to recognise
-    // its own entry regardless of the case-aliased name it was opened under).
+    // Identify the database by device and inode so a case difference between the
+    // configured path and the directory entry does not hide it.
     let configured_basename = abs.file_name().map(|n| n.to_os_string());
     let db_identity = std::fs::metadata(&abs).ok().map(|m| file_identity(&m));
 
-    // Collect the entries (rejecting any non-regular-file eagerly, skipping any
-    // deleted mid-scan) so the DB's own on-disk entry name can be located by
-    // identity before names are validated.
+    // Collect the entries before checking names. A sidecar may appear before the
+    // database in the directory listing.
     let read = match std::fs::read_dir(&mount_dir) {
         Ok(read) => read,
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -228,13 +175,10 @@ pub fn ensure_audit_dir_is_dedicated(audit_db: &Path) -> Result<(), AuditDirNotD
         files.push((entry, metadata));
     }
 
-    // The DB's on-disk entry name, matched by filesystem identity. Sidecars are
-    // accepted relative to *both* this and the configured basename: SQLite names
-    // a sidecar after the path it was opened with, but on a case-insensitive
-    // filesystem an existing sidecar keeps its original spelling (e.g. `audit.db`
-    // renamed in config to `AUDIT.DB` leaves `audit.db-wal` on disk). Both refer
-    // to the same file there, and coincide on a case-sensitive filesystem, so
-    // accepting either widens nothing.
+    // SQLite creates sidecars using the name it opened, but an existing sidecar can
+    // retain an earlier spelling. For example, opening `audit.db` as `AUDIT.DB` on
+    // a case-insensitive volume can leave `audit.db-wal` in place. Accept suffixes
+    // on either spelling.
     let dirent_basename = db_identity.and_then(|id| {
         files
             .iter()
@@ -265,47 +209,28 @@ pub fn ensure_audit_dir_is_dedicated(audit_db: &Path) -> Result<(), AuditDirNotD
     Ok(())
 }
 
-/// The pre-2026-07 default audit DB location, before it moved into a dedicated
-/// `audit/` directory (see [`AUDIT_DB`](super::default_paths::AUDIT_DB)). Retained only so the
-/// daemon can detect an un-migrated legacy database and refuse to boot rather
-/// than silently fork audit history; it is not a supported configuration target.
-/// Resolves the environment through the same [`DefaultPath`](super::DefaultPath) machinery as
-/// [`AUDIT_DB`](super::default_paths::AUDIT_DB). The two are a pair: this one says where
-/// the old database would be and that one says where the new one goes, so any
-/// divergence between them is a migration the guard fails to notice. Sharing
-/// one resolver is what keeps them from drifting.
+/// Resolve the default audit path used before July 2026. Use this to detect history
+/// that still needs moving to [`AUDIT_DB`](super::default_paths::AUDIT_DB).
 pub fn legacy_default_audit_db_path() -> Result<PathBuf, super::BaseDirError> {
     super::default_paths::LEGACY_AUDIT_DB.resolve()
 }
 
-/// An install that relied on the *default* audit DB path, upgraded across the
-/// move into a dedicated `audit/` directory, still has its system-of-record at
-/// the legacy path. Booting would open a fresh empty DB at the new default and
-/// silently fork audit history (reconciliation and the UI would lose every
-/// prior session and grant), so the daemon refuses instead.
+/// The daemon found a database at the old default path and would start with empty
+/// history at the new one. It refuses to start until the operator chooses where to
+/// keep that history.
 ///
-/// The recovery command (see the `Display` impl) moves the database **with
-/// its SQLite sidecars** (the `-wal`/`-shm`/`-journal` files, each moved only if
-/// present) and creates the new directory first — moving `audit.db` alone would
-/// orphan a hot rollback journal or WAL and lose rows / skip crash recovery on
-/// the next open, and a broad `audit.db*` glob would sweep in unrelated files
-/// like `audit.db.backup` (which the dedicated-directory check would then
-/// reject). It must run with `writd` stopped so nothing is mid-write.
-///
-/// The recovery `mv` assumes the legacy database is a regular file. If instead
-/// the legacy *default* path is itself a symlink (an unusual operator setup that
-/// [`path_entry_present`] still detects, so history is not silently forked),
-/// moving the link changes what a relative target resolves to — such an operator
-/// should use the advertised `audit_db` override pointing at the resolved
-/// database rather than the `mv`.
+/// With `writd` stopped, use the command shown in the error to move a regular
+/// database and its SQLite sidecars. Moving only `audit.db` could lose recent
+/// commits or prevent crash recovery. If the old path is a symlink, set `audit_db`
+/// to the resolved database path instead. Moving a relative symlink can change its
+/// target.
 #[derive(Debug)]
 pub struct LegacyAuditDbNotMigrated {
     /// The legacy default location that still holds the audit history.
     pub legacy: PathBuf,
     /// The new default location the daemon would otherwise create empty.
     pub new: PathBuf,
-    /// The new default's parent directory — created by the recovery command
-    /// before the move, since `create_dir_all` only runs on the success path.
+    /// Directory the recovery command creates before moving the database.
     pub new_parent: PathBuf,
 }
 
@@ -342,11 +267,9 @@ impl std::fmt::Display for LegacyAuditDbNotMigrated {
     }
 }
 
-/// Whether the daemon must refuse to boot to avoid silently forking audit
-/// history after the default audit DB path moved. True only when the effective
-/// path came from the *default* (neither `--audit-db` nor config selected it),
-/// the new default DB does not yet exist, and a legacy database is present.
-/// Pure: filesystem existence is passed in by the caller.
+/// Should startup stop for migration? Only when the operator used the default path
+/// and a database exists at the old location alone. Pass the results of the
+/// filesystem checks.
 pub fn legacy_audit_db_needs_migration(
     used_default: bool,
     new_default_exists: bool,
@@ -355,13 +278,9 @@ pub fn legacy_audit_db_needs_migration(
     used_default && !new_default_exists && legacy_exists
 }
 
-/// Whether `path` currently exists as a directory entry — a regular file, a
-/// directory, or a symlink (even a **dangling** one). Unlike [`Path::try_exists`]
-/// (which follows symlinks and reports a dangling link as absent), this uses
-/// `symlink_metadata`, so a symlinked legacy database whose target is
-/// temporarily unavailable is still detected as migration state rather than
-/// mistaken for "already migrated". Non-`NotFound` IO errors propagate so the
-/// caller can fail closed.
+/// Check whether a directory entry exists, including a dangling symlink. A
+/// temporarily missing symlink target must not make the daemon overlook an old
+/// database. Return `false` for a missing entry and propagate all other I/O errors.
 pub fn path_entry_present(path: &Path) -> std::io::Result<bool> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => Ok(true),

@@ -1,9 +1,6 @@
-//! Manual privileged PF helper for Apple-container agent VM sessions.
-//!
-//! This binary is intended to be run with root privileges for now. It accepts
-//! structured session firewall operations, validates them against the pools
-//! and broker-port range in its root-owned policy file, then performs only
-//! scoped `pfctl` changes.
+//! Manage the macOS packet filter (PF) rules for one agent VM session. This
+//! helper runs as root and checks the requested subnets and broker ports
+//! against `/etc/writ/agent-vm-pf-policy.json`.
 
 use std::net::Ipv4Addr;
 use std::path::Path;
@@ -22,18 +19,17 @@ use writ::agent_vm_pf_helper_protocol::{
 };
 use writ::core::{BrokerPort, BrokerPorts, Ipv4Cidr, Ipv6Cidr, SessionId};
 
-// Fixed, root-owned paths for every executable this helper runs. Deliberately
-// not CLI/env options: a caller-supplied (or `PATH`-resolved) executable would
-// be arbitrary root code execution when the helper runs under sudo. The library
-// functions still take the path as a parameter so tests can inject a fake; only
-// this binary pins them. The policy file's path and required owner are pinned
-// for the same reason: a caller-chosen policy would hand the bounds back to the
-// caller they bound.
+// A caller can run this helper with sudo. Keep both executable paths and the
+// policy location fixed so the caller can’t choose what runs as root or which
+// limits apply.
 const SYSTEM_PFCTL: &str = "/sbin/pfctl";
 const SYSTEM_IFCONFIG: &str = "/sbin/ifconfig";
 
 #[derive(Parser)]
-#[command(name = "writ-agent-vm-pf-helper", about = "writ agent VM PF helper")]
+#[command(
+    name = "writ-agent-vm-pf-helper",
+    about = "Manage PF rules for agent VMs"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -41,30 +37,30 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Report this helper's protocol name and version as one bounded JSON
-    /// object, without reading the policy file or running `pfctl` or
-    /// `ifconfig` at all. The daemon reads it as admission evidence for
-    /// `ipv4_only_locked_v1`.
+    /// Print the protocol name and version as JSON.
+    ///
+    /// This command reads no policy file and runs no system tools.
     ProtocolVersion,
-    /// Report the host-local PF facts every session install is conditional on
-    /// (the policy file's bounds, PF enabled, where `anchor "writ/session/*"`
-    /// sits in the main ruleset, any `pass` translation rules loaded) as one
-    /// bounded JSON object. Refuses if the policy file does not load. Runs
-    /// only `pfctl` status queries; loads, flushes, and kills nothing. The
-    /// daemon reads it as admission evidence for `ipv4_only_locked_v1`.
+    /// Report the host’s PF settings and policy limits as JSON without
+    /// changing them.
+    ///
+    /// The report covers whether PF is enabled, where the session anchor
+    /// appears in the filter rules, and whether translation rules pass
+    /// packets directly. The policy file must be readable and valid.
     Preflight,
-    /// Validate a session against the policy file and install its PF rules,
-    /// then read the anchor back and require it to be exactly the intended
-    /// ruleset. Prints one bounded JSON object naming the anchor, the
-    /// interfaces the IPv6 deny resolved to, and the last phase completed; a
-    /// failure names its phase on stderr and exits non-zero.
+    /// Check the session against policy and install its PF rules.
+    ///
+    /// The helper reads the rules back to check the installation. On success
+    /// it prints the anchor, interfaces and last completed step as JSON. On
+    /// failure it names the failed step on stderr and exits with a nonzero
+    /// status.
     Install(InstallArgs),
-    /// Remove PF rules and matching live states for one agent VM session.
+    /// Remove the session’s PF rules and matching live connections.
     Remove(RemoveArgs),
-    /// Read one session anchor's labelled rule counters (`pfctl -vsr`) as one
-    /// bounded JSON object, keyed by label and interface. Validates the
-    /// session against the policy file first; loads, flushes, and kills
-    /// nothing. The host-owned evidence a confinement proof grades on.
+    /// Read the session’s PF counters by rule label and interface.
+    ///
+    /// The helper checks the session against policy and prints a JSON report
+    /// without changing the firewall.
     Counters(CountersArgs),
 }
 
@@ -73,28 +69,22 @@ struct InstallArgs {
     #[command(flatten)]
     session: SessionNetworkArgs,
 
-    /// Broker port to allow from the VM. May be supplied more than once. Every
-    /// port must lie inside the policy file's broker-port range.
+    /// Broker port the VM may use. Repeat for each port. All ports must be
+    /// within the range in the policy file.
     #[arg(long = "broker-port", required = true)]
     broker_ports: Vec<u16>,
 
-    /// IPv4 endpoint the agent is allowed to reach on the broker ports. Defaults
-    /// to the subnet gateway (the host broker). For broker_placement = vm, pass
-    /// the broker VM's IP on the agent subnet so the agent reaches its broker VM
-    /// while the gateway and the rest of the subnet stay blocked.
+    /// IPv4 address the VM may reach on the broker ports. Defaults to the
+    /// subnet gateway for a host broker.
     #[arg(long)]
     broker_host: Option<String>,
 
-    /// Load the attached anchor in place of the bootstrap one: on the agent
-    /// VM's host bridge and each of its `vmenet` members, allow only the broker
-    /// tuple over IPv4, block every other IPv4 frame whatever source the guest
-    /// gives it, and block *all* IPv6 (the `Ipv4OnlyNoGuestIpv6` backstop, so a
-    /// root guest cannot re-acquire IPv6 via a host vmnet router advertisement).
-    /// The interfaces are discovered *here*, at the privileged boundary, by
-    /// matching the session gateway in `ifconfig` output — never trusted from
-    /// the caller — and discovered again after the load, which must find the
-    /// same names. Requires the agent VM (hence its bridge) to be running, and
-    /// is rejected with `--ipv6-cidr`.
+    /// Replace the initial rules with rules for the running VM’s interfaces.
+    ///
+    /// Allow only IPv4 traffic to the specified broker address and ports.
+    /// Block all other IPv4 traffic and all IPv6 traffic. The helper checks
+    /// that the VM’s bridge and its members agree before and after
+    /// installation. Requires a running VM and conflicts with --ipv6-cidr.
     #[arg(long)]
     deny_guest_ipv6: bool,
 }
@@ -113,17 +103,17 @@ struct CountersArgs {
 
 #[derive(Args)]
 struct SessionNetworkArgs {
-    /// Session UUID used in the PF anchor path.
+    /// UUID that identifies this session’s PF anchor.
     #[arg(long)]
     session_id: String,
 
-    /// Agent session IPv4 subnet. Must be a /24 inside the policy file's
-    /// IPv4 pool.
+    /// IPv4 subnet for the session. Supply a /24 inside the policy’s IPv4
+    /// pool.
     #[arg(long)]
     ipv4_cidr: String,
 
-    /// Agent session IPv6 prefix. If present, must be a /64 inside the policy
-    /// file's IPv6 pool.
+    /// Optional IPv6 prefix for the session. Supply a /64 inside the policy’s
+    /// IPv6 pool.
     #[arg(long)]
     ipv6_cidr: Option<String>,
 }
@@ -135,10 +125,8 @@ fn main() {
     }
 }
 
-/// Everything the helper reaches outside its arguments: the two system tools
-/// and the policy file. Production pins all of it here; tests inject a
-/// temporary directory's worth at the unprivileged dispatch, never through
-/// the CLI.
+// Production uses the fixed tools and policy. Tests substitute temporary
+// files here without exposing those options through the command line.
 #[derive(Copy, Clone)]
 struct Helper<'a> {
     tools: SessionFirewallTools<'a>,

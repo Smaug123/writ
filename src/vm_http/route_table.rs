@@ -1,37 +1,13 @@
-//! The VM-HTTP route table: one classification of a guest request, consumed by
-//! every stage of the dispatch.
+//! Choose a handler for a guest request and determine which checks apply.
 //!
-//! One classification answers all four questions the dispatch asks — the auth
-//! scheme, the body limit, whether an auth denial is audited, and who handles
-//! the request — so a new capability is one variant rather than four
-//! independent switches on the same target string that nothing checks agree.
+//! Resolve the target once. Authentication, the request body limit, version
+//! checks, auditing and dispatch all use the resulting [`VmHttpRoute`]. For
+//! example, both model APIs serve `/v1/models`. The vendor prefix selects the
+//! proxy and therefore also selects the audit table for a rejected token.
 //!
-//! The invariant this buys, and the reason the `Plain` set is closed:
-//!
-//! > Every route records a `(request, outcome)` audit pair — as
-//! > [`Brokered`](VmHttpRoute::Brokered), whose effect's IO is reachable only
-//! > through the `broker_effect` driver, or as
-//! > [`HostMinted`](VmHttpRoute::HostMinted), whose authority *is* a host
-//! > capability mint and whose pair is therefore written by the host mint's own
-//! > driver — or it is [`Plain`](VmHttpRoute::Plain), a named, reviewed variant
-//! > that provably performs no audited effect. Never neither, and never both.
-//!
-//! The two audited kinds differ only in *which* driver holds the guard, and for
-//! a stated reason: `broker_effect` is shaped around a [`VmHttpResponse`] and is
-//! private to this module, while the host mint also answers the host Unix
-//! socket, where there is no HTTP response to shape a driver around. What they
-//! share is `RecordedRequest` — the part that carries the guarantee.
-//!
-//! [`PlainRoute`] is deliberately a closed enum rather than an open extension
-//! point: an open one would let a future *effectful* endpoint be registered as
-//! plain and run IO outside a driver while a totality test still passed.
-//!
-//! This is a discriminated union interpreted by a `match`, not a boxed erased
-//! effect. The registry entry is a *description* of a route, and the codebase's
-//! rule is data descriptions over behavioural abstractions: the variants are
-//! inspectable, the dispatcher's match is exhaustive, and adding a capability is
-//! a compile error until every site handles it. The trait/driver split applies
-//! to the heterogeneous *execution* instead, behind `BrokeredEffect`.
+//! The route also identifies who records the request and outcome. Most operations
+//! have their own audit records. Git clone uses the host's record of issuing a
+//! credential. Each [`PlainRoute`] explains why it needs no audit entry.
 
 use crate::agent_run::AgentRunId;
 use crate::secret::SecretStore;
@@ -53,10 +29,8 @@ use super::{
 };
 use crate::audit::{NixCacheAuditDecision, ProxyAuditDecision};
 
-/// Declare a route enum together with the name of every variant, so the two
-/// cannot drift: a variant is unnameable without appearing in `ALL_NAMES`, which
-/// is what the coverage tests enumerate. `name` is used only by tests and
-/// diagnostics; it never enters SQL or a response.
+/// Declare the route variants and the list of names used by coverage tests
+/// together.
 macro_rules! route_enum {
     (
         $(#[$enum_meta:meta])*
@@ -69,14 +43,10 @@ macro_rules! route_enum {
             $( $(#[$variant_meta])* $variant $(($payload))? ),*
         }
 
-        // Test-support: the coverage oracles enumerate `ALL_NAMES` and label
-        // failures with `name`. Neither is production code, so both are gated
-        // rather than carried (and `dead_code`-exempt) in the shipped binary.
+        // Tests use the names to report an uncovered route.
         #[cfg(test)]
         impl $enum_name {
-            /// Every variant's name, generated from the same list as the enum
-            /// itself — so a route cannot be added without the coverage tests
-            /// noticing it is undriven.
+            /// Names of all variants the route tests must exercise.
             pub(super) const ALL_NAMES: &'static [&'static str] = &[$(stringify!($variant)),*];
 
             /// This route's variant name.
@@ -92,121 +62,92 @@ macro_rules! route_enum {
 /// How a guest request is handled, resolved once from its target.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum VmHttpRoute {
-    /// Records a `(request, outcome)` audit pair through the `broker_effect`
-    /// driver. Its effect's IO is unreachable except through that driver.
+    /// The guest-facing service records the request and its outcome.
     Brokered(BrokeredRoute),
-    /// Records the host capability mint's `(request, mint_outcome)` pair,
-    /// through the host mint's own driver in `server::request_capability`.
+    /// The host records the request and the result of issuing a credential.
     HostMinted(HostMintedRoute),
-    /// Explicitly non-audited, and a *closed* set: each variant states why it
-    /// records nothing.
+    /// No audit entry is needed for the reason given on each variant.
     Plain(PlainRoute),
 }
 
 route_enum! {
-    /// An audited effect route. Each variant's handler does one thing: build the
-    /// effect and hand it to `broker_effect`.
+    /// A route whose guest-facing service records both the request and the
+    /// outcome.
     #[derive(Clone, Debug, Eq, PartialEq)]
     pub(crate) enum BrokeredRoute {
         /// `/anthropic/v1/messages`, `/anthropic/v1/messages/count_tokens`,
         /// `/anthropic/v1/models/*`.
         ClaudeProxy,
-        /// `/openai/v1/responses`, `/openai/v1/responses/{id}/cancel`,
-        /// `/openai/v1/models/*`. The vendor prefixes are what stop its models
-        /// routes being shadowed by Anthropic's, which share those path suffixes.
+        /// `/openai/v1/responses`, `/openai/v1/responses/{id}/cancel` and
+        /// `/openai/v1/models/*`.
         OpenAiProxy,
-        /// `/v1/nix/cache/*`, `/v1/nix/prewarm/*`. Authority-free, so its pair is
-        /// written in one commit (`record_effect_coalesced`) rather than two.
+        /// `/v1/nix/cache/*` and `/v1/nix/prewarm/*`. A cache request grants no
+        /// authority, so the broker can write both records in one commit.
         NixCache,
         /// `POST /v1/git/push` — stages a bundle for review.
         GitPush,
         /// `POST /v1/nix/flake/provision`.
         FlakeProvision,
-        /// `POST /v1/agent-runs/{id}/outcome`. Outcome-only: it resumes the
-        /// `agent_run` row minted when the run was launched.
+        /// `POST /v1/agent-runs/{id}/outcome` finishes the audit entry opened at
+        /// launch.
         AgentRunOutcome(AgentRunId),
     }
 }
 
 route_enum! {
-    /// A route whose audited effect *is* a host capability mint, and whose audit
-    /// pair is therefore the mint's own — the `request` table joined to the
-    /// `mint_outcome` view — written by `server::request_capability`'s guard
-    /// rather than by `broker_effect`.
-    ///
-    /// One driver rather than two because the same mint answers the host Unix
-    /// socket, where there is no `VmHttpResponse` for `broker_effect` to be
-    /// shaped around. Routing the guest side through a second driver would mean
-    /// two begin-sites for one effect, which is precisely the thing the guard
-    /// exists to make impossible.
+    /// A route that gets a credential through `server::request_capability`. The
+    /// host records the request and outcome there for both HTTP and Unix socket
+    /// callers. The HTTP handler must avoid recording the same request a second
+    /// time.
     #[derive(Clone, Debug, Eq, PartialEq)]
     pub(crate) enum HostMintedRoute {
-        /// `POST /v1/git/clone` — mints a short-lived `contents:read`
-        /// installation token, clones, and returns a bundle. The token is the
-        /// authority; the clone is what it is spent on, and both are covered by
-        /// the one mint row pair.
+        /// `POST /v1/git/clone` uses a short-lived `contents:read` token and
+        /// gives the guest a bundle. The audit entry covers issuing the token.
         GitClone,
     }
 }
 
 route_enum! {
-    /// A route that records no audit pair. Adding one is a deliberate, reviewed
-    /// act — hence the closed enum and the per-variant justification.
+    /// Routes that need no audit entry. Each variant must say why.
     #[derive(Clone, Debug, Eq, PartialEq)]
     pub(crate) enum PlainRoute {
-        /// `GET /v1/session`: reports the session's own id. Grants nothing,
-        /// reaches nothing, has no `(request, outcome)` pair to record.
+        /// `GET /v1/session` reports the guest's own session ID and protocol
+        /// version.
         Session,
-        /// `GET /v1/agent-runs/{id}/config`: hands the guest the prompt and model
-        /// for its own run, from an in-memory map, exactly once. It confers no
-        /// host authority and performs no effect; the run's audit rows are
-        /// written at launch and at outcome upload.
+        /// `GET /v1/agent-runs/{id}/config` delivers the prompt and model once
+        /// from memory. The run already has an audit entry that the guest
+        /// finishes by uploading its outcome.
         AgentRunConfig(AgentRunId),
         /// No route matched: answered `404`/`405` without touching any service.
         Unmatched,
     }
 }
 
-/// Whether a route demands [`writ_vm_git::VM_HTTP_CONTRACT_HEADER`].
-///
-/// The broker cannot demand it of everything: most guest traffic is not ours.
-/// Claude Code, codex and `nix` will never send a writ header, so requiring one
-/// universally would break both model proxies and the binary cache. What it
-/// *can* do is refuse a stale guest on the routes `writ-vm` itself originates —
-/// which is where every damaging pre-effect action lives.
+/// Whether the route requires [`writ_vm_git::VM_HTTP_CONTRACT_HEADER`]. Requests
+/// from `writ-vm` can declare a protocol version. Other clients, such as Nix, do
+/// not know about Writ headers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ContractCheck {
-    /// Originated by `writ-vm`: refuse unless the declared version matches.
+    /// Require the guest to declare the broker's version.
     Required,
-    /// Exempt, and why it must be.
+    /// Skip the version check for the stated reason.
     Exempt(ContractExemption),
 }
 
-/// Why a route is exempt. A DU rather than a comment because the exemption set
-/// is the part of this that can silently widen, and each variant is answerable
-/// in review on its own terms.
+/// Why the broker can handle a request without checking its version.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ContractExemption {
-    /// The handshake itself. Gating `GET /v1/session` would make a mismatch
-    /// *undiagnosable*: it is the endpoint a guest reads the broker's version
-    /// out of, `writ-vm session` is exempted guest-side as the during-mismatch
-    /// diagnostic for the same reason, and the readiness probes hand-roll it
-    /// over a raw socket.
+    /// A guest must be able to read the broker's version at `GET /v1/session` to
+    /// diagnose a mismatch. Readiness probes also use this endpoint.
     Handshake,
-    /// A third-party client — Claude Code, codex, `nix` — which has never heard
-    /// of writ and will not send its headers.
+    /// Claude Code, Codex and Nix send their own protocol headers.
     ThirdPartyClient,
-    /// Nothing is reached and no effect is attempted, so the answer does not
-    /// depend on the contract: `Unmatched`'s `404` says there is no such
-    /// endpoint, which tells a stale guest more than a version refusal would.
+    /// An unknown target reaches no service. Return the routing error directly.
     NoEffect,
 }
 
 impl ContractCheck {
-    /// A stable label for the contract fingerprint. Not `Debug`: which routes
-    /// demand the header is part of the guest-facing contract, but how the enum
-    /// is spelled is not. Test-only, like `identity`, since the fingerprint is
-    /// the only thing that reads it.
+    /// The value that identifies this version policy in the contract fingerprint.
     #[cfg(test)]
     pub(crate) fn label(self) -> &'static str {
         match self {
@@ -219,10 +160,8 @@ impl ContractCheck {
 }
 
 impl VmHttpRoute {
-    /// A stable name for the handler a target reaches, for the contract
-    /// fingerprint. Deliberately not `Debug`: the guest-visible contract is
-    /// *which handler serves this target*, so renaming a variant or changing an
-    /// id type's formatting must not read as a contract change.
+    /// The handler's variant name for the contract fingerprint, excluding
+    /// request-specific values such as run IDs.
     #[cfg(test)]
     pub(crate) fn identity(&self) -> &'static str {
         match self {
@@ -232,14 +171,9 @@ impl VmHttpRoute {
         }
     }
 
-    /// Classify a request. Total, and a pure function of the target — the same
-    /// key the three switch sites this replaces all used, so the classification
-    /// cannot disagree with itself across the stages of one request.
-    ///
-    /// Deliberately *not* keyed on the method: each route applies its own method
-    /// rule (the nix cache answers `405` for a write, git-push `404` for a
-    /// non-POST), and folding those into resolution would change which status a
-    /// wrong-method request gets.
+    /// Choose a route from the target. Handlers check the method because their
+    /// refusal codes differ. For example, a write to the Nix cache gets 405,
+    /// while a non-POST to the push endpoint gets 404.
     pub(crate) fn resolve(request: &VmHttpRequest) -> Self {
         let target = request.target.as_str();
         // Order mirrors the dispatcher's original if-chain. The prefixes are
@@ -275,11 +209,7 @@ impl VmHttpRoute {
         Self::Plain(PlainRoute::Unmatched)
     }
 
-    /// Whether this route requires the guest to declare its contract version.
-    ///
-    /// The exhaustive `match` is the point: a new capability cannot be added
-    /// without stating which side of the line it is on, and — because every
-    /// exemption carries its reason — without saying why if it is exempt.
+    /// Whether the guest must declare its version, or why an exemption applies.
     pub(crate) fn contract_check(&self) -> ContractCheck {
         use ContractExemption::{Handshake, NoEffect, ThirdPartyClient};
         match self {
@@ -298,9 +228,8 @@ impl VmHttpRoute {
         }
     }
 
-    /// Which credential this route expects. The nix cache speaks the binary-cache
-    /// protocol, which `nix` authenticates with HTTP Basic; everything else takes
-    /// the session bearer token.
+    /// Nix authenticates with HTTP Basic. Other clients send the session bearer
+    /// token.
     pub(super) fn auth_scheme(&self) -> VmHttpAuthScheme {
         match self {
             Self::Brokered(BrokeredRoute::NixCache) => VmHttpAuthScheme::Basic,
@@ -308,12 +237,8 @@ impl VmHttpRoute {
         }
     }
 
-    /// The maximum request-body bytes this route will consume, or `None` if it
-    /// does not read a body — in which case any declared body is left in the
-    /// connection rather than buffered.
-    ///
-    /// `None` for a route whose service is not configured, so a disabled
-    /// capability never buffers a body before answering `404`.
+    /// Maximum bytes to read from the request. Return `None` when the route needs
+    /// no body or the service is disabled.
     pub(super) fn body_limit<S: SecretStore + Send + Sync + 'static>(
         &self,
         request: &VmHttpRequest,
@@ -358,17 +283,9 @@ impl VmHttpRoute {
 }
 
 impl VmHttpRoute {
-    /// Answer an authentication failure, recording it against this route's own
-    /// audit table where that table can express a denial.
-    ///
-    /// This is why the route is resolved *before* authentication: an auth denial
-    /// on an audited route is itself an audited event (a guest hammering the
-    /// model proxies with a bad token is exactly what an operator wants to see),
-    /// and the matched route is what decides how to record it, rather than a
-    /// branch beside the dispatcher that re-classifies the target.
-    ///
-    /// Routes whose tables have no denial shape — and every [`PlainRoute`] —
-    /// return the response unrecorded, exactly as before.
+    /// Record an authentication refusal in the route's audit table when it
+    /// supports denials. Return the response directly for other routes, including
+    /// every [`PlainRoute`].
     pub(super) fn record_auth_denial<S: SecretStore + Send + Sync + 'static>(
         &self,
         services: &VmHttpServices<S>,
@@ -472,10 +389,8 @@ pub(crate) mod tests {
         )
     }
 
-    /// Every endpoint in the architecture doc's endpoint map, with the route it
-    /// must resolve to. This is the totality oracle: a route that stops
-    /// resolving — or starts resolving to the wrong kind, which would change its
-    /// auth scheme, its body limit, *and* whether it is audited — fails here.
+    /// The route each documented endpoint must reach. A wrong route can change
+    /// the authentication scheme, body limit and audit policy together.
     pub(crate) const ENDPOINT_MAP: &[(&str, &str, &str)] = &[
         ("GET", "/v1/session", "Session"),
         ("GET", "/v1/nix/cache/nix-cache-info", "NixCache"),
@@ -566,13 +481,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// Every pre-split model-proxy path is retired together, and the migration
-    /// leaves no residue: they are now indistinguishable from any other unknown
-    /// target. The `410 Gone` shim that stood here existed for guest images
-    /// built before the split, and no such image can reach a model proxy any
-    /// more — it declares no contract version, so the broker refuses its
-    /// `workspace init` clone (or its agent-run config fetch) with `426` long
-    /// before an agent process is launched to ask for one of these.
+    /// Model paths without a vendor prefix must behave like other unknown
+    /// targets. Guests too old to use vendor prefixes lack a contract declaration
+    /// and cannot start an agent.
     #[test]
     fn the_pre_split_proxy_paths_are_all_retired() {
         for target in [
@@ -660,21 +571,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// **The bootstrap gate that makes deleting the pre-split `410` shim safe.**
-    ///
-    /// A guest image built before the vendor namespaces is the only thing that
-    /// can ask for a legacy proxy path, and it declares no contract version.
-    /// That is harmless only because it cannot get an agent process running
-    /// first: both shapes of guest bootstrap traverse one of these routes before
-    /// any model request can exist — the workspace shape runs `writ-vm workspace
-    /// init`, which clones, and the agent shape fetches its run config before
-    /// building the process plan that sets `ANTHROPIC_BASE_URL` at all.
-    ///
-    /// Exempting either would put a stale guest back in front of a model proxy,
-    /// so this is pinned rather than left as an incidental property of the
-    /// current `contract_check` arm. The general coupling test above cannot
-    /// catch it: it only forbids `Required` on a route the guest never declares
-    /// on, and is silent about a route that stops demanding one.
+    /// A guest without a compatible version declaration must stop before it runs
+    /// an agent. Workspace setup requests a clone first, and agent startup
+    /// requests the run configuration first. Both routes must require the version
+    /// even if third-party model clients cannot send it.
     #[test]
     fn a_guest_cannot_launch_an_agent_without_declaring_its_contract() {
         for (method, target) in [
@@ -727,17 +627,10 @@ pub(crate) mod tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(512))]
 
-        /// **At most one** proxy backend may claim any target.
-        ///
-        /// This is the invariant whose absence produced the bug this test was
-        /// written for: `/v1/models` is a real endpoint of *both* vendor APIs, so
-        /// whichever backend was classified first silently swallowed the other's
-        /// models routes — answering `404` from the wrong proxy and recording the
-        /// attempt against the wrong vendor's audit table. No ordering fixes
-        /// that; the ambiguity is in the address space, so each vendor gets its
-        /// own namespace and this property holds by construction.
-        ///
-        /// Run against the pre-split code it shrinks to exactly `/v1/models`.
+        /// A target must belong to at most one proxy. Both providers expose
+        /// `/v1/models`. Without distinct prefixes, the first matching handler
+        /// could answer for the wrong provider and record the request in the
+        /// wrong audit table.
         #[test]
         fn no_target_is_claimed_by_both_proxy_backends(target in target_strategy()) {
             let claude = ClaudeBackend::classify_proxy_target(&target).is_some();
@@ -751,16 +644,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// **The guest's configuration and the host's routing must agree.**
-    ///
-    /// `writ-vm` points each agent at a base URL; its SDK then appends its own
-    /// well-known suffixes. This takes the very base URLs the guest is
-    /// configured with, appends what each vendor's SDK appends, and asserts the
-    /// *host's* route table sends the result to that vendor's proxy.
-    ///
-    /// Nothing checked this before, which is how the namespaces drifted in the
-    /// first place: the guest asked for `/v1/models` and the host answered from
-    /// whichever proxy it classified first.
+    /// Build the URL as the guest SDK does by adding each API path to its
+    /// configured base URL. The host must route it to the matching provider.
     #[test]
     fn the_guests_configured_base_urls_route_to_their_own_vendor() {
         const BROKER: &str = "http://192.168.252.1:49152/";

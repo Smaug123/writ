@@ -1,9 +1,10 @@
-//! Unprivileged lifecycle planning for Apple-container agent VM sessions.
+//! Plan, start and stop agent VMs with Apple `container`.
 //!
-//! This module keeps the session launch as data: create the Apple internal
-//! network, install the already-validated PF session anchor through the helper,
-//! then start the VM. The small imperative edge at the bottom interprets those
-//! descriptions as process invocations.
+//! An [`AgentVmSessionPlan`] lists the network, firewall and VM operations
+//! for a session. You can inspect those operations before running them. Use a
+//! managed start to save the information needed for cleanup after a restart.
+//! The locked profile also requires the state store before the guest can
+//! begin work.
 
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
@@ -43,19 +44,10 @@ pub use network_health::{
     ProbeObservation, evaluate_host_path,
 };
 
-/// The `ProcessInvocation` execution primitive (spawn a child, capture its
-/// output) lives here; the type and its result/error types stay in this
-/// module. Split out to keep `agent_vm_lifecycle.rs` readable.
 mod invocation;
 
-/// The `AgentVmSessionPlan` construction logic (start-step state machine +
-/// invocation builders) lives here; the struct stays in this module. Split
-/// out to keep `agent_vm_lifecycle.rs` readable.
 mod plan;
 
-/// The session-teardown execution (run the stop invocations, poll resources
-/// until absent, fold errors) lives here; the stop-plan construction stays in
-/// `plan`. Split out to keep `agent_vm_lifecycle.rs` readable.
 mod cleanup;
 use cleanup::*;
 
@@ -66,93 +58,30 @@ const IPV4_ONLY_PRELAUNCH_SCRIPT: &str = concat!(
     "exec \"$@\"",
 );
 
-/// The `container run` capability arguments for the
-/// [`Ipv6IsolationMode::Ipv4OnlyNoGuestIpv6`] launch.
-///
-/// Apple `container`'s default Linux capability set carries `CAP_NET_RAW`
-/// (measured 2026-09-08; see the source-scoped delta in
-/// `docs/design/ipv4-only-network-confinement.md`). The session's PF anchor
-/// scopes its IPv4 rules by *source* subnet, and forging an out-of-subnet IPv4
-/// source on Linux needs `CAP_NET_RAW` (raw / `AF_PACKET` socket) or
-/// `CAP_NET_ADMIN` (`IP_TRANSPARENT`); `IP_FREEBIND` is bind-only. The default
-/// set never holds `NET_ADMIN`, so dropping `NET_RAW` removes the sender-side
-/// capability for that forgery. Nothing the guest runs needs a raw socket: the
-/// boot-time egress gate probes with TCP (`/dev/tcp`), and the agent's own
-/// traffic is TCP to the broker.
-///
-/// This is the legacy profile's one capability edit; the locked profile
-/// (`writ_guest_init::capability_argv`) drops `ALL` and never adds `NET_RAW`
-/// back. The spelling is the one `container run --cap-drop` accepts with or
-/// without a `CAP_` prefix; the locked profile uses the unprefixed form too.
+// Apple `container` grants `NET_RAW` by default. The initial IPv4 rules rely
+// on the packet’s source subnet, so the workload must lack both `NET_RAW` and
+// `NET_ADMIN`. The default already excludes `NET_ADMIN`. The guest needs only
+// ordinary TCP sockets to check connectivity and reach the broker. The locked
+// profile has its own capability list in `writ_guest_init::capability_argv`.
 const IPV4_ONLY_CAPABILITY_ARGV: [&str; 2] = ["--cap-drop", "NET_RAW"];
 
-/// The `container run` kernel boot argument for the
-/// [`Ipv6IsolationMode::Ipv4OnlyNoGuestIpv6`] launch.
-///
-/// `ipv6.disable=1` on the guest kernel command line compiles IPv6 out at
-/// runtime: the guest boots with no IPv6 stack, no `/proc/sys/net/ipv6` tree,
-/// and no way for a router advertisement on the shared vmnet to be accepted
-/// (verified on a throwaway container: `ip -6 addr show` is empty and
-/// `/proc/sys/net/ipv6` is absent).
-///
-/// This is the primary enforcement of the no-guest-IPv6 posture, and it
-/// replaces reliance on a writable `/proc/sys`. Apple `container`'s vminit
-/// (0.45.0, shipped in the 1.4.x line) mounts `/proc/sys` read-only by
-/// default, so the historical enforcement — a root `container exec` writing
-/// `disable_ipv6=1` — can no longer take, and the write is now a
-/// defence-in-depth fallback guarded by a writability test (see
-/// [`GUEST_IPV6_ENFORCE_AND_PROBE_SCRIPT`]). Unlike that sysctl, a kernel-line
-/// disable is irreversible from guest userland: a root workload cannot
-/// re-enable a stack the kernel never built. `--kernel-arg` has been available
-/// since Apple `container` 1.2.0.
-///
-/// Dual-stack keeps IPv6, so this argument is `Ipv4OnlyNoGuestIpv6`-only, like
-/// the capability drop above.
+// Disable IPv6 at boot for `Ipv4OnlyNoGuestIpv6`. The guest kernel starts
+// without an IPv6 stack, so even a root process cannot turn it back on. This
+// works when Apple `container` mounts `/proc/sys` read-only. An IPv4-only
+// network alone is insufficient because vmnet can still send router
+// advertisements.
 const IPV4_ONLY_KERNEL_ARGV: [&str; 2] = ["--kernel-arg", "ipv6.disable=1"];
 
-/// Under [`Ipv6IsolationMode::Ipv4OnlyNoGuestIpv6`], the guest's start sequence
-/// runs this in the guest to *verify* "no guest IPv6" and report the resulting
-/// state for [`GuestIpv6Inspection`] to validate.
-///
-/// The enforcement itself is [`IPV4_ONLY_KERNEL_ARGV`] (`ipv6.disable=1` on the
-/// guest kernel boot line): the guest boots with no IPv6 stack, so
-/// `/proc/sys/net/ipv6` is absent and no router advertisement can be accepted.
-/// That matters because the agent network is created `--internal` and
-/// IPv4-only (no `--subnet-v6`), but the host's Apple `container`/vmnet layer
-/// still advertises IPv6 Router Advertisements on the shared vmnet — observed
-/// after a macOS update (26.5.1 / `container` 0.11.0): a guest with default
-/// `accept_ra` SLAACs a global-scope ULA (`fd…/64 … proto kernel_ra`) a beat
-/// after boot. Refusing the RA at the *network* layer is not in our control
-/// (vmnet sends it regardless), so we refuse it at the *guest kernel* layer,
-/// and a kernel-line disable is irreversible from guest userland.
-///
-/// This script is the belt to that kernel-line braces. Its report is still
-/// load-bearing: [`GuestIpv6Inspection::require_no_routable_ipv6`] fails the
-/// start unless `ip -6 addr`/`route` come back empty, so a boot argument that
-/// silently did not take is caught rather than trusted. Its per-sysctl loop is
-/// a defence-in-depth fallback for a hypothetical guest kernel where IPv6 is
-/// present: for each `disable_ipv6` that EXISTS *and is writable* it writes `1`
-/// then reads it back, failing the start unless it reads `1`. An *absent* path
-/// is the normal case under the boot argument and is tolerated (no IPv6 stack
-/// to disable). A path that is present but *unwritable* — a read-only
-/// `/proc/sys`, which Apple `container`'s vminit 0.45.0 now mounts by default,
-/// or `container exec` as a non-root user — fails closed at the read-back
-/// (state ≠ 1) with a clean `writ-ipv6-not-disabled` marker. The write runs in
-/// a stderr-suppressed subshell (`( printf 1 > "$path" ) 2>/dev/null`) so a
-/// read-only mount's redirection error is swallowed rather than leaking a raw
-/// `sh: can't create …` line: BusyBox `test -w` reports only permission bits
-/// and does not see the read-only mount, so guarding the write with `[ -w ]`
-/// would not have suppressed it. The read-back, not the `ip -6` snapshot, is
-/// the oracle for the fallback: the snapshot could look clean only because an
-/// RA has not arrived yet.
-///
-/// The read-back uses `cat` command substitution, not `read`: BusyBox `read`
-/// (the guest image's `sh`) returns non-zero reading `/proc/sys` sysctls even
-/// when it correctly assigns the value, so a `read … || state=` would wipe the
-/// just-read `1` to empty and fail every start (observed on Apple `container`
-/// 1.0.0). `$(cat …)` returns the value regardless of `read`'s exit quirk and
-/// strips the trailing newline, so a genuine `0`/empty (write did not take)
-/// still fails closed while a real `1` passes.
+// Verify the result before releasing the guest. The normal boot argument
+// leaves no IPv6 sysctls. If either `disable_ipv6` file exists, try to set it
+// and require it to read back as `1`. A snapshot with no addresses would be
+// inconclusive on its own because a router advertisement could arrive later.
+// Report the addresses and default routes as a separate check.
+//
+// BusyBox `test -w` can report a writable file on a read-only mount. Suppress
+// the redirection error in a subshell and use the value we read back to judge
+// success. Use `cat` because BusyBox `read` can return an error even when it
+// read the value correctly.
 const GUEST_IPV6_ENFORCE_AND_PROBE_SCRIPT: &str = r#"set -e
 for scope in all default; do
   path="/proc/sys/net/ipv6/conf/$scope/disable_ipv6"
@@ -187,17 +116,12 @@ const AGENT_VM_TMPFS_MOUNTS: &[&str] = &["/tmp", "/run", "/var/tmp", "/root"];
 /// carrying the [`AgentVmOwnerToken`] of the start attempt that created them.
 const AGENT_VM_OWNER_LABEL: &str = "writ.owner";
 
-/// A per-start-attempt token stamped (via `--label writ.owner=…`) on the network
-/// and agent VM this attempt creates. **Informational only** — surfaced by
-/// `container inspect` so an operator can see which writ start owns a resource.
+/// A new `writ.owner` label for each start attempt. Use `container inspect`
+/// to see which attempt created a network or VM.
 ///
-/// It deliberately does *not* gate failure cleanup. Resource names are
-/// host-global but ownership is only per-`--state-dir`, so making cleanup safe
-/// against a concurrent same-name owner would need host-global coordination this
-/// design lacks — and that only matters when a `SessionId` is *deliberately
-/// reused* across state directories (or the raw runner). Normal ids are random v4
-/// UUIDs that never collide, and the prove-absence steps already fail the common
-/// conflict cleanly; the narrow concurrent-reuse race is accepted.
+/// The label is for diagnosis only. Cleanup removes resources by name. Never
+/// reuse a session ID across state directories or concurrent invocations on
+/// the same host.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AgentVmOwnerToken(String);
 
@@ -218,6 +142,9 @@ impl AgentVmOwnerToken {
     }
 }
 
+/// A session’s network, guest command and resources. Build the plan with a
+/// fresh session ID and an admitted IPv6 mode. The plan describes the
+/// operations without reserving a subnet or starting a VM.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AgentVmSessionPlan {
     session_id: SessionId,
@@ -228,29 +155,26 @@ pub struct AgentVmSessionPlan {
     broker_ports: BrokerPorts,
     broker_port_range: BrokerPortRange,
     ipv6_mode: Ipv6IsolationMode,
-    /// Where the session's broker runs. In `Vm` mode the broker arm owns the
-    /// shared network (created/inspected before the agent), so the agent's start
-    /// sequence and failure-cleanup omit the network create/remove (host PF still
-    /// applies — `--internal` does not isolate the agent from host services).
+    /// When a broker VM owns the shared network, agent startup skips network
+    /// creation. Both placements require host firewall rules.
     broker_placement: BrokerPlacement,
-    /// IPv4 endpoint the host PF allows the agent to reach on the broker ports.
-    /// `None` (host placement) defaults to the subnet gateway. For vm placement
-    /// it is the broker VM's discovered IP, so the agent reaches its broker VM
-    /// while the gateway and the rest of the subnet stay blocked.
+    /// The address the firewall lets the agent reach on the broker ports. Use
+    /// the broker VM’s address for a dedicated broker. The default is the
+    /// subnet gateway.
     broker_pf_host: Option<Ipv4Addr>,
     image: ContainerImage,
     guest_env: Vec<AgentVmGuestEnvVar>,
     guest_command: Vec<String>,
     resources: AgentVmResources,
     tools: AgentVmToolPaths,
-    /// Per-attempt ownership token stamped on the network and agent VM this start
-    /// creates. Defaults to a fresh random token per plan (so it is impossible to
-    /// forget); tests pin it via [`Self::with_owner_token`] for deterministic
-    /// labels. Not persisted — ownership only matters for *this* start's failure
-    /// cleanup; managed stop tears down a session it already owns.
+    /// A fresh label for this start attempt. It helps operators identify
+    /// resources and plays no part in deciding which ones to remove.
     owner_token: AgentVmOwnerToken,
 }
 
+/// What to remove when an agent session ends. For a managed VM, recover this
+/// plan from [`AgentVmSessionState::to_stop_plan`] so cleanup uses the
+/// original network settings.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AgentVmSessionStopPlan {
     session_id: SessionId,
@@ -258,33 +182,38 @@ pub struct AgentVmSessionStopPlan {
     network: AgentNetwork,
     firewall_ipv6: Option<Ipv6Cidr>,
     names: AgentVmNames,
-    /// In `Vm` mode the broker arm owns the shared network and no host PF was
-    /// installed, so teardown removes the agent VM only.
+    /// The agent cleanup removes its own firewall rules in both placements. A
+    /// dedicated broker VM owns the shared network and removes it separately.
     broker_placement: BrokerPlacement,
     tools: AgentVmToolPaths,
 }
 
+/// Host resource names derived from one session ID.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AgentVmNames {
     network: String,
     vm: String,
 }
 
+/// The image reference passed to Apple `container`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ContainerImage(String);
 
+/// One entry in the private file that supplies the guest environment.
 #[derive(Clone, Eq, PartialEq)]
 pub struct AgentVmGuestEnvVar {
     name: String,
     value: String,
 }
 
+/// CPU and memory limits for one guest.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct AgentVmResources {
     cpus: u16,
     memory_mib: u32,
 }
 
+/// Paths to the tools the host uses to run the VM and configure its firewall.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AgentVmToolPaths {
     container: PathBuf,
@@ -292,30 +221,28 @@ pub struct AgentVmToolPaths {
     sudo: PathBuf,
 }
 
+/// A program and its arguments. The caller can inspect them before choosing
+/// how to run the command and capture its output.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProcessInvocation {
     program: PathBuf,
     args: Vec<OsString>,
 }
 
-/// The captured result of a [`ProcessInvocation`] run under a byte cap, for
-/// callers that need the output even on failure — e.g. polling `container
-/// inspect` (whose non-zero exit while the VM is still being created is benign)
-/// or salvaging `container logs` when the tool itself exits non-zero.
-///
-/// `status` is `None` when the child was killed to enforce the cap (or before it
-/// exited on its own); `truncated` records whether either stream hit the cap.
+/// Output from a command, including a command that failed. For example,
+/// `container inspect` may exit with an error while a VM is being created.
 #[derive(Clone, Debug)]
 pub struct BoundedOutput {
+    /// The child’s exit status, or `None` if waiting for it failed.
     pub status: Option<std::process::ExitStatus>,
     pub stdout: String,
     pub stderr: String,
+    /// Whether either stream exceeded the byte limit.
     pub truncated: bool,
 }
 
-/// The byte-bounded *tail* captured by
-/// [`ProcessInvocation::run_capturing_merged_tail`]: the last `max_bytes` of a
-/// command's merged output, for salvaging the newest lines of a crash log.
+/// The last bytes of a command’s combined output. Useful when the cause of a
+/// crash appears at the end of a long log.
 #[derive(Clone, Debug)]
 pub struct CapturedTail {
     /// The retained tail (lossy UTF-8; a byte split mid-codepoint becomes a
@@ -341,91 +268,75 @@ fn push_ring_tail(
     }
 }
 
+/// A startup command as it appears in a dry run.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AgentVmStartInvocation {
+    /// The command is complete.
     Static(ProcessInvocation),
+    /// The runner will supply a private file containing the guest
+    /// environment. The displayed command uses a placeholder for its path.
     RuntimeGuestEnvFile {
         invocation: ProcessInvocation,
         display_shell: String,
     },
 }
 
-/// One step in the start sequence. [`start_agent_vm_session`] interprets these
-/// in order; [`AgentVmSessionPlan::start_invocations`] projects them for
-/// dry-run display. Each variant's type fixes which [`StartOutcome`] variants
-/// its internal failures can produce; `step_failure_outcomes` and
-/// `step_cleanup_phase` make that mapping explicit, and a property test pins
-/// it to [`cleanup_step_after_start_outcome`].
+/// One operation in [`AgentVmSessionPlan::start_steps`]. Use
+/// [`AgentVmSessionPlan::start_invocations`] to display the commands in a dry
+/// run.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AgentVmStartStep {
-    /// Host-only pre-create ownership check: confirm the session's network does
-    /// not already exist before `CreateNetwork` runs. Runs first so a network we
-    /// did not create is never subsequently torn down.
+    /// Check that this host has no network with the requested name before
+    /// creating one.
     ProbeNetworkAbsent(ResourcePresenceProbe),
+    /// Create the session network when the broker runs on the host.
     CreateNetwork(ProcessInvocation),
+    /// Check that the network matches the planned subnet and gateway.
     InspectAndValidateNetwork(ProcessInvocation),
+    /// Install the initial rules before starting the VM.
     InstallFirewall(ProcessInvocation),
-    /// Pre-start ownership check: confirm the session's agent VM does not already
-    /// exist before `StartVm` runs, so a VM we did not create is never torn down.
-    /// Both placements create the agent VM, so both probe for it.
+    /// Check that no VM already uses the session’s name.
     ProbeVmAbsent(ResourcePresenceProbe),
+    /// Start the guest. An IPv4-only guest waits for permission to run its
+    /// command.
     StartVm(AgentVmStartInvocation),
-    /// `Ipv4OnlyNoGuestIpv6` only: after the VM (and thus its host bridge) is up,
-    /// replace the session PF anchor with the attached one — the IPv4 allow, an
-    /// IPv4 deny, and an IPv6 deny, each scoped to the agent's bridge and
-    /// members. The privileged pf-helper discovers those interfaces itself
-    /// (`--deny-guest-ipv6`), from the session gateway, so this is a static
-    /// invocation — the runner passes no interface names.
+    /// Once the VM joins the network, restrict the bridge and its members to
+    /// the broker’s IPv4 endpoint. The helper finds those interfaces from the
+    /// gateway address.
     InstallGuestIpv6Deny(ProcessInvocation),
-    ProbeAndValidateGuestIpv6 {
-        probe_invocation: ProcessInvocation,
-    },
+    /// Check the guest’s IPv6 settings, addresses and default routes.
+    ProbeAndValidateGuestIpv6 { probe_invocation: ProcessInvocation },
+    /// Let the guest run the requested command after all checks pass.
     ReleaseGuestCommand(ProcessInvocation),
 }
 
-/// A "does resource N appear in the output of list command C" probe. Carried
-/// opaquely inside [`AgentVmStartStep::ProbeNetworkAbsent`] so the pre-create
-/// existence check is one of the projected start steps (and thus visible in
-/// dry-run), not a hidden side effect. Its internals stay private.
+/// A command that lists resources and the name to look for in its output. The
+/// startup plan includes these checks so a dry run shows them too.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResourcePresenceProbe {
     invocation: ProcessInvocation,
     name: String,
 }
 
+/// An HTTP endpoint the guest uses to contact the session’s broker.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BrokerUrl(String);
 
-/// How a session's IPv6 is actually set up: the *active* mode, and the one
-/// persisted with a running session.
-///
-/// Every variant here is a configuration a session can be running under, which
-/// is why the set is smaller than [`ConfiguredIpv6Profile`]: a profile that no
-/// new session may start under has no active mode to be in, and giving it one
-/// would make a state no session can reach representable in the state store.
+/// How the session handles IPv6. The session record keeps this mode so a
+/// later stop can clean up even if the operator changes
+/// [`ConfiguredIpv6Profile`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Ipv6IsolationMode {
+    /// Require the planned IPv4 subnet and IPv6 `/64`.
     DualStackRequired,
+    /// Disable IPv6 in the guest and block it on the host bridge. Hold the
+    /// command until the host has verified both checks.
     Ipv4OnlyNoGuestIpv6,
-    /// The locked profile: IPv6 denied on the agent's bridge by the same
-    /// interface-scoped anchor [`Self::Ipv4OnlyNoGuestIpv6`] uses, and inside
-    /// the guest by an initializer that writes the sysctls and then drops
-    /// every capability, so the workload cannot undo them.
-    ///
-    /// A session can be *recorded* in this mode but cannot yet reach it:
-    /// `ConfiguredIpv6Profile::admit` still refuses the profile, so nothing
-    /// builds a plan carrying it. What the variant buys now is that every
-    /// place which dispatches on the mode has had to answer for it — several
-    /// of those were `== Ipv4OnlyNoGuestIpv6` comparisons that would have
-    /// quietly handed a locked session the legacy answer.
-    ///
-    /// **Managed sessions only.** A locked session is released by a
-    /// [`ReleaseSignal`], which only
-    /// the state store mints, and only after it has recorded the attempt. A
-    /// start path with no store therefore cannot release a locked guest at
-    /// all, which is why [`start_agent_vm_session`] refuses this mode rather
-    /// than running it down the legacy sequence.
+    /// Use the host’s IPv6 block and a guest initializer that disables IPv6
+    /// and drops privileges before running the workload. Only a managed
+    /// session can use this mode. The state store must record the release
+    /// attempt before issuing a [`ReleaseSignal`].
     Ipv4OnlyLockedV1,
 }
 
@@ -437,13 +348,8 @@ impl Ipv6IsolationMode {
         Self::Ipv4OnlyLockedV1,
     ];
 
-    /// Whether a session under this mode is started with a guest command the
-    /// host releases, rather than by the image's own entrypoint.
-    ///
-    /// Both IPv4-only modes hold the workload until the host says go — the
-    /// legacy one behind a prelaunch script waiting on a file, the locked one
-    /// behind an initializer waiting for `SIGUSR1` — so both need a guest
-    /// command to have something to release.
+    /// Whether the caller must supply a command. Both IPv4-only modes hold
+    /// that command until the host releases it.
     pub fn requires_guest_command(self) -> bool {
         match self {
             Self::DualStackRequired => false,
@@ -451,13 +357,8 @@ impl Ipv6IsolationMode {
         }
     }
 
-    /// Whether the session's PF anchor carries an IPv6 rule derived from the
-    /// network's own `/64`.
-    ///
-    /// Only the dual-stack mode does. The IPv4-only modes get an
-    /// interface-scoped `inet6` deny instead, which is not derived from the
-    /// session's CIDR — so for them the recorded `firewall_ipv6_cidr` is
-    /// absent, and a record carrying one is refused.
+    /// Whether to save the network’s IPv6 `/64` for the firewall. Both
+    /// IPv4-only modes block IPv6 by interface and must omit this field.
     pub fn has_firewall_ipv6_cidr(self) -> bool {
         match self {
             Self::DualStackRequired => true,
@@ -465,14 +366,8 @@ impl Ipv6IsolationMode {
         }
     }
 
-    /// Whether the workload runs as the fixed unprivileged identity rather
-    /// than as root.
-    ///
-    /// Only the locked profile does: its initializer drops to 1000:1000
-    /// before the workload starts, and cannot give it back. That changes what
-    /// the guest can write — the image's own `HOME` is root's, mode 0700 —
-    /// so the host has to point the workload at the home the initializer
-    /// chowned.
+    /// Whether the workload runs as user and group 1000. In this mode set
+    /// `HOME` to the directory the initializer gave that user.
     pub fn runs_as_the_locked_identity(self) -> bool {
         match self {
             Self::DualStackRequired | Self::Ipv4OnlyNoGuestIpv6 => false,
@@ -480,11 +375,8 @@ impl Ipv6IsolationMode {
         }
     }
 
-    /// Whether a session under this mode can be started without a state
-    /// store.
-    ///
-    /// Only the locked profile cannot: its release signal exists only once
-    /// the store has recorded the attempt to send it.
+    /// Whether a session can start without recording a release attempt in a
+    /// state store.
     pub fn startable_without_a_state_store(self) -> bool {
         match self {
             Self::DualStackRequired | Self::Ipv4OnlyNoGuestIpv6 => true,
@@ -493,67 +385,37 @@ impl Ipv6IsolationMode {
     }
 }
 
-/// What an operator wrote in `ipv6_mode`, before anything decides whether a
-/// session may start under it.
+/// The IPv6 profile the operator requested. Before planning a new session,
+/// call
+/// [`admit_on_this_host`](crate::agent_vm_locked_admission::admit_on_this_host)
+/// to check whether this host can use it.
 ///
-/// Deliberately a different type from [`Ipv6IsolationMode`], and the two are
-/// now variant for variant the same set. What keeps them apart is not their
-/// size but their standing: this is what an operator *asked for*, and an
-/// [`Ipv6IsolationMode`] is proof that a session may run in it. The only way
-/// from one to the other is
-/// [`admit_on_this_host`](crate::agent_vm_locked_admission::admit_on_this_host),
-/// which for the locked profile is a question about the host — so a spelling
-/// in a config file cannot reach the code that builds a session without the
-/// host having answered it.
-///
-/// That is also what lets `writd` start at all under a profile this host
-/// refuses: it has to, or the sessions already running could never be stopped
-/// or reconciled. Neither needs the evidence, because a persisted record
-/// carries its own mode.
+/// A refusal affects new sessions only. The daemon can still start and clean
+/// up old sessions using the [`Ipv6IsolationMode`] saved for each one.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfiguredIpv6Profile {
-    /// The guest is expected to have IPv6 as well as IPv4.
-    ///
-    /// Admitted, but note that it does not start a session on current Apple
-    /// `container`: nothing asks for an IPv6 subnet (`create_network_invocation`
-    /// passes only `--subnet`), while [`Ipv6IsolationMode::DualStackRequired`]
-    /// requires the inspected network to report writ's own planned `/64`. It has
-    /// failed closed there since the mode was introduced, deliberately — see
-    /// `docs/design/apple-container-agent-vm.md`. Admission is not the place to
-    /// say so: whether the platform provisions IPv6 is a fact about the host,
-    /// not about what the operator asked for, and network validation is where
-    /// the host gets to answer.
+    /// Require IPv4 and IPv6. The profile passes admission, but startup also
+    /// checks for the planned IPv6 `/64`. Writ requests only an IPv4 subnet
+    /// from Apple `container`, so network validation currently refuses this
+    /// profile.
     DualStackRequired,
-    /// IPv6 denied inside the guest and — since the host PF backstop — blocked
-    /// on the agent's bridge by an interface-scoped `inet6` deny.
-    ///
-    /// Admitted on any host: the containment is host PF plus an in-guest deny
-    /// the root workload can reverse, and nothing about the host changes
-    /// whether that is what the operator asked for.
+    /// Disable IPv6 in the guest and block it on the host bridge. This
+    /// profile requires no host probes at admission. Startup still checks the
+    /// network and guest before running the command.
     Ipv4OnlyNoGuestIpv6,
-    /// The successor, in which the guest cannot reverse the in-guest deny at
-    /// all: an initializer writes the sysctls and drops every capability
-    /// before the workload starts.
-    ///
-    /// The one profile whose admission is a claim about the *host*. It holds
-    /// only on a platform the vertical proof has been run against, so
-    /// admitting it means reading six facts off this host and finding them in
-    /// a proof record — see
-    /// [`admit_locked`](Self::admit_locked). The shipped record list is
-    /// empty, so it admits nowhere yet.
+    /// Require an unprivileged workload and a host that matches a verified
+    /// platform record. The guest initializer disables IPv6 and drops its
+    /// capabilities before the workload starts. The list of verified
+    /// platforms ships empty, so this profile currently refuses all new
+    /// sessions.
     Ipv4OnlyLockedV1,
 }
 
 impl ConfiguredIpv6Profile {
-    /// Whether deciding this profile reads facts off the host.
-    ///
-    /// Only the locked one does, and the difference is not a detail of how
-    /// admission is implemented: for every other profile the answer is
-    /// already known, and for this one it is five commands whose answers
-    /// decide whether there is a session to describe at all. A caller that
-    /// must run nothing — `--dry-run` — has to ask this before it asks for a
-    /// decision.
+    /// Whether admission runs commands on the host. Check this before
+    /// requesting a decision during a dry run, which must execute no
+    /// commands.
     pub fn is_decided_by_the_host(self) -> bool {
         match self {
             Self::DualStackRequired | Self::Ipv4OnlyNoGuestIpv6 => false,
@@ -562,26 +424,24 @@ impl ConfiguredIpv6Profile {
     }
 }
 
-/// Where the per-session vm_http broker runs.
-///
-/// `Host` (the default) spins the broker up in-process on the macOS host and the
-/// guest reaches it at the subnet gateway — today's behavior. `Vm` runs the
-/// broker in a dedicated trusted VM so the agent→broker `accept()` happens in
-/// Linux, working around the macOS `container`/vmnet defect where the host's
-/// `accept()` returns a not-connected socket for guest connections (see
-/// `docs/vmnet-accept-bug-and-broker-vm-plan.md`).
-///
-/// This is a selectable placement, not a one-way migration: `Host` stays the
-/// default and the revert target, so when the vmnet bug is fixed the `Vm`
-/// machinery can be bypassed (and later deleted) by flipping this back.
+/// Where a session’s broker runs. Saved sessions retain this choice so
+/// cleanup can remove the right resources.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum BrokerPlacement {
+    /// Run the broker inside `writd`. The guest connects to the subnet
+    /// gateway.
     #[default]
     Host,
+    /// Run the broker in a separate VM on the agent’s network. The daemon
+    /// refuses new sessions with this setting until it can isolate IPv6
+    /// traffic between guests.
     Vm,
 }
 
+/// A summary of startup progress for listings. For a locked session, check
+/// [`AgentVmSessionState::locked_phase`] before deciding whether the guest
+/// could already be running.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentVmSessionStateStatus {
@@ -601,26 +461,20 @@ impl AgentVmSessionStateStatus {
     }
 }
 
-/// The infrastructure that exists when a start fails, named for the last
-/// resource successfully created — hence what cleanup must tear down. "No
-/// cleanup at all" (success, or a failure before anything was created) is
-/// carried by `Option::None` out of [`cleanup_step_after_start_outcome`], so
-/// there is no "nothing" variant here.
-///
-/// Each phase is a superset of the previous, and every resource in a phase was
-/// created by a step that ran only after its absence was confirmed (network,
-/// VM) or after our own install succeeded (PF anchor) — so tearing them down is
-/// always ownership-safe.
+/// How far cleanup needs to go after a failed start. Include any resource
+/// that a command could have created before reporting an error.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum CompletedStartStep {
-    /// The network exists.
+    /// Remove the session network if this start created it.
     NetworkCreated,
-    /// The network and the host PF anchor exist; no VM yet.
+    /// Remove the firewall rules and any network this start created.
     FirewallInstalled,
-    /// The network, PF anchor, and agent VM exist.
+    /// Confirm the VM is gone before removing firewall rules and the network.
     VmStarted,
 }
 
+/// Where startup stopped. [`cleanup_step_after_start_outcome`] uses this to
+/// decide which resources might still exist.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum StartOutcome {
     Started,
@@ -724,6 +578,8 @@ pub enum ProcessInvocationError {
     },
 }
 
+/// Errors from one cleanup attempt. Keep the session record so cleanup can be
+/// retried.
 #[derive(Debug)]
 pub struct CleanupErrors {
     count: usize,
@@ -884,23 +740,12 @@ impl std::error::Error for CleanupErrors {
     }
 }
 
-/// Which cleanup phase to run after a start step fails, reported as the
-/// [`CompletedStartStep`] to tear down back through, or `None` when nothing was
-/// created and there is nothing to clean.
+/// Which resources may need cleanup after this outcome. Returns `None` on
+/// success or when the first check failed before creating anything.
 ///
-/// Each creating step runs only after the resource it creates was proven absent
-/// (network, VM) or after our own PF install succeeded, so a failure's phase is
-/// exactly the resources that exist and are ours:
-/// - the absence probes (`NetworkAbsenceProbeFailed`, `VmAbsenceProbeFailed`)
-///   found the resource present/unprobeable, so *that* resource is not ours;
-/// - `NetworkAbsenceProbeFailed` created nothing → `None`;
-/// - a network/inspect failure, and an *atomic* firewall-install failure (its
-///   `pfctl -a … -f` load is all-or-nothing, leaving no session anchor), clean
-///   back through `NetworkCreated`;
-/// - a VM-absence-probe failure cleans the already-created network and PF anchor
-///   but not the foreign VM → `FirewallInstalled`;
-/// - a VM-start or later failure cleans everything, including the VM we started
-///   → `VmStarted`.
+/// For example, if a VM already uses the requested name, leave it alone and
+/// clean up only the firewall and network. If the VM start command ran and
+/// then failed, check for a partially started VM too.
 pub fn cleanup_step_after_start_outcome(outcome: StartOutcome) -> Option<CompletedStartStep> {
     match outcome {
         StartOutcome::Started | StartOutcome::NetworkAbsenceProbeFailed => None,
@@ -926,6 +771,10 @@ pub fn cleanup_step_after_start_outcome(outcome: StartOutcome) -> Option<Complet
 }
 
 impl AgentVmSessionStopPlan {
+    /// Rebuild a stop plan from the session’s original settings. The subnet
+    /// index must be valid for the supplied pool. Use the IPv6 mode and
+    /// broker placement from startup even if the daemon’s configuration has
+    /// changed.
     pub fn new(
         session_id: SessionId,
         pool: AgentNetworkPool,
@@ -983,6 +832,9 @@ impl AgentVmSessionStopPlan {
         &self.names
     }
 
+    /// List the removal commands for display. Use [`stop_agent_vm_session`]
+    /// to run them with the checks that keep the firewall in place until the
+    /// VM is gone.
     pub fn stop_invocations(&self) -> Vec<ProcessInvocation> {
         // Both placements remove the agent VM and its host PF anchor: an
         // `--internal` network blocks internet egress but not host reachability,
@@ -1089,6 +941,8 @@ impl AgentVmSessionStopPlan {
 }
 
 impl AgentVmNames {
+    /// Derive the same network and VM names for startup and cleanup. The
+    /// names are shared across the host, so use a fresh ID for each session.
     pub fn for_session(session_id: SessionId) -> Self {
         let names = Self {
             network: format!("writ-agent-net-{session_id}"),
@@ -1109,6 +963,8 @@ impl AgentVmNames {
 }
 
 impl ContainerImage {
+    /// Reject an empty or whitespace-only image name. The host checks whether
+    /// the image exists later.
     pub fn new(image: impl Into<String>) -> Result<Self, AgentVmLifecycleConfigError> {
         let image = image.into();
         if image.trim().is_empty() {
@@ -1132,13 +988,10 @@ impl std::fmt::Debug for AgentVmGuestEnvVar {
 }
 
 impl AgentVmGuestEnvVar {
-    /// Construct one environment variable for the transient Apple Container
-    /// env file. This type enforces shell-style names and single-line values;
-    /// callers should only pass value bytes that Apple's env-file parser will
-    /// preserve literally. The daemon currently uses values such as broker
-    /// URLs, paths, cache public-key lists, and opaque bearer tokens, which
-    /// avoid leading/trailing whitespace, `#`, and additional `=` parser
-    /// ambiguities.
+    /// Use a shell variable name and a single-line value without NUL bytes.
+    /// Choose values that Apple’s environment file parser preserves
+    /// literally. Avoid leading or trailing whitespace, `#` and extra `=`
+    /// characters.
     pub fn new(
         name: impl Into<String>,
         value: impl Into<String>,
@@ -1215,6 +1068,7 @@ impl Drop for TempGuestEnvFile {
 }
 
 impl AgentVmResources {
+    /// Set the CPU count and memory in MiB. Both must be greater than zero.
     pub fn new(cpus: u16, memory_mib: u32) -> Result<Self, AgentVmLifecycleConfigError> {
         if cpus == 0 {
             return Err(AgentVmLifecycleConfigError::EmptyCpuCount);
@@ -1235,6 +1089,8 @@ impl AgentVmResources {
 }
 
 impl AgentVmToolPaths {
+    /// Record the executable paths. The tools need only be present when their
+    /// commands run.
     pub fn new(
         container: impl Into<PathBuf>,
         pf_helper: impl Into<PathBuf>,
@@ -1270,6 +1126,8 @@ impl AgentVmStartInvocation {
         self.invocation().args_lossy()
     }
 
+    /// Show the command with shell quoting and a placeholder for any guest
+    /// environment file.
     pub fn display_shell(&self) -> String {
         match self {
             Self::Static(invocation) => invocation.display_shell(),
@@ -1285,6 +1143,8 @@ impl AgentVmStartInvocation {
 }
 
 impl AgentVmStartStep {
+    /// Show which command this step would run. A dry run cannot show the
+    /// result of a check that depends on the command’s output.
     pub fn into_display_invocation(self) -> AgentVmStartInvocation {
         match self {
             Self::ProbeNetworkAbsent(probe) | Self::ProbeVmAbsent(probe) => {
@@ -1387,37 +1247,17 @@ impl BrokerUrl {
     }
 }
 
-/// Run the start sequence, tearing down this session's own infrastructure on
-/// failure.
+/// Run an already admitted plan without saving a session record. On failure,
+/// try to remove the resources this attempt may have created. A locked plan
+/// needs the state store to release the guest, so this function rejects it
+/// before creating anything.
 ///
-/// **Ownership.** All resource names derive from the plan's `SessionId`, and
-/// failure cleanup removes resources *by that name*. Each creating step
-/// (`CreateNetwork`, `StartVm`) is preceded by an absence probe
-/// (`ProbeNetworkAbsent`, `ProbeVmAbsent`) that reports
-/// [`StartFailure::NetworkAlreadyPresent`] / [`StartFailure::VmAlreadyPresent`] —
-/// which cleanup leaves untouched — if the resource already exists when the start
-/// begins, so *this function's* in-start cleanup performs no teardown on that
-/// conflict. Names are host-global but ownership is only per-`--state-dir`, and a
-/// foreign same-name resource only exists when a `SessionId` is deliberately
-/// reused across state directories (or the raw runner) — normal ids are random v4
-/// UUIDs that never collide. Reuse is accepted as a fail case, and the failure may
-/// be messy there: the managed daemon's outer rollback tears the session's
-/// resources down *unconditionally by name*, so on the daemon path a refused
-/// foreign resource can still be removed. The `writ.owner` label stamped on the
-/// created resources is informational (see [`AgentVmOwnerToken`]); it does not
-/// gate cleanup.
-///
-/// There is deliberately no *admission* check here: a plan holds an
-/// [`Ipv6IsolationMode`], and admission decides which modes a plan can be
-/// built with in the first place.
-///
-/// There is, however, a check that this path can carry out what the plan asks
-/// for. [`Ipv6IsolationMode::Ipv4OnlyLockedV1`] is refused, because a locked
-/// session ends with a release signal that only the state store can mint
-/// (see [`ReleaseSignal`]) and this path has no store. Running the locked
-/// sequence here would leave a guest that had been started, confined, and
-/// never released — so it is refused before anything is created, which is the
-/// one point at which refusing costs nothing.
+/// Use a fresh session ID for every start on this host, including starts in
+/// other state directories. This function checks for existing networks and
+/// VMs before creating them. It cannot prevent two simultaneous starts with
+/// the same ID from passing both checks. The daemon’s outer cleanup can
+/// remove either session’s resources by name, regardless of the
+/// [`AgentVmOwnerToken`] label.
 pub fn start_agent_vm_session(plan: &AgentVmSessionPlan) -> Result<(), AgentVmLifecycleRunError> {
     if !plan.ipv6_mode().startable_without_a_state_store() {
         return Err(AgentVmLifecycleRunError::LockedProfileNeedsAStateStore);
@@ -1425,20 +1265,10 @@ pub fn start_agent_vm_session(plan: &AgentVmSessionPlan) -> Result<(), AgentVmLi
     run_start_steps(plan)
 }
 
-/// Run a locked session's start as far as this step machine goes.
-///
-/// [`AgentVmSessionPlan::start_steps`] stops a locked plan after the network
-/// is created, inspected and validated and the bootstrap anchor is loaded, so
-/// this is exactly that prefix; the rest is
-/// [`AgentVmSessionPlan::locked_start_sequence`], which the daemon interprets
-/// against a state store.
-///
-/// Split from [`start_agent_vm_session`] rather than sharing an entry point
-/// because the two mean different things to a caller. That one starts a
-/// session; this one gets a locked session as far as a VM that has not been
-/// created yet, and leaves the caller owing the rest. Handing it a plan in any
-/// other mode is that mistake made the other way round — a session started and
-/// abandoned before its VM — so it is refused.
+/// For a locked session, prepare the network and initial firewall and check
+/// that the VM name is free. The daemon must still run
+/// [`AgentVmSessionPlan::locked_start_sequence`] to create and release the
+/// guest.
 fn start_locked_session_prefix(plan: &AgentVmSessionPlan) -> Result<(), AgentVmLifecycleRunError> {
     let mode = plan.ipv6_mode();
     if mode != Ipv6IsolationMode::Ipv4OnlyLockedV1 {
@@ -1548,19 +1378,24 @@ fn run_start_step(
     }
 }
 
+/// Remove the agent VM and confirm it has gone before removing the firewall
+/// rules. A host broker’s session also removes the network. A dedicated
+/// broker VM manages its shared network separately.
+///
+/// If cleanup fails, preserve the session details and retry. An already
+/// absent VM or network counts as removed.
 pub fn stop_agent_vm_session(plan: &AgentVmSessionStopPlan) -> Result<(), CleanupErrors> {
     run_stop_plan_cleanup(plan)
 }
 
-/// Atomic managed start for callers without external per-session locking.
-/// Holds the state-store file lock for the entire start (subnet claim, VM
-/// boot, status promotion) so a concurrent same-session stop cannot interleave
-/// and orphan started infrastructure. Used by the CLI runner.
+/// Reserve the subnet, boot the VM and mark the session as running. Hold the
+/// store lock throughout so a concurrent stop cannot remove the record during
+/// boot.
 ///
-/// The daemon does not call this; instead it uses the split forms
-/// [`claim_agent_vm_session_subnet`] + [`complete_agent_vm_session_start`]
-/// (and per-session in-process locks) so unrelated sessions can boot in
-/// parallel.
+/// To boot unrelated sessions in parallel, use
+/// [`claim_agent_vm_session_subnet`] with a lock per session. Locked profiles
+/// need [`complete_locked_session_prefix`] and the remaining locked startup
+/// steps.
 pub fn start_managed_agent_vm_session(
     store: &AgentVmSessionStateStore,
     plan: &AgentVmSessionPlan,
@@ -1586,19 +1421,14 @@ pub fn start_managed_agent_vm_session(
     })
 }
 
-/// Reserve the subnet for a new session by writing a `Starting` state record.
+/// Reserve a subnet by saving a `Starting` record. Hold a lock for this
+/// session from before the claim until startup finishes. A concurrent stop
+/// must take the same lock, or it could remove the record before the VM
+/// starts.
 ///
-/// Holds the state-store file lock only for the create step. Callers MUST
-/// serialise this and the matching [`complete_agent_vm_session_start`] (and
-/// any concurrent stop on the same session) externally — the file lock is
-/// released between them, and a concurrent stop on the same `SessionId` would
-/// orphan the infrastructure that boot is about to start.
-///
-/// In-process: the daemon satisfies this contract via per-`SessionId`
-/// mutexes. Cross-process: the
-/// [single-owner invariant on `AgentVmSessionStateStore`][AgentVmSessionStateStore]
-/// rules out a second process touching the same state directory, so no
-/// interprocess lock is needed.
+/// The store lock covers the write only, so other sessions can boot in
+/// parallel. Only one process may own the state directory. See
+/// [`AgentVmSessionStateStore`].
 pub fn claim_agent_vm_session_subnet(
     store: &AgentVmSessionStateStore,
     plan: &AgentVmSessionPlan,
@@ -1606,14 +1436,9 @@ pub fn claim_agent_vm_session_subnet(
     Ok(store.create_starting(plan)?)
 }
 
-/// Boot the VM for a session whose subnet has already been claimed via
-/// [`claim_agent_vm_session_subnet`], then promote the state record to
-/// `Running`.
-///
-/// Runs the slow VM boot without holding the state-store file lock; only
-/// `mark_running` (or rollback `remove`) re-takes the lock for the brief
-/// status transition. See [`claim_agent_vm_session_subnet`] for the caller
-/// serialisation contract.
+/// Boot the VM and mark the record returned by
+/// [`claim_agent_vm_session_subnet`] as running. Keep the session lock
+/// throughout. The store lock is free during boot.
 pub fn complete_agent_vm_session_start(
     store: &AgentVmSessionStateStore,
     plan: &AgentVmSessionPlan,
@@ -1627,17 +1452,12 @@ pub fn complete_agent_vm_session_start(
     })
 }
 
-/// Run the shared prefix of a locked session whose subnet has already been
-/// claimed, under the same rollback rule as
-/// [`complete_agent_vm_session_start`].
-///
-/// There is no promotion at the end: a locked session's record advances by
-/// phase rather than by status, and it is still at
-/// [`LockedPhase::Claimed`](crate::agent_vm_locked_lifecycle::LockedPhase::Claimed)
-/// when this returns. What comes next is
-/// [`run_locked_start`](crate::agent_vm_locked_session::run_locked_start),
-/// which the caller owes the session — and which it may not run until the
-/// broker is listening.
+/// Prepare a locked session’s network and initial firewall after claiming its
+/// subnet. Success leaves the record in
+/// [`LockedPhase::Claimed`](crate::agent_vm_locked_lifecycle::LockedPhase::Claimed).
+/// Once the broker is listening, call
+/// [`run_locked_start`](crate::agent_vm_locked_session::run_locked_start) to
+/// start and release the guest.
 pub fn complete_locked_session_prefix(
     store: &AgentVmSessionStateStore,
     plan: &AgentVmSessionPlan,
@@ -1645,11 +1465,8 @@ pub fn complete_locked_session_prefix(
     run_start_rolling_back_the_claim(store, plan, start_locked_session_prefix)
 }
 
-/// Run `start`, and on a failure that left no infrastructure behind, remove
-/// the claimed record too.
-///
-/// A start that failed *dirty* keeps its record: the record is the teardown
-/// obligation, and removing it would orphan whatever the failed cleanup left.
+/// Remove the claim after a failed start only if cleanup succeeded. Otherwise
+/// the next cleanup attempt needs that record.
 fn run_start_rolling_back_the_claim(
     store: &AgentVmSessionStateStore,
     plan: &AgentVmSessionPlan,
@@ -1674,10 +1491,8 @@ fn start_failure_left_dirty_infrastructure(error: &AgentVmLifecycleRunError) -> 
     matches!(error, AgentVmLifecycleRunError::CleanupAfterFailure { .. })
 }
 
-/// Atomic managed stop for callers without external per-session locking.
-/// Holds the state-store file lock across load, infra teardown, and state
-/// removal so a concurrent same-session start cannot interleave. Used by the
-/// CLI runner; the daemon uses the split forms below under per-session locks.
+/// Stop a session and remove its record. Hold the store lock throughout so a
+/// concurrent start cannot reuse this session’s resources.
 pub fn stop_managed_agent_vm_session(
     store: &AgentVmSessionStateStore,
     session_id: SessionId,
@@ -1689,16 +1504,12 @@ pub fn stop_managed_agent_vm_session(
     remove_managed_agent_vm_session_state_unlocked(store, session_id)
 }
 
-/// Run VM, firewall, and network cleanup while preserving the persisted state
-/// record. The daemon uses this split form so audit close and VM HTTP shutdown
-/// can fail without losing the cleanup facts needed for a retry.
+/// Tear down the VM, firewall and network while keeping the session record
+/// for retries. Once audit closure, HTTP shutdown and the remaining cleanup
+/// succeed, call [`remove_managed_agent_vm_session_state`].
 ///
-/// The state-store file lock is taken only for the brief `load`; the slow VM
-/// teardown runs unlocked. Callers MUST serialise this and the matching
-/// [`remove_managed_agent_vm_session_state`] against any concurrent operation
-/// on the same `SessionId` externally — see [`claim_agent_vm_session_subnet`]
-/// for the same caveat. The daemon satisfies this contract via per-session
-/// in-process mutexes.
+/// Hold the same session lock across both calls. The store lock protects only
+/// the initial read, so other sessions can stop in parallel.
 pub fn cleanup_managed_agent_vm_session(
     store: &AgentVmSessionStateStore,
     session_id: SessionId,
@@ -1708,9 +1519,8 @@ pub fn cleanup_managed_agent_vm_session(
     cleanup_managed_agent_vm_session_unlocked(&state, tools)
 }
 
-/// Remove a managed session state record after all daemon-side stop effects
-/// have completed successfully. Pairs with [`cleanup_managed_agent_vm_session`]
-/// under the same external-serialisation contract.
+/// Remove the session record after all cleanup succeeds. Keep the lock held
+/// since [`cleanup_managed_agent_vm_session`] until this returns.
 pub fn remove_managed_agent_vm_session_state(
     store: &AgentVmSessionStateStore,
     session_id: SessionId,

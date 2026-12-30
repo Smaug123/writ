@@ -1,57 +1,26 @@
-//! Taint tracking for everything a guest says.
+//! Keep what a guest reports separate from what the host has verified.
 //!
-//! The agent VM is assumed compromised from the moment the agent command
-//! starts, so every field of every probe record is a *claim* by a hostile
-//! process rather than a fact. Three review rounds of an earlier IPv6-bypass
-//! harness each found the same bug in a new place — the host reading a
-//! guest-computed summary and treating it as evidence — so the distinction is
-//! tracked in the types here rather than in the care of whoever edits the
-//! grading code next. Its first consumer is the vertical proof's guest report
-//! (`agent_vm_proof::guest`, host-only, so named here rather than linked: this
-//! module is built without the host feature too).
+//! For example, a guest might report that it reached a listener. The host can
+//! check its own access log to find out whether it served the request. A
+//! `true` from the guest alone can’t establish that. A `false` can still be
+//! useful. If the observations disagree, the host should treat the result as
+//! inconclusive.
 //!
-//! [`Claim`] has no accessor. A claim leaves this module by four doors, each
-//! named for what it licenses:
+//! Use [`Claim::corroborated_by`] when the host has its own value to compare.
+//! Otherwise, the `doubt_*` methods let the host withhold its conclusion.
+//! Reserve [`Claim::guest_only_precondition`] for setup checks only the guest
+//! can make.
 //!
-//! * [`Claim::corroborated_by`] compares the claim with a value the host holds
-//!   itself. This is the only door that can *establish* anything, and it is
-//!   available only for [`HostHeld`] types — a sealed set that deliberately
-//!   excludes `bool`, so a guest-computed verdict has no upward path at all.
-//! * The `doubt_*` combinators read a claim in order to *weaken* the host's own
-//!   conclusion, yielding a [`Doubt`] that carries no value.
-//! * [`Claim::interpreted_by`] hands a [`RawCapture`] to a host-authored
-//!   parser. Parsing settles what bytes *say*, not whether they are true, so
-//!   the result is itself a claim.
-//! * [`Claim::guest_only_precondition`] reads a claim the host cannot check at
-//!   all. It is loud on purpose, and carries an obligation described below.
-//!
-//! Every combinator that takes a function takes a `fn` pointer rather than a
-//! closure, so none of them can capture the claimed value into the surrounding
-//! scope. The escape hatch this module deliberately lacks is `into_inner`.
-//!
-//! # What is deliberately not closed
-//!
-//! `Claim` does not implement `PartialEq`. That is not an oversight: with it,
-//! `claim == Claim::asserted(true)` recovers any guest verdict without going
-//! near [`HostHeld`], and it is the reading a reasonable person writes without
-//! noticing — an earlier version of this module shipped it, and the tests of
-//! its first consumer used it.
-//!
-//! `Debug` and `Serialize` remain, and a determined author could round-trip a
-//! value out through either. They are kept because the guest binary must
-//! serialize its records and because diagnostics on a failed proof run matter,
-//! and they are left as the moral equivalent of `unsafe`: possible, obvious in
-//! review, and never the shape of an honest grading decision. The line drawn
-//! here is between escapes someone might take by accident and escapes that
-//! take deliberate laundering.
+//! Keep `Debug` and `Serialize` for diagnostics and transport. Neither
+//! representation should be used to make a decision about isolation.
 
 use serde::{Deserialize, Serialize};
 
-/// A value reported by a process the host assumes to be compromised.
+/// A value reported by an untrusted guest.
 ///
-/// See the [module documentation](self) for how a claim becomes a fact.
-///
-/// The sanctioned route reaches a fact through a value the host holds:
+/// Suppose the host generates a nonce and serves it from one listener. If the
+/// guest can only learn that nonce by contacting the listener, the host can
+/// check the guest’s answer against its own copy.
 ///
 /// ```
 /// use writ::agent_vm_claim::{Claim, NonceHex};
@@ -63,8 +32,7 @@ use serde::{Deserialize, Serialize};
 /// assert!(!claimed.corroborated_by(&NonceHex::of(b"some-other-listener")));
 /// ```
 ///
-/// Comparing claims directly does not compile, which is what stops a guest
-/// verdict being read as evidence:
+/// Two claims can’t be compared directly.
 ///
 /// ```compile_fail
 /// use writ::agent_vm_claim::Claim;
@@ -73,7 +41,8 @@ use serde::{Deserialize, Serialize};
 /// let _ = claimed == Claim::asserted(true);
 /// ```
 ///
-/// Nor does corroborating a boolean, because `bool` is not [`HostHeld`]:
+/// A boolean can’t be corroborated because the host has no independent copy
+/// of the guest’s verdict.
 ///
 /// ```compile_fail
 /// use writ::agent_vm_claim::Claim;
@@ -82,21 +51,14 @@ use serde::{Deserialize, Serialize};
 /// let _ = claimed.corroborated_by(&true);
 /// ```
 ///
-/// Nor is a container the host holds no copy of — the escape that shipped
-/// once, and that no reviewer spotted, was `Option<bool>` reaching [`HostHeld`]
-/// through a seal it shared with another capability:
+/// Wrapping a boolean in `Option` doesn’t make it [`HostHeld`] either.
 ///
 /// ```compile_fail
 /// fn host_held<T: writ::agent_vm_claim::HostHeld>() {}
 /// host_held::<Option<bool>>();
 /// ```
 ///
-/// That guard is written as a bound and not as an `impl` on purpose. An `impl`
-/// in a doctest is rejected by the orphan rule whatever this module does, so it
-/// stays green with the hole wide open — which is exactly what the first
-/// version of this guard did. A bound fails for the reason claimed, and starts
-/// compiling the moment any module in the crate opts `Option<bool>` in. The
-/// positive control, so that the guard is known not to fail for everything:
+/// The same type check succeeds for [`NonceHex`].
 ///
 /// ```
 /// use writ::agent_vm_claim::{HostHeld, NonceHex};
@@ -105,8 +67,8 @@ use serde::{Deserialize, Serialize};
 /// host_held::<NonceHex>();
 /// ```
 ///
-/// Nor does letting a doubt choose the answer rather than withdraw it, because
-/// `bool` names no withheld value for doubt to fall back to:
+/// A [`Doubt`] can turn the host’s verdict into an inconclusive result. A
+/// boolean has no such third state.
 ///
 /// ```compile_fail
 /// use writ::agent_vm_claim::Claim;
@@ -115,9 +77,8 @@ use serde::{Deserialize, Serialize};
 /// let _ = claimed.doubt_unless_true().shadowing(true);
 /// ```
 ///
-/// Nor does shadowing an `Option`, whose universal eliminator hands the second
-/// conclusion straight back:  `shadowing(Some(true)).unwrap_or(false)` returns
-/// the claimed boolean itself, one combinator after the doubt withdrew it.
+/// `Option` would let the caller use `unwrap_or(false)` to recover the
+/// guest’s answer, so it also lacks [`Withheld`].
 ///
 /// ```compile_fail
 /// use writ::agent_vm_claim::Claim;
@@ -126,8 +87,8 @@ use serde::{Deserialize, Serialize};
 /// let _ = claimed.doubt_unless_true().shadowing(Some(true));
 /// ```
 ///
-/// Nor does opting a local type into [`HostHeld`] to get around that, because
-/// the trait is sealed:
+/// [`HostHeld`] is sealed. A caller can’t implement it for an arbitrary
+/// verdict.
 ///
 /// ```compile_fail
 /// #[derive(Eq, PartialEq)]
@@ -138,23 +99,13 @@ use serde::{Deserialize, Serialize};
 #[serde(transparent)]
 pub struct Claim<T>(T);
 
-/// A type the host independently holds its own copy of.
-///
-/// Implemented only for values the host itself authored — the nonce it
-/// generated, the address it chose, the plan text it wrote — because
-/// corroboration is meaningless against anything else. It is deliberately
-/// **not** implemented for `bool`, `usize`, or `String`: a guest's summary of
-/// its own findings is not something the host can hold a copy of, so there is
-/// no way to write the comparison that would treat one as evidence.
+/// A value the host can compare with an independent copy it holds. Only
+/// [`NonceHex`] qualifies. Arbitrary strings, counts and booleans reported by
+/// the guest can’t be used this way.
 pub trait HostHeld: Eq + sealed::HostHeldSealed {}
 
-/// Lowercase hex of a token the host minted.
-///
-/// This is the archetypal host-held value, and the reason it is a newtype
-/// rather than a `String`: the host generates the nonce, keeps it, and never
-/// sends it to the guest, so bytes matching it can only have been served by
-/// the listener that holds it. Corroborating a `String` in general would say
-/// nothing of the kind — provenance lives in the type, not the representation.
+/// A nonce encoded in lowercase hexadecimal. Keep the host’s original nonce
+/// for comparison with the guest’s answer.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct NonceHex(String);
@@ -163,14 +114,11 @@ pub struct NonceHex(String);
 pub const MAX_NONCE_BYTES: usize = 128;
 
 impl NonceHex {
-    /// Encodes bytes as lowercase hex.
+    /// Encode a nonce as lowercase hexadecimal.
     ///
     /// # Panics
     ///
-    /// If `bytes` exceeds [`MAX_NONCE_BYTES`]. The host mints its own nonces,
-    /// so an oversized one is a programming error here rather than hostile
-    /// input — and a value this constructor accepted but [`TryFrom`] would
-    /// then refuse is a nonce that cannot survive its own round trip.
+    /// Panics if `bytes` exceeds [`MAX_NONCE_BYTES`].
     #[must_use]
     pub fn of(bytes: &[u8]) -> Self {
         assert!(
@@ -224,29 +172,11 @@ impl From<NonceHex> for String {
 
 impl HostHeld for NonceHex {}
 
-/// Seals [`HostHeld`] so that its membership is a single auditable list rather
-/// than something any module can opt into.
-///
-/// Without this, grading code could declare `struct Verdict(bool)`, implement
-/// the marker, and corroborate a guest verdict against a value it invented —
-/// recovering exactly what excluding `bool` was meant to prevent. Adding a type
-/// here is therefore a deliberate edit to this module, and the reviewer sees
-/// the whole set in one place.
-///
-/// The set holds purpose-specific newtypes, never broad primitives. A blanket
-/// `impl HostHeld for u64` would hand `corroborated_by` to every claimed
-/// number, including ones the host has no independent copy of — a guest's
-/// measured elapsed time compared against an expected duration looks like
-/// corroboration and is nothing of the sort. Representation is not provenance.
+// Keep separate lists for the types the host can compare independently and
+// the verdicts it can withhold. Implementing one trait mustn’t grant the
+// other.
 mod sealed {
-    /// Implemented only for the types listed beneath it.
-    ///
-    /// This is deliberately *not* the same seal as [`WithheldSealed`]. Sharing
-    /// one broke the guarantee outright: a blanket `Option<T>` implementation
-    /// written for `Withheld` also admitted `impl HostHeld for Option<bool>`
-    /// from any sibling module, and `corroborated_by(&Some(true))` then
-    /// recovered a guest boolean without anyone editing this file. Two
-    /// capabilities, two seals — and neither admits a foreign container.
+    // Each type listed here needs an independent source on the host.
     pub trait HostHeldSealed {}
 
     impl HostHeldSealed for super::NonceHex {}
@@ -264,10 +194,9 @@ mod sealed {
     impl WithheldSealed for super::tests::Verdict {}
 }
 
-/// The result of reading a claim in order to doubt.
-///
-/// Carries no value, so nothing read for the purpose of doubting can be reused
-/// for the purpose of concluding.
+/// Whether a claim gives the host a reason to withhold a conclusion. Use
+/// [`Self::shadowing`] to apply it to a verdict based on the host’s own
+/// observations.
 // `PartialEq` is available only to tests, for the same reason `Claim` has none
 // at all: `doubts == Doubt::none()` reads the very bit this type exists to
 // keep out of a conclusion, and reads it as *agreement*, which it never is.
@@ -276,83 +205,54 @@ mod sealed {
 #[must_use = "a doubt that is not applied to an observation has been discarded"]
 pub struct Doubt(bool);
 
-/// A conclusion that can be withheld.
-///
-/// [`Doubt::shadowing`] takes only the conclusion the host reached for itself
-/// and replaces it with `withheld()`. The caller does not get to name what
-/// doubt produces, which is what stops `shadowing` being used to *select*
-/// between two values a guest bit chooses between — the very upward path the
-/// rest of this module removes.
-///
-/// Membership is sealed and deliberately excludes `Option<T>`, which was a
-/// member once. `None` reads well as "no conclusion", but `Option` also carries
-/// a universal eliminator taking a caller-chosen replacement, so
-/// `shadowing(Some(true)).unwrap_or(false)` evaluates to the guest's own bit in
-/// one idiomatic call: the second conclusion the signature refuses to accept,
-/// supplied on the next line instead. A verdict whose withheld value is a
-/// distinguished variant has no such eliminator — mapping it back to a
-/// conclusion takes an explicit match, which is a thing a reviewer can see.
-///
-/// The one real member is the vertical proof's `SessionVerdict`
-/// (`agent_vm_proof::guest`, host-only); the other is the shape the tests
-/// use.
+/// A verdict with an explicit inconclusive outcome. For example, the host’s
+/// VM isolation checks can return `SessionVerdict::Inconclusive`. A [`Doubt`]
+/// can only preserve a verdict or replace it with that outcome.
 pub trait Withheld: sealed::WithheldSealed {
-    /// The value that stands for "the host has no conclusion here".
+    /// The outcome to use when the host can’t draw a conclusion.
     fn withheld() -> Self;
 }
 
 impl Doubt {
-    /// The claim gave the host reason to distrust its own conclusion.
+    /// The guest’s answer calls the host’s conclusion into question.
     pub const fn raised() -> Self {
         Self(true)
     }
 
-    /// The claim gave no such reason. This is not the same as agreement.
+    /// No reason to withhold the result. The host still needs its own
+    /// evidence.
     pub const fn none() -> Self {
         Self(false)
     }
 
-    /// Combines two doubts: any doubt at all is doubt.
+    /// Withhold the result if either check raised a concern.
     pub fn or(self, other: Self) -> Self {
         Self(self.0 || other.0)
     }
 
-    /// Combines any number of doubts.
+    /// Withhold the result if any check raised a concern.
     pub fn any(doubts: impl IntoIterator<Item = Self>) -> Self {
         doubts.into_iter().fold(Self::none(), Self::or)
     }
 
-    /// Returns `host_derived`, or the withheld value if doubt was raised.
-    ///
-    /// This is the only elimination form, and it takes one conclusion rather
-    /// than two on purpose. `host_derived` must be something the host reached
-    /// from its own evidence; the point of a doubt is to withdraw such a
-    /// conclusion, never to choose between a pair of them.
+    /// Return the verdict the host reached independently, unless a concern
+    /// was raised. In that case return [`Withheld::withheld`].
     pub fn shadowing<T: Withheld>(self, host_derived: T) -> T {
         if self.0 { T::withheld() } else { host_derived }
     }
 }
 
 impl<T> Claim<T> {
-    /// Records what the guest said. Called on the guest side, and in tests.
+    /// Record the value the guest reported.
     pub const fn asserted(value: T) -> Self {
         Self(value)
     }
 
-    /// Reads a claim about the guest's own internals that nothing outside the
-    /// guest can see, projecting it with a host-authored predicate.
+    /// Check a prerequisite that only the guest can observe.
     ///
-    /// Every call site is a place where a compromised guest can manufacture
-    /// the fact, so callers carry an obligation: confine these reads to
-    /// *preconditions*, meaning facts whose falsity makes a case vacuous
-    /// rather than safe. Then the worst a lie can achieve is a case that
-    /// proves less than it claims to, never one that clears a boundary it
-    /// never tested.
-    ///
-    /// That obligation is on the caller; nothing here enforces it. Prefer
-    /// moving the question to something the host can observe for itself, and
-    /// reach for this only when nothing outside the guest could ever see the
-    /// answer.
+    /// The caller must ensure a false claim can at most undermine the test
+    /// setup. Never rely on this check to grant access or establish
+    /// isolation. Prefer a host observation whenever one is available.
     #[must_use]
     pub fn guest_only_precondition(&self, read: fn(&T) -> bool) -> bool {
         read(&self.0)
@@ -360,22 +260,15 @@ impl<T> Claim<T> {
 }
 
 impl<T: HostHeld> Claim<T> {
-    /// Whether the claim agrees with a value the host holds itself.
-    ///
-    /// The host must supply its own copy, which is what makes this the only
-    /// sound upward path: agreement is checked against the plan the host
-    /// wrote, not against the guest's own account of it.
+    /// Compare the claim with a value the host obtained independently. Supply
+    /// the host’s own copy in `held`.
     pub fn corroborated_by(&self, held: &T) -> bool {
         self.0 == *held
     }
 }
 
 impl Claim<bool> {
-    /// Doubt unless the guest claims this held.
-    ///
-    /// Used for the guest's account of what its own process did — that it
-    /// attempted a step, that its platform supported one. A guest denying
-    /// these can only make its case inconclusive.
+    /// Withhold the result if the guest reported `false`.
     pub fn doubt_unless_true(&self) -> Doubt {
         if self.0 {
             Doubt::none()
@@ -384,7 +277,7 @@ impl Claim<bool> {
         }
     }
 
-    /// Doubt if the guest claims this held.
+    /// Withhold the result if the guest reported `true`.
     pub fn doubt_if_true(&self) -> Doubt {
         if self.0 {
             Doubt::raised()
@@ -395,7 +288,7 @@ impl Claim<bool> {
 }
 
 impl<T> Claim<Option<T>> {
-    /// Doubt if the guest reported something here — an error, a failure stage.
+    /// Withhold the result if the guest reported a value, such as an error.
     pub fn doubt_if_present(&self) -> Doubt {
         if self.0.is_some() {
             Doubt::raised()
@@ -406,10 +299,7 @@ impl<T> Claim<Option<T>> {
 }
 
 impl<T: Ord> Claim<T> {
-    /// Doubt unless the claimed value reaches a floor the host computed.
-    ///
-    /// The floor must come from the host's own plan; comparing a claim with
-    /// another claim would establish only that the guest was self-consistent.
+    /// Withhold the result if the guest reported a value below `floor`.
     pub fn doubt_unless_at_least(&self, floor: &T) -> Doubt {
         if self.0 >= *floor {
             Doubt::none()
@@ -418,7 +308,8 @@ impl<T: Ord> Claim<T> {
         }
     }
 
-    /// Doubt once the claimed value reaches a ceiling the host computed.
+    /// Withhold the result if the guest reported a value at or above
+    /// `ceiling`.
     pub fn doubt_if_at_least(&self, ceiling: &T) -> Doubt {
         if self.0 >= *ceiling {
             Doubt::raised()
@@ -428,20 +319,15 @@ impl<T: Ord> Claim<T> {
     }
 }
 
-/// Bytes the guest captured verbatim, with no interpretation applied.
-///
-/// A capture is how the guest reports something only it can see — the contents
-/// of its own `/proc/net` tables — without also reporting what that content
-/// means. The host's parser decides the meaning.
+/// Unparsed text from the guest, such as the contents of a file under
+/// `/proc/net`.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(transparent)]
 pub struct RawCapture(String);
 
 impl RawCapture {
-    /// Captures text, truncating at `limit` bytes on a character boundary.
-    ///
-    /// Truncation is not reported as a flag: the host sees the length it
-    /// received and draws its own conclusion, so there is no claim to lie in.
+    /// Keep at most `limit` bytes of text, stopping at the last complete
+    /// UTF-8 character that fits. The result contains no truncation marker.
     pub fn capture(text: &str, limit: usize) -> Self {
         let mut end = limit.min(text.len());
         while end > 0 && !text.is_char_boundary(end) {
@@ -452,23 +338,15 @@ impl RawCapture {
 }
 
 impl Claim<RawCapture> {
-    /// Interprets a capture with a host-authored parser, keeping the taint.
-    ///
-    /// The parser is a `fn` pointer, so it cannot capture the text into the
-    /// caller's scope: whatever the host learns from a capture, it learns
-    /// through a parser it wrote and tested.
-    ///
-    /// The result is still a [`Claim`], and that is the whole point. Parsing
-    /// settles what the bytes *say*; it cannot settle whether the guest showed
-    /// the host its real tables. A guest that wants to report an empty
-    /// `if_inet6` can simply send one, and the most rigorous parser in the
-    /// world will agree that it is empty.
+    /// Apply the host’s parser to the text. The result is still a [`Claim`].
+    /// For example, parsing an empty address list tells you what the guest
+    /// sent. Only an independent check could establish which addresses it
+    /// actually had.
     pub fn interpreted_by<U>(&self, parse: fn(&str) -> U) -> Claim<U> {
         Claim(parse(&self.0.0))
     }
 
-    /// How many bytes the guest sent, which the host checks against its own
-    /// capture bound rather than trusting a truncation flag.
+    /// Number of bytes retained after any truncation.
     pub fn captured_bytes(&self) -> usize {
         self.0.0.len()
     }

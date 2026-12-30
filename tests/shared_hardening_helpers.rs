@@ -1,23 +1,10 @@
-//! Source-scanning guards that keep safety-critical helpers from being
-//! re-implemented alongside their canonical definition.
+//! Check that callers use the shared helpers for Git configuration and process
+//! creation.
 //!
-//! These tests do something unusual — they read the workspace's own `.rs` files
-//! — because the defect they prevent is not expressible against the code's
-//! runtime behaviour. Two correct-looking implementations of the same discipline
-//! is not a wrong answer any unit test can catch; it is a *structural* property,
-//! and it only becomes a bug later, when one copy is updated and the other is
-//! not.
-//!
-//! That is not hypothetical here. The hardened Git environment recipe was
-//! written out longhand at ~8 sites; one used `GIT_CONFIG_SYSTEM=/dev/null`
-//! instead of `GIT_CONFIG_NOSYSTEM=1` and omitted `GIT_CONFIG_COUNT=0`, and two
-//! others omitted `GIT_CONFIG_COUNT=0` as well — each looking perfectly careful
-//! in isolation. Separately, two spawn-retry loops recognised disjoint sets of
-//! transient errno, so each caller was flaky under exactly the pressure the
-//! other had been hardened against.
-//!
-//! Each test names the one file allowed to define the thing, so adding a
-//! legitimate new definition is a deliberate edit here rather than an accident.
+//! Two copies of a helper can behave identically today and diverge when only one
+//! gets updated. These tests read the Rust sources so they can detect a second
+//! definition even when both copies pass their unit tests. Each check names the
+//! file that owns the definition.
 
 use std::path::{Path, PathBuf};
 

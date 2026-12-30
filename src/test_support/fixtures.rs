@@ -1,6 +1,4 @@
-//! Key material under `tests/fixtures/`, embedded once. Every fixture is a
-//! throwaway test key checked into the repository; none has ever guarded
-//! anything.
+//! Publicly known test keys from `tests/fixtures/`. Use them only in tests.
 
 /// Ed25519 private key in OpenSSH PEM form: the signing identity most tests
 /// run writd with.

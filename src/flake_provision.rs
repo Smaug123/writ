@@ -1,57 +1,26 @@
-//! Host edge for flake-input provisioning (the imperative shell over the
-//! [`crate::flake_lock`] functional core).
+//! Fetch the inputs in a repository's committed `flake.lock` on behalf of a guest
+//! that cannot reach the network.
 //!
-//! Given a checked-out flake and a target binary cache, this runs `nix flake
-//! archive` on the host to copy the repo's committed, locked inputs into the
-//! cache the no-egress guest later substitutes from. The core decides
-//! *whether* a lock may be provisioned (it is the trust gate — see
-//! `flake_lock`); this module *does* the provisioning and audits it.
+//! First call [`admit_flake_provision`] to check the lock without fetching
+//! anything. Record an accepted request in the audit log, call
+//! [`AdmittedFlakeProvision::run`] and record its outcome. The caller owns both
+//! audit writes.
 //!
-//! Shape: pre-flight is pure-ish and fails closed *before* any audit row or
-//! egress (read the lock, parse it, build the [`FlakeProvisionPlan`] — a
-//! malformed/unpinned/non-public/local/SSRF lock is refused here). Only once
-//! the plan is admissible does the audited run begin: a
-//! `flake_provision_request` row is written, then `nix` is run under the
-//! shared `process_supervisor` (timeout + process-group SIGKILL), the
-//! resulting cache is measured and bounds-checked fail-closed, and a
-//! `flake_provision_outcome` row is appended. nix archives into a *staging*
-//! cache, never the guest-visible `cache_dir`; only a verified, within-budget
-//! archive is merged into `cache_dir`. The cache is the broker's *shared*
-//! content-addressed binary cache, so the merge is an additive, idempotent
-//! union — it preserves other repos' entries, publishes NAR payloads before
-//! the narinfos that reference them, and never removes anything. So a crash,
-//! timeout, over-budget archive, or audit-write failure can never leave
-//! *untrusted* or *inconsistent* content there: an interrupted merge leaves
-//! only the verified, self-certifying entries it managed to publish (never a
-//! narinfo without its NAR), which is exactly what a content-addressed cache
-//! tolerates and what keeps the merge safe under concurrent provisioners.
+//! # Requirements for the host
 //!
-//! The host fetch runs *credential-free*: the environment is cleared to only
-//! the non-credential plumbing nix needs (PATH, daemon socket, CA certs), with
-//! a fresh `HOME`, so the host's user-level `nix.conf` / `~/.netrc` / git
-//! credentials cannot reach the fetch. This is what makes the classifier's "a
-//! private repo fails at fetch" assumption hold — without it, an untrusted lock
-//! naming a private `github:` input could make the broker cache private source
-//! for the guest using the operator's tokens.
+//! Run the broker as a user outside Nix's `trusted-users`, without system
+//! credentials, on a host whose network destinations the broker may reach. A
+//! fresh home directory and a restricted environment keep the operator's personal
+//! credentials out of the fetch. Three limits remain.
 //!
-//! Three residuals are out of v1 scope, documented rather than papered over;
-//! the plan defers the stronger host-fetch isolation (a disposable egress-VM
-//! provisioner) that would close the first two:
-//!
-//!   1. A system-level `/etc/nix/nix.conf` `access-tokens` on a host where the
-//!      broker is *not* a trusted nix user cannot be overridden by the client.
-//!   2. nix runs against the host's default store/daemon, so a private input
-//!      whose fixed-output source is *already realised* in that store can be
-//!      archived without a fetch — bypassing the "fails at fetch" assumption. A
-//!      fresh per-run store would close this.
-//!   3. The static classifier rejects *literal* internal/loopback hosts, but an
-//!      allowed *domain* can DNS-resolve to an internal address; nix runs on the
-//!      host with no egress filter, so it would connect before any hash check.
-//!      Fetch-time public-IP enforcement (a network sandbox/proxy) is needed.
-//!
-//! Until the egress-VM provisioner lands, run the broker as a non-trusted nix
-//! user, without system credentials, on a host whose outbound network it is
-//! acceptable for the broker to reach.
+//! * The Nix daemon can ignore client attempts to clear `access-tokens` in
+//!   `/etc/nix/nix.conf`.
+//! * Nix uses the host's store. For example, if the store already contains a
+//!   private source tree named by the lock, Nix may archive it without contacting
+//!   the private repository.
+//! * The broker checks literal addresses in the lock. A permitted domain could
+//!   still resolve to an internal address. Nix can connect before it checks the
+//!   content hash, and this module does not filter outgoing connections.
 
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -69,6 +38,8 @@ use crate::process_supervisor::{self, StderrMode, StdoutMode, SupervisedOutcome}
 
 const FLAKE_LOCK_FILE: &str = "flake.lock";
 
+/// Statistics for one successful archive, including entries that were already in
+/// the shared cache.
 /// What a successful provisioning landed in the cache.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FlakeProvisionReport {
@@ -79,28 +50,28 @@ pub struct FlakeProvisionReport {
 }
 
 impl FlakeProvisionReport {
-    /// The audit `request_id` for this provisioning, so a caller can correlate
-    /// the returned report with the `flake_provision_*` audit rows.
+    /// ID shared by this report and both audit entries.
     pub fn request_id(&self) -> RequestId {
         self.request_id
     }
 
-    /// Inputs the committed lock declared (from the functional core).
+    /// Number of non-root inputs in the committed lock.
     pub fn input_count(&self) -> usize {
         self.input_count
     }
 
-    /// Store paths the archive landed in the cache.
+    /// Number of store paths in this archive.
     pub fn archived_path_count(&self) -> u64 {
         self.archived_path_count
     }
 
-    /// Total on-disk size of the cache after the archive.
+    /// Total size of this run's staged files, including cache metadata.
     pub fn archived_bytes(&self) -> ByteSize {
         self.archived_bytes
     }
 }
 
+/// Why the broker could not prepare, create or publish the archive.
 #[derive(Debug, thiserror::Error)]
 pub enum FlakeProvisionError {
     #[error("could not read flake lock {path}: {source}")]
@@ -142,19 +113,8 @@ pub enum FlakeProvisionError {
     },
 }
 
-/// A provisioning run that passed pre-flight: the committed lock was read,
-/// parsed, and planned (so the classifier has already refused anything local,
-/// private, credential-requiring, or unpinned), and `nix` resolved. Holding one
-/// is the proof that the run is *admissible* — which is exactly the point at
-/// which the attempted host egress becomes worth auditing.
-///
-/// It carries everything the audit request row describes
-/// ([`request_id`](Self::request_id), [`flake_dir`](Self::flake_dir),
-/// [`cache_dir`](Self::cache_dir), [`input_count`](Self::input_count)), so the
-/// shell can record the attempt *before* [`run`](Self::run) performs it. This
-/// module writes no audit rows itself: it returns descriptions of what happened
-/// and the caller records them (today, the `broker_effect` driver, whose guard
-/// makes the pair structural).
+/// A request ready to record in the audit log. The broker has checked the lock
+/// and found the Nix executable. [`Self::run`] starts the fetch.
 #[derive(Debug)]
 pub struct AdmittedFlakeProvision {
     request_id: RequestId,
@@ -164,44 +124,44 @@ pub struct AdmittedFlakeProvision {
 }
 
 impl AdmittedFlakeProvision {
-    /// The id correlating the audit rows with the returned report.
+    /// ID to use for both audit entries.
     pub fn request_id(&self) -> RequestId {
         self.request_id
     }
 
+    /// The checkout Nix will read.
     pub fn flake_dir(&self) -> &Path {
         self.plan.flake_dir()
     }
 
+    /// The shared binary cache that will receive the archive.
     pub fn cache_dir(&self) -> &Path {
         self.plan.cache_dir()
     }
 
-    /// Inputs the committed lock declared (from the functional core).
+    /// Number of non-root inputs in the committed lock.
     pub fn input_count(&self) -> usize {
         self.plan.input_count()
     }
 }
 
-/// The observed result of an admitted run. Every exit is describable as a
-/// truthful audit outcome — success carries the archive metrics, and every
-/// failure carries the message it is recorded under — so, unlike git-push
-/// staging, this effect never needs to abandon its audit guard.
+/// The outcome to record after running an accepted request.
 #[derive(Debug)]
 pub enum PerformedFlakeProvision {
+    /// Nix finished and the broker published the archive.
     Provisioned(FlakeProvisionReport),
+    /// The request failed. Use `message` in the audit log and `error` to report
+    /// the problem to the caller.
     Failed {
-        /// The message recorded in the audit outcome row. It is *not* the
-        /// error's `Display`: the row deliberately records what the run
-        /// observed (`nix flake archive exited with …`) rather than the
-        /// caller-facing wording.
+        /// What the broker observed, such as the exit status of `nix flake
+        /// archive`.
         message: String,
         error: FlakeProvisionError,
     },
 }
 
 impl PerformedFlakeProvision {
-    /// The audit outcome row this run truthfully records.
+    /// The archive statistics or failure message for the audit log.
     pub fn audit_result(&self) -> FlakeProvisionResult<'_> {
         match self {
             Self::Provisioned(report) => FlakeProvisionResult::Success {
@@ -212,8 +172,7 @@ impl PerformedFlakeProvision {
         }
     }
 
-    /// Test convenience: collapse to the ordinary result, discarding the
-    /// audit wording.
+    /// Extract the result for tests that do not examine the audit message.
     #[cfg(test)]
     pub fn into_result(self) -> Result<FlakeProvisionReport, FlakeProvisionError> {
         match self {
@@ -227,16 +186,11 @@ impl PerformedFlakeProvision {
     }
 }
 
-/// Pre-flight the committed, locked flake checked out at `flake_dir` against
-/// the binary cache at `cache_dir`, admitting it for a `nix flake archive` run.
+/// Check the lock in `flake_dir` against the broker's limits and source policy,
+/// then locate Nix. Both `flake_dir` and `cache_dir` must be absolute.
 ///
-/// Pre-flight (read lock → parse → plan → resolve `nix`) fails closed before any
-/// egress *and before the caller has anything to audit*. A refused lock is
-/// returned as [`FlakeProvisionError::ParseLock`] / [`FlakeProvisionError::Plan`]
-/// — no fetch was attempted, so there is no attempt to record, and the caller
-/// decides how to surface a non-provisionable repo. Only the returned
-/// [`AdmittedFlakeProvision`] can be [`run`](AdmittedFlakeProvision::run), so the
-/// audited egress cannot start without the description the request row needs.
+/// A refusal here needs no audit entry because no fetch has begun. On success,
+/// record the returned request before calling [`AdmittedFlakeProvision::run`].
 pub async fn admit_flake_provision(
     nix_program: &Path,
     flake_dir: &Path,
@@ -275,10 +229,10 @@ pub async fn admit_flake_provision(
 }
 
 impl AdmittedFlakeProvision {
-    /// Run `nix flake archive` for this admitted plan and publish the verified
-    /// archive into the shared cache. Every exit — including a panic-free host
-    /// fault — is reported as a [`PerformedFlakeProvision`] the caller records;
-    /// this never writes an audit row itself.
+    /// Run `nix flake archive` and add its entries to the shared cache if the
+    /// archive fits the byte limit. Record
+    /// [`PerformedFlakeProvision::audit_result`] on success or failure. A failure
+    /// during publication may leave some entries in the cache.
     pub async fn run(self) -> PerformedFlakeProvision {
         let AdmittedFlakeProvision {
             request_id,
@@ -288,13 +242,9 @@ impl AdmittedFlakeProvision {
         let bounds = plan.bounds();
         let cache_dir = plan.cache_dir().to_path_buf();
 
-        // Per-run scratch named by the unpredictable request id: a fresh HOME
-        // (so the host's user-level nix.conf / ~/.netrc / git credentials cannot
-        // reach the fetch) and a same-filesystem staging cache. nix archives
-        // into staging — never straight into the guest-visible cache_dir — so a
-        // crash, timeout, over-budget, or audit failure cannot expose
-        // partial/untrusted content; staging is published into cache_dir only
-        // after the run is verified.
+        // Give each run a fresh home so Nix and Git cannot read the user's
+        // credentials. Stage the archive separately so guests cannot see it
+        // before Nix succeeds and we check its size.
         let home_dir = match create_home_dir(request_id) {
             Ok(home_dir) => home_dir,
             Err(source) => {
@@ -412,14 +362,8 @@ impl AdmittedFlakeProvision {
                     );
                 }
 
-                // Merge the verified, within-budget archive into the shared
-                // content-addressed cache *before* returning the success the
-                // caller records, so the append-only audit log never claims
-                // success for a cache that a failed publish left unexposed. The
-                // merge adds this flake's entries without dropping other repos';
-                // every merged entry is verified, so exposing it before the
-                // (immediately-following) success row is durable is not a trust
-                // regression.
+                // Publish first. The caller can then record success knowing that
+                // the entries are available to guests.
                 if let Err(source) = merge_into_cache(&staging, &cache_dir, request_id) {
                     return PerformedFlakeProvision::failed(
                         format!("could not publish provisioning cache: {source}"),
@@ -440,29 +384,21 @@ impl AdmittedFlakeProvision {
     }
 }
 
-/// `nix` global flags that isolate the run from credentials the committed lock
-/// did not name, and from the untrusted flake's own config:
-///
-///   * `access-tokens ""` / `netrc-file /dev/null` disable credential sources
-///     the *client* can override (on a multi-user daemon these are restricted
-///     settings whose override is ignored — the cleared env + fresh HOME do the
-///     work there; on a single-user / trusted-user host they take effect, so
-///     they are defence in depth); and
-///   * `accept-flake-config false` refuses to honour the untrusted repo's
-///     `flake.nix` `nixConfig` (e.g. an `extra-substituters` pointing at an
-///     internal URL), which would otherwise drive host egress outside the lock
-///     entries the classifier vetted — even on a host with
-///     `accept-flake-config = true` in its `nix.conf`.
-///
-/// They must precede the `flake archive` subcommand, hence prepended.
+/// Options to pass before `flake archive` to limit which credentials and
+/// configuration Nix can use.
 fn nix_isolation_args() -> [&'static str; 9] {
     [
+        // Trusted clients can override host credentials. A multi-user daemon may
+        // ignore these settings, so the fresh home and cleared environment still
+        // matter.
         "--option",
         "access-tokens",
         "",
         "--option",
         "netrc-file",
         "/dev/null",
+        // Ignore the repository's `nixConfig` even when the host accepts it by
+        // default. A flake could otherwise name its own substituters.
         "--option",
         "accept-flake-config",
         "false",
@@ -529,28 +465,8 @@ fn create_staging(cache_dir: &Path, request_id: RequestId) -> std::io::Result<Pa
     Ok(staging)
 }
 
-/// Merge the verified staging cache into the shared, content-addressed
-/// `cache_dir`, adding each entry without removing or corrupting existing ones.
-///
-/// `cache_dir` is the broker's shared binary cache (the plan's default), so a
-/// later provisioning of a *different* repo must not drop this repo's narinfos
-/// and vice-versa — hence a union, not a replace. The merge is purely additive
-/// and idempotent, which keeps it correct for a live, shared, possibly
-/// concurrently-written cache:
-///   * NAR payloads are published before the `*.narinfo` files that reference
-///     them, so a narinfo is never visible (to a guest, or after a crash/
-///     partial run) advertising a NAR that is not yet present;
-///   * an entry already present is content-addressed and byte-identical, so it
-///     is left untouched — never truncated under a reader;
-///   * a new entry is written to a temp sibling and atomically renamed into
-///     place (the temp is removed on either copy or rename error), so a reader
-///     never sees a partial file and a failed copy cannot corrupt the cache; and
-///   * nothing is ever *removed*. A run that fails partway leaves only the
-///     valid, self-certifying entries it managed to publish — these are correct
-///     regardless of which run produced them, and another concurrent provision
-///     may already have reused them, so rolling them back would be both
-///     unnecessary (they are not corrupt) and unsafe (it could delete an entry
-///     a concurrent run is relying on).
+/// Add missing entries to the shared cache. If publication fails, leave any
+/// completed entries in place. Another request could already depend on them.
 fn merge_into_cache(
     staging: &Path,
     cache_dir: &Path,
@@ -598,6 +514,8 @@ fn merge_into_cache(
             .file_name()
             .expect("a cache entry has a file name")
             .to_string_lossy();
+        // Copy beside the destination and rename atomically. A reader must never
+        // see a half-written file, even if the copy fails.
         let temp = parent.join(format!(".writ-tmp-{}-{file_name}", request_id.as_uuid()));
         if let Err(err) = std::fs::copy(&source, &temp) {
             let _ = std::fs::remove_file(&temp);

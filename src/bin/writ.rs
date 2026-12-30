@@ -1,10 +1,10 @@
 //! `writ` — the writ broker CLI client.
 //!
-//! Connects to the running daemon over a Unix socket and issues one
-//! request per invocation. Designed to be called from agent bash blocks:
+//! Ask `writd` for a credential over the local Unix socket. For example,
+//! to clone a repository using the GitHub App configured for Claude, run
 //!
 //! ```bash
-//! SESSION=$(writ open-session --label "fixing bug 42")
+//! SESSION=$(writ open-session --agent claude --label "fixing bug 42")
 //! TOKEN=$(writ request "$SESSION" github contents read smaug123/writ)
 //! git -c "http.extraheader=Authorization: Bearer $TOKEN" \
 //!     clone https://github.com/smaug123/writ
@@ -54,7 +54,8 @@ enum Cmd {
         /// Human-readable description stored in the audit log.
         #[arg(long)]
         label: Option<String>,
-        /// Session agent identity used for GitHub App selection.
+        /// The daemon requires an agent name (claude or codex) to select
+        /// the GitHub App for this session.
         #[arg(long, value_parser = parse_agent_kind)]
         agent: Option<AgentKind>,
         /// Agent model identifier stored in the audit log.
@@ -79,7 +80,7 @@ enum Cmd {
         #[command(subcommand)]
         action: AgentCmd,
     },
-    /// Inspect VM-staged git pushes awaiting promotion review.
+    /// Inspect, approve or reject a Git push proposed by a VM.
     Promote {
         #[command(subcommand)]
         action: PromoteCmd,
@@ -88,10 +89,7 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum PromoteCmd {
-    /// List every staged push the broker is holding for review, optionally
-    /// filtered to one audit session. Filtering exists so an operator (or
-    /// the bailiff promote workflow) can isolate the pushes a single run
-    /// produced without scanning every pending staged entry on disk.
+    /// List pushes awaiting review. To see just one session, pass `--session-id`.
     List {
         /// Audit session id to restrict the listing to. When omitted, the
         /// broker returns every staged push it is holding.
@@ -100,50 +98,27 @@ enum PromoteCmd {
     },
     /// Show the full detail of one staged push, including its audit context.
     Show { request_id: String },
-    /// Approve a staged push: the broker mints an installation token,
-    /// replays the staged commits onto GitHub under the App's identity
-    /// (signing each one), points the branch at the resulting tip,
-    /// writes the audit resolution row, and removes the staging
-    /// directory. Prints the App-side commit SHA on success so the
-    /// caller can verify the push landed without querying the audit
-    /// DB. Bare verb (no `--reason`): the broker's wire shape carries
-    /// no reason field and adding one CLI-side that the broker
-    /// discards would mislead the operator. Operator identity is taken
-    /// from `$USER` (or `unknown` if unset).
+    /// Publish the proposed commits on GitHub under the App's identity.
+    ///
+    /// The broker signs each commit and updates the branch. On success, this
+    /// prints the new commit ID on GitHub. The broker records `$USER` as the
+    /// operator, or `unknown` if it is unset.
     Approve { request_id: String },
-    /// Reject a staged push: records the operator decision in the audit
-    /// log and removes the staging directory. The operator identity is
-    /// taken from `$USER` (or `unknown` if unset); the host is trusted to
-    /// assert its own identity over the local broker socket.
+    /// Record why you rejected the push and remove the staged files. The broker
+    /// records `$USER` as the operator, or `unknown` if it is unset.
     Reject {
         request_id: String,
         /// Human-readable justification recorded verbatim in the audit row.
         #[arg(long)]
         reason: String,
     },
-    /// Reconcile a quarantined staged push by recording an operator's
-    /// out-of-band observation of GitHub. Used when a prior approve
-    /// attempt left the push in a blocking state — `Resolved(PostPatchFailure)`
-    /// or a boot-observed `Uncertain` — that the broker can't clear on
-    /// its own. Exactly one of `--confirmed-applied` and
-    /// `--confirmed-not-applied` must be passed.
+    /// Record what happened after an approval whose result the broker couldn't
+    /// confirm.
     ///
-    /// `--confirmed-applied` records that the operator confirmed the
-    /// PATCH did land on GitHub; the broker writes a born-terminal
-    /// reconciliation row that supersedes the predecessor and a
-    /// `git_push_resolution(decision='approved')` row. `--new-app-tip`
-    /// is the App-side commit SHA the operator observed on the branch
-    /// and `--reason` carries the human-readable justification stored
-    /// verbatim on the audit row.
-    ///
-    /// `--confirmed-not-applied` records that the operator confirmed
-    /// the PATCH did NOT land; the broker writes only the
-    /// reconciliation row (no resolution), so the push becomes
-    /// rejectable/retryable. `--detail` carries the audit-row
-    /// justification.
-    ///
-    /// As with reject/approve, the operator identity is taken from
-    /// `$USER` (or `unknown` if unset).
+    /// Check the branch on GitHub first. If GitHub applied the update, use
+    /// `--confirmed-applied` to record the approval. If it didn't, use
+    /// `--confirmed-not-applied` so you can retry or reject the push. The broker
+    /// records `$USER` as the operator, or `unknown` if it is unset.
     #[command(group(
         ArgGroup::new("reconcile_verdict")
             .required(true)
@@ -151,37 +126,27 @@ enum PromoteCmd {
     ))]
     Reconcile {
         request_id: String,
-        /// Record that the operator confirmed the PATCH landed on
-        /// GitHub. Requires `--new-app-tip` and `--reason`.
+        /// GitHub updated the branch. Supply `--new-app-tip` and `--reason`.
         #[arg(long)]
         confirmed_applied: bool,
-        /// Record that the operator confirmed the PATCH did NOT land
-        /// on GitHub. Requires `--detail`.
+        /// GitHub left the branch unchanged. Supply `--detail`.
         #[arg(long)]
         confirmed_not_applied: bool,
-        /// App-side commit SHA the operator observed at the branch tip
-        /// on GitHub. Required with `--confirmed-applied`; forbidden
-        /// with `--confirmed-not-applied` so a mistyped verdict can't
-        /// silently discard a SHA the operator meant to record.
+        /// Commit ID you saw at the tip of the updated branch on GitHub.
         #[arg(
             long,
             required_if_eq("confirmed_applied", "true"),
             conflicts_with = "confirmed_not_applied"
         )]
         new_app_tip: Option<String>,
-        /// Human-readable justification recorded verbatim on the
-        /// reconciliation audit row. Required with `--confirmed-applied`;
-        /// forbidden with `--confirmed-not-applied` (use `--detail`).
+        /// Explain how you confirmed that GitHub applied the update.
         #[arg(
             long,
             required_if_eq("confirmed_applied", "true"),
             conflicts_with = "confirmed_not_applied"
         )]
         reason: Option<String>,
-        /// Human-readable detail recorded verbatim on the
-        /// reconciliation audit row. Required with
-        /// `--confirmed-not-applied`; forbidden with `--confirmed-applied`
-        /// (use `--reason`).
+        /// Explain how you confirmed that GitHub left the branch unchanged.
         #[arg(
             long,
             required_if_eq("confirmed_not_applied", "true"),
@@ -193,12 +158,12 @@ enum PromoteCmd {
 
 #[derive(Subcommand)]
 enum AgentCmd {
-    /// Bootstrap a repository workspace and run the selected agent there.
+    /// Prepare a checkout in a VM and queue the agent to run there.
     Run {
         /// GitHub repository to clone into the VM before starting the agent.
         #[arg(long)]
         repo: String,
-        /// Session agent identity used for GitHub App selection.
+        /// Choose the GitHub App configured for this agent (claude or codex).
         #[arg(long, value_parser = parse_agent_kind)]
         agent: AgentKind,
         /// Prompt to pass to the selected agent.
@@ -217,19 +182,15 @@ enum AgentCmd {
         /// Workspace warmup level to complete before starting the agent.
         #[arg(long, value_enum, default_value = "devshell")]
         warm: WorkspaceWarmArg,
-        /// Opaque caller-supplied id that ties this run to a wider
-        /// task. Validated only as a safe id (`[A-Za-z0-9_-]`, 1..=64
-        /// bytes); the broker never interprets the contents.
+        /// An ID for matching the run to your task. Use 1 to 64 ASCII letters,
+        /// digits, underscores or hyphens.
         #[arg(long, value_parser = parse_correlation_id)]
         correlation_id: Option<CorrelationId>,
     },
-    /// Ask writ whether its audit log corroborates a signed run note.
+    /// Compare a signed run note with this daemon's audit log and output files.
     ///
-    /// `writ agent verify` answers the question a signature cannot: not "is
-    /// this note internally consistent and signed by a key I trust" — a
-    /// verifier settles that on its own — but "did this daemon actually run
-    /// what the note describes". Only writd holds the audit database and the
-    /// stream files, so only writd can say.
+    /// The client checks the output in your copy. The daemon verifies the signed
+    /// metadata and compares it with the run it recorded.
     Verify {
         /// Path to a file holding the signed envelope bytes, as stored in a
         /// note body. `-` reads from stdin.
@@ -245,7 +206,8 @@ enum AgentVmCmd {
         /// Human-readable description stored in the audit log.
         #[arg(long)]
         label: Option<String>,
-        /// Session agent identity used for GitHub App selection.
+        /// The daemon requires an agent name (claude or codex) to select
+        /// the GitHub App for this session.
         #[arg(long, value_parser = parse_agent_kind)]
         agent: Option<AgentKind>,
         /// Agent model identifier stored in the audit log.
@@ -266,21 +228,15 @@ enum AgentVmCmd {
     },
     /// Stop a daemon-managed agent VM.
     Stop { session_id: String },
-    /// List daemon-managed agent VM state records.
+    /// List the agent VMs the daemon manages and their current status.
     List,
-    /// Build the agent VM guest OCI image from the repo's Nix flake and
-    /// load it into the local Apple container image store. Mirrors what
-    /// the `scripts/prove-agent-vm-*.sh` proof harnesses do before they
-    /// boot a guest. macOS-only — the `container` CLI is Apple's.
+    /// Build the guest image from a Nix flake and load it into Apple’s local
+    /// container image store (macOS only).
     BuildImage {
-        /// Build the proof variant (`agent-vm-guest-proof-image-*`,
-        /// which bundles `ip`, `wget`, and `nslookup`) instead of the
-        /// default production guest image.
+        /// Include the network tools used by the VM tests.
         #[arg(long)]
         proof: bool,
-        /// Guest system to target. Defaults to mapping the host CPU
-        /// architecture to `aarch64-linux` or `x86_64-linux`, matching
-        /// the proof harness's `default_guest_system` helper.
+        /// Target Linux system. Defaults to the architecture of this host.
         #[arg(long, value_enum)]
         guest_system: Option<GuestSystemArg>,
         /// Flake reference passed to `nix build`. Defaults to `.` so
@@ -288,14 +244,14 @@ enum AgentVmCmd {
         #[arg(long, default_value = ".")]
         flake: String,
     },
-    /// Build the broker VM OCI image (`broker_placement = vm`) from the
-    /// repo's Nix flake and load it into the local Apple container image
-    /// store, the same way `build-image` does for the agent guest. The
-    /// daemon's `agent_vm.lifecycle.broker_image` must name the loaded
-    /// image (`writ-broker-vm:latest`). macOS-only.
+    /// Build and load the broker VM image (macOS only).
+    ///
+    /// This loads `writ-broker-vm:latest` without changing your configuration.
+    /// Keep `broker_placement` set to `host` for new sessions. The daemon
+    /// refuses to start them with `vm` because the host firewall can miss
+    /// IPv6 traffic between guests.
     BuildBrokerImage {
-        /// Guest system to target. Defaults to mapping the host CPU
-        /// architecture to `aarch64-linux` or `x86_64-linux`.
+        /// Target Linux system. Defaults to the architecture of this host.
         #[arg(long, value_enum)]
         guest_system: Option<GuestSystemArg>,
         /// Flake reference passed to `nix build`. Defaults to `.`.
@@ -714,21 +670,8 @@ fn start_agent_vm(
     }
 }
 
-/// Parse an envelope and build the provenance request for it, refusing one
-/// whose own body does not match what it was signed over.
-///
-/// The local check is not redundant with the daemon's answer — it is the half
-/// the daemon *cannot* give. Only the metadata and signature travel, so if the
-/// output bytes in the file were swapped after signing, writd re-derives the
-/// digest from its own intact files, finds everything agrees, and truthfully
-/// answers a question about a note that is not the one on disk. The operator
-/// reads "corroborated" about a file whose body is now someone else's.
-///
-/// So the two checks compose in one order only: establish that this envelope
-/// is the envelope it claims to be, then ask whether writ's history backs it.
-///
-/// Split out from the IO for testability: this is the whole decision, over
-/// bytes.
+/// Check the output digest locally and prepare the metadata and signature for the
+/// daemon.
 fn verification_request(bytes: &[u8]) -> Result<ClientMessage, String> {
     let envelope = writ::run_envelope::SignedRunEnvelope::from_bytes(bytes)
         .map_err(|e| format!("not a signed run envelope: {e}"))?;
@@ -739,18 +682,8 @@ fn verification_request(bytes: &[u8]) -> Result<ClientMessage, String> {
     })
 }
 
-/// Present a signed run note to writd and print what its audit log says.
-///
-/// Reads the *envelope* — the note body as stored — but sends only its
-/// metadata and signature: the output bytes stay here, because
-/// `output_envelope_sha256` already binds them and writd re-derives that
-/// digest from its own stream files. Comparing writd's copy against writd's
-/// row is the whole point; sending ours would only ask it to agree with us.
-///
-/// Exit status is the answer: zero when the log corroborates the note, one
-/// otherwise. A verdict that is anything other than a clean comparison —
-/// including "no such run" — is a reason not to trust the note, so it must
-/// not exit zero.
+/// Print the result of comparing a run note with the audit log. Succeed only when
+/// the daemon confirms the record and every field agrees.
 fn verify_agent_run(
     socket_path: &Path,
     envelope_path: &Path,
@@ -765,6 +698,8 @@ fn verify_agent_run(
         std::fs::read(envelope_path)
             .map_err(|e| format!("cannot read {}: {e}", envelope_path.display()))?
     };
+    // The broker only receives the metadata and signature. It checks its
+    // own files, so only the client can detect changed output in this copy.
     let msg =
         verification_request(&bytes).map_err(|e| format!("{}: {e}", envelope_path.display()))?;
     let verdict = match call(socket_path, &msg)? {
@@ -841,15 +776,8 @@ fn start_agent_run(
     }
 }
 
-/// Build the agent VM guest OCI image with Nix and load it into the
-/// local Apple container store. Mirrors the `load_guest_image` shell
-/// helper used by the proof harnesses in `scripts/`.
-///
-/// The `nix build` step is run with stderr inherited so the user sees
-/// substituter progress; stdout is captured because that's where
-/// `--print-out-paths` writes the store path. The `container image
-/// load` step inherits both so any tag/manifest output reaches the
-/// terminal.
+/// Build the guest image with Nix and load it into the local Apple container image
+/// store.
 fn build_agent_vm_guest_image(
     proof: bool,
     guest_system: Option<GuestSystemArg>,
@@ -1177,7 +1105,7 @@ fn call_with_timeout(
 /// not a stylistic choice: `set_read_timeout(Some(Duration::ZERO))` means *no
 /// timeout at all* in `std`, so passing an exhausted budget through would
 /// silently remove the bound at exactly the moment it was doing its job.
-fn apply_remaining_budget(
+fn set_socket_timeouts_from_deadline(
     socket_path: &Path,
     stream: &UnixStream,
     deadline: std::time::Instant,
@@ -1218,7 +1146,7 @@ fn write_and_read_reply(
     msg: &ClientMessage,
     deadline: std::time::Instant,
 ) -> Result<ServerMessage, BrokerCallError> {
-    apply_remaining_budget(socket_path, stream, deadline)?;
+    set_socket_timeouts_from_deadline(socket_path, stream, deadline)?;
     let line = writ::protocol::framing::encode_frame(msg)
         .map_err(|source| BrokerCallError::Encode { source })?;
 
@@ -1301,11 +1229,11 @@ mod tests {
         let path = Path::new("/nonexistent.sock");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
 
-        apply_remaining_budget(path, &stream, deadline).unwrap();
+        set_socket_timeouts_from_deadline(path, &stream, deadline).unwrap();
         let first = stream.read_timeout().unwrap().unwrap();
 
         std::thread::sleep(std::time::Duration::from_millis(50));
-        apply_remaining_budget(path, &stream, deadline).unwrap();
+        set_socket_timeouts_from_deadline(path, &stream, deadline).unwrap();
         let second = stream.read_timeout().unwrap().unwrap();
 
         assert!(
@@ -1336,7 +1264,7 @@ mod tests {
             .unwrap();
 
         let past = std::time::Instant::now() - std::time::Duration::from_secs(1);
-        let err = apply_remaining_budget(path, &stream, past).unwrap_err();
+        let err = set_socket_timeouts_from_deadline(path, &stream, past).unwrap_err();
 
         assert!(
             matches!(err, BrokerCallError::BudgetExhausted { ref socket_path } if socket_path == path),

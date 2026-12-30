@@ -1,34 +1,11 @@
-//! Build the signed-run envelope for a finished `RunAgent` from its
-//! `agent_run_outcome` row plus the request-side facts.
-//!
-//! [`materialize_signed_run_envelope`] is pure-with-IO: it reads the recorded
-//! stream files off disk, re-caps them, and signs the canonical metadata. No
-//! network, no audit writes, no notes repo.
-//!
-//! **Both `RunAgent` arms come through here**, which is the point: the
-//! envelope a verifier receives must mean the same thing whether the agent
-//! ran on the host or inside a guest VM. Its inputs are the audit row and the
-//! files that row names — never an in-memory capture — so the signed bytes
-//! describe what actually survived the run, and the two arms cannot drift
-//! into signing subtly different things. `crate::server`'s `run_agent`
-//! dispatch wires it between the outcome row and the notes-repo write step.
-//!
-//! Reading the files back opens a window in which they can change, so the
-//! whole of each file is hashed and checked against the row before any of it
-//! is signed — see `check_matches_summary`.
+//! Build the signed record of a completed agent run from its audit entry and saved
+//! output. Host and VM runs use the same format.
 
 use std::path::PathBuf;
 
 use crate::core::{SessionId, Sha256Hex};
 
-/// Errors returned by [`materialize_signed_run_envelope`].
-///
-/// `StreamRead` carries the failing stream and on-disk path verbatim
-/// so the operator-facing message names the file whoever ran the agent
-/// wrote (the most likely cause of a read failure is a filesystem that
-/// ran out, in which case the path identifies the culprit directory).
-/// `Sign` propagates the signing-key failure from
-/// [`crate::signing::WritSigningKey::sign`].
+/// Why the broker could not read, check or sign the recorded output.
 #[derive(Debug, thiserror::Error)]
 pub enum MaterializeRunEnvelopeError {
     #[error("read {stream} log file {}: {source}", path.display())]
@@ -60,46 +37,24 @@ pub enum MaterializeRunEnvelopeError {
     Sign(#[source] crate::signing::WritSigningKeyError),
 }
 
-/// A materialised signed-run envelope plus its canonical bytes.
-///
-/// The envelope is what `ServerMessage::RunAgentCompleted` will return
-/// (the dispatch arm pulls `metadata` and `signature` off it); the
-/// bytes are what the notes-repo write step hands to
-/// `notes_repo.write_note`. Returning both avoids re-serialising the
-/// envelope a second time on the hot path.
+/// The signed record and its encoded Git note. Use the record for the reply and
+/// write `envelope_bytes` to the notes repository.
 #[derive(Debug)]
 pub struct MaterializedRunEnvelope {
     pub envelope: crate::run_envelope::SignedRunEnvelope,
     pub envelope_bytes: Vec<u8>,
 }
 
-/// Build the signed-run envelope for a finished `RunAgent` from its
-/// outcome row plus the request-side facts (session id, prompt hash,
-/// capabilities, signing key).
+/// Check the saved stdout and stderr against the outcome, then sign the metadata
+/// for the run. Supply the session ID, prompt digest and capabilities for the same
+/// request.
 ///
-/// The metadata's `run_id`, `exit_code`, and `completed_at` come from
-/// the outcome row — whoever ran the agent is the source of truth for
-/// "what happened", and the row is what they recorded. `session_id` is
-/// the session the run is *audited* under: the VM-minted one on the VM
-/// arm (opened by `start_agent_run_session`), the caller's on the
-/// host-spawn arm. Either way it is the session the `agent_run` row's
-/// foreign key points at, which is what a verifier should follow.
+/// Each file must be a regular file with the recorded length and digest. The note
+/// keeps at most 4 MiB per stream. A truncation marker tells readers if either
+/// capture or encoding shortened the output.
 ///
-/// Streams are read off the on-disk paths the outcome row points at and
-/// re-capped at `MAX_RUN_AGENT_STREAM_BYTES` (4 MiB), which bounds this
-/// call's memory footprint whatever is on disk. In practice neither arm
-/// reaches that cap on the read: the host arm captures at the same 4 MiB, so
-/// the file *is* what the envelope carries, and the VM arm's file is what the
-/// broker wrote from the guest's upload, bounded by the outcome route's 4-MiB
-/// body limit (and usually far below it, by the guest's own 1-MiB capture
-/// cap). The re-cap stays because neither of those bounds is this module's to
-/// enforce. What tells a verifier prefix-from-whole is the `_truncated_at`
-/// marker on `OutputEnvelope`, which reflects the *capture's* truncation as
-/// well as this read's.
-///
-/// This helper is pure-with-IO: no network, no audit writes, no notes
-/// repo. Each dispatch arm wires it between the outcome row and the
-/// notes-repo write step.
+/// This returns the note for the caller to store. It does not update the audit log
+/// or write to Git.
 pub async fn materialize_signed_run_envelope(
     outcome: &crate::audit::AgentRunOutcomeAuditRecord,
     session_id: SessionId,
@@ -199,33 +154,13 @@ enum OpenRegularFileError {
     NotRegular,
 }
 
-/// Open a stream file for re-reading, refusing anything that is not a plain
-/// file sitting exactly where the row said.
-///
-/// The row records a path, and a path is not a file: between the write and
-/// this read, whatever is at that path can be replaced. A host-spawned agent
-/// runs as writd's own user — that arm has no sandbox, which is what the VM
-/// arm exists to provide — so it can find its run directory, unlink
-/// `stdout.log`, and leave a FIFO in its place. Then the *open* blocks until
-/// someone writes, and a read blocks with no EOF and no bytes, so neither the
-/// length bound nor the digest check ever gets a chance to fire: the run hangs,
-/// holding its blocking-pool thread, and the workflow waiting on it hangs too.
-///
-/// `O_NONBLOCK` so the open cannot wait on a writer, `O_NOFOLLOW` so a symlink
-/// at the final component cannot redirect the read elsewhere, and then the
-/// decisive check: `fstat` the descriptor we actually opened and require a
-/// regular file. Checking the *descriptor* rather than the path is what makes
-/// it a check rather than a race. Both flags are inert on the regular file
-/// this is supposed to be.
-///
-/// This does not make a same-uid agent harmless — one that wanted to could
-/// read the secret store directly. It makes the failure a refusal naming the
-/// file instead of a hang.
+/// Open the saved stream. Reject a symlink or any file that is not a regular file.
 async fn open_regular_file(
     path: &std::path::Path,
 ) -> Result<tokio::fs::File, OpenRegularFileError> {
-    // `custom_flags` here is tokio's own inherent method, not the std
-    // extension trait.
+    // A process may have replaced the log with a named pipe. Opening a
+    // pipe normally waits for a writer before we can even check its type.
+    // Inspect the open descriptor so the check applies to the file we read.
     let file = tokio::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
@@ -282,26 +217,8 @@ async fn read_stream_capped_from_disk(
     Ok((readback.retained, readback.capped_at))
 }
 
-/// Read `reader`, retaining at most `cap` bytes and hashing every byte that
-/// goes past, and stopping once more than `expected_byte_len` have arrived.
-///
-/// Reading past `cap` is not optional: it is the only way to know whether the
-/// stream ran over at all. Since those bytes are read regardless, the
-/// whole-file digest costs hashing and no extra IO — which is what lets the
-/// outcome-row check stay total instead of weakening above the cap. Memory
-/// stays bounded at `cap` either way: past it, bytes are hashed and dropped.
-///
-/// `expected_byte_len` is what the outcome row says the file is, and it bounds
-/// the read in *time* the way `cap` bounds it in memory. A file that keeps
-/// growing has no EOF — a host-spawned agent can leave a detached helper
-/// appending to its own stream file — and draining to EOF would let that agent
-/// decide how long writ reads and hashes for it, pinning the run's
-/// blocking-pool thread. One byte past the recorded length is all the evidence
-/// a mismatch needs, and a mismatch is refused, so there is nothing further to
-/// learn by reading on.
-///
-/// The cap is byte-aligned to whatever the underlying read returned; a single
-/// read is not bisected across the boundary.
+/// Keep at most `cap` bytes and hash what we read. Stop after the first byte
+/// beyond the recorded length.
 async fn read_capped_and_hashed<R>(
     mut reader: R,
     cap: usize,
@@ -311,6 +228,9 @@ where
     R: tokio::io::AsyncRead + Unpin,
 {
     use tokio::io::AsyncReadExt;
+    // A file can grow while we read it. One extra byte proves the length
+    // changed, even if a writer never stops appending. Within that limit
+    // we still need to hash bytes beyond the prefix kept in the note.
     let mut retained: Vec<u8> = Vec::new();
     let mut tmp = vec![0u8; 16 * 1024];
     let mut capped_at: Option<u64> = None;
@@ -355,32 +275,14 @@ where
     }
 }
 
-/// Refuse to sign bytes the outcome row contradicts.
-///
-/// The row committed a length and a hash of the bytes *writ itself held* when
-/// it wrote this file — computed by the host arm's capture, or re-derived by
-/// the broker from the guest's upload before writing (the guest's own claim is
-/// checked against the bytes at that point, so neither arm's recorded hash is
-/// an unverified assertion). Between then and now, anything running as the
-/// daemon's user can rewrite the file, including a detached helper left behind
-/// by the very agent whose output this is. Signing whatever is on disk would
-/// hand out a valid signature over bytes the audit log contradicts, and both
-/// would look authoritative to whoever read them next.
-///
-/// So: verify, and fail rather than vouch. The truthful row stays; only the
-/// envelope is withheld.
-///
-/// The check is **total** — length and hash, whether or not the file ran past
-/// the read cap. Both sides describe the same thing: the row's `byte_len` and
-/// `sha256_hex` are of the file, and [`StreamReadback`]'s `file_*` pair is of
-/// the file as found. Comparing the row against the *retained prefix* instead
-/// would let a tamperer who keeps the length above the cap buy a signature
-/// over bytes the row contradicts.
+/// Fail if the saved file has a different length or hash from the one recorded at
+/// capture time.
 fn check_matches_summary(
     stream: &'static str,
     summary: &crate::agent_run::AgentRunStreamSummary,
     readback: &StreamReadback,
 ) -> Result<(), MaterializeRunEnvelopeError> {
+    // A change beyond the retained prefix still invalidates the file.
     if readback.file_byte_len == summary.byte_len && readback.file_sha256_hex == summary.sha256_hex
     {
         return Ok(());

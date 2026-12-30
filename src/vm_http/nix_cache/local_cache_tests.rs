@@ -1,13 +1,9 @@
-//! Example/edge-case tests for the local flake-input archive: serving narinfo
-//! and NAR local-first (incl. HEAD and synthetic cache-info), the miss
-//! fall-through to the signed upstream, and the fail-closed paths — uncertifiable
-//! narinfo, over-budget file, on-disk tamper, missing NAR, and the non-regular
-//! (symlink / FIFO) guards — plus the rule that an upstream-admitted NAR is
-//! never shadowed by a same-named local file.
+//! Check which files the broker can serve from a local Nix cache and when it can
+//! look elsewhere. For example, if a local entry is malformed, the broker must
+//! reject it even when the upstream server could supply a valid copy.
 //!
-//! The `prewarm_view_*` tests at the bottom cover the `/v1/nix/prewarm`
-//! local-only view: the same local archives, but a miss is a `404` and the
-//! upstream is never contacted.
+//! A request to `/v1/nix/prewarm` must never contact the upstream server. Missing
+//! entries on that route return 404.
 
 use std::sync::Arc;
 

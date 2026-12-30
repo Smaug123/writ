@@ -1,18 +1,13 @@
-//! Example/edge-case tests for [`super::materialize_signed_run_envelope`].
+//! Check how the broker turns saved stdout and stderr into a signed run record.
+
 use super::*;
 use crate::agent_run::AgentRunId;
 use crate::core::UnixMillis;
 use std::fs;
 use std::path::Path;
 
-/// Build an `AgentRunOutcomeAuditRecord` pointing at on-disk stdout
-/// and stderr files containing the supplied bytes, with a summary that
-/// honestly describes them — which is what a real run records.
-///
-/// A test that wants the *dishonest* case (a file that no longer matches its
-/// row) builds the record here first and then rewrites the file, so the
-/// mismatch is introduced the same way reality would introduce it: after the
-/// row was written.
+/// Write both files and record their lengths and hashes. To simulate a later
+/// change, overwrite a file after this returns.
 fn outcome_for_streams(
     run_dir: &Path,
     run_id: AgentRunId,
@@ -59,13 +54,8 @@ fn outcome_for_streams(
 
 use crate::test_support::ED25519_SIGNING_PEM as TEST_SIGNING_PEM;
 
-/// The materializer reads stdout/stderr files written by the guest,
-/// hashes the envelope, signs the metadata, and returns a
-/// SignedRunEnvelope whose pieces a verifier can reassemble. This
-/// test pins the happy path: an EC2-shaped capabilities list goes
-/// in, the metadata's fields all reflect the VM-side outcome row
-/// (run_id, exit_code, completed_at), and the signature verifies
-/// against the envelope's canonical bytes.
+/// The record should include both streams and the details from the outcome. Its
+/// signature must verify against the metadata.
 #[tokio::test]
 async fn materialize_vm_envelope_packs_streams_and_signs_metadata() {
     use crate::core::{CapabilitySet, RepoRef};
@@ -153,11 +143,7 @@ async fn materialize_vm_envelope_packs_streams_and_signs_metadata() {
     );
 }
 
-/// A nonzero terminal exit must reach the signed metadata verbatim.
-/// The host-path analogue (`run_agent_signs_non_zero_exit`) pins
-/// the same invariant for synchronous spawns; the VM materializer
-/// reads the exit code off the outcome row instead, but the wire
-/// shape obligation is identical.
+/// A failed command should keep its exit code in the signed record.
 #[tokio::test]
 async fn materialize_vm_envelope_propagates_nonzero_exit_code() {
     use crate::signing::WritSigningKey;
@@ -187,12 +173,8 @@ async fn materialize_vm_envelope_propagates_nonzero_exit_code() {
     assert_eq!(materialized.envelope.metadata.exit_code, 7);
 }
 
-/// VM-side stream files are capped at 1 GiB (the audit-row policy
-/// in `MAX_AGENT_RUN_STREAM_AUDIT_BYTES`) but the wire envelope's
-/// per-call footprint must stay bounded at `MAX_RUN_AGENT_STREAM_BYTES`
-/// (4 MiB) just as the host path does. The materializer re-caps when
-/// reading off disk; the truncation marker on `OutputEnvelope` lets
-/// verifiers tell prefix-from-whole.
+/// If a saved file exceeds 4 MiB, the envelope should keep only the prefix and say
+/// where it ends.
 #[tokio::test]
 async fn materialize_vm_envelope_caps_streams_at_max_run_agent_stream_bytes() {
     use crate::run_envelope::{OutputEnvelope, SignedRunEnvelope};
@@ -233,15 +215,8 @@ async fn materialize_vm_envelope_caps_streams_at_max_run_agent_stream_bytes() {
     assert_eq!(output_envelope.stderr_truncated_at, None);
 }
 
-/// When the guest already truncated a stream (the VM HTTP runner
-/// caps at `DEFAULT_AGENT_RUN_STREAM_CAPTURE_BYTES`, default 1 MiB)
-/// the on-disk file is the retained prefix — strictly smaller than
-/// the host's 4-MiB envelope cap. Without consulting
-/// `outcome.<stream>.truncated`, the materialiser would sign the
-/// prefix as if it were the whole stream. Pin: a guest-truncated
-/// stream surfaces a non-None `*_truncated_at` marker pointing at
-/// the retained byte length, so a verifier can tell the envelope
-/// holds a prefix.
+/// A guest may keep only 1 MiB. Its file fits under the host limit, but it still
+/// contains only a prefix.
 #[tokio::test]
 async fn materialize_vm_envelope_preserves_guest_truncation_flag() {
     use crate::agent_run::{
@@ -309,22 +284,8 @@ async fn materialize_vm_envelope_preserves_guest_truncation_flag() {
     assert_eq!(output_envelope.stderr_truncated_at, None);
 }
 
-/// A capture stopped at the run's deadline must reach the envelope's prefix
-/// marker too — and this is the case where *nothing else* would set it.
-///
-/// The sibling test above covers a stream that outran the capture cap, where
-/// `truncated` carries the signal. Here the stream never reached either cap: it
-/// is short, the host read-back cap does not fire, and `truncated` is false.
-/// The only thing that knows these bytes are a prefix is
-/// `stopped_at_deadline` — writ stopped reading while something still held the
-/// write end.
-///
-/// Without consulting it the materialiser signs a short file as the complete
-/// output of the run, and a verifier reassembling the envelope sees an agent
-/// that stopped writing rather than a writ that stopped listening. The audit
-/// row keeps the two endings apart, because *why* it stopped is a different
-/// fact; the envelope only has to answer "is this all of it", and to both
-/// endings the answer is no.
+/// A short file can also be incomplete. Here the deadline stopped the reader while
+/// the writer was still active, before either byte limit applied.
 #[tokio::test]
 async fn materialize_envelope_marks_a_stream_cut_at_the_deadline_as_a_prefix() {
     use crate::agent_run::{

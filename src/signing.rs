@@ -1,51 +1,13 @@
-//! Operational SSHSIG signing for writ.
+//! Sign run records and Git commits with an OpenSSH Ed25519 key.
 //!
-//! The wire newtypes [`SshKeyFingerprint`] and [`SshSignature`] (in
-//! [`crate::core`]) pin the *format* of an SSH signature on the
-//! protocol surface; this module owns the *crypto*:
-//! parsing an OpenSSH-format private key, signing canonical bytes with
-//! it, and verifying a signature against a public key. The output armor
-//! is OpenSSH's SSHSIG format (`-----BEGIN SSH SIGNATURE-----`…), the
-//! same format `ssh-keygen -Y sign` produces and `ssh-keygen -Y verify`
-//! consumes — and the same format Git's `gpg.format=ssh` uses for
-//! signed commits. That parity is the point: a third party with a
-//! clone of bailiff's repo plus its SSH allowed-signers file can
-//! verify a writ-signed note with the same `ssh-keygen -Y verify`
-//! invocation they'd run against a signed commit, no writ-specific
-//! tooling.
+//! Use [`ensure_signing_key`] at startup or [`load_signing_key`] if the key must
+//! already exist. Give verifiers the public key returned by
+//! [`WritSigningKey::verifying_key`].
 //!
-//! Namespace: every signature is bound to the constant
-//! [`WRIT_SSHSIG_NAMESPACE`]. SSHSIG mixes the namespace into the
-//! signed bytes so a signature minted for one purpose cannot be
-//! replayed against a verifier that expects a different one — e.g. a
-//! writ-namespaced signature cannot be passed off as a Git commit
-//! signature (Git uses the `git` namespace). Both [`WritSigningKey::sign`]
-//! and [`WritVerifyingKey::verify`] hardcode the namespace; callers do
-//! not get to vary it.
-//!
-//! Algorithm: fingerprints and message hashes are SHA-256. This matches
-//! the validation `SshKeyFingerprint::try_new` already imposes (`SHA256:`
-//! prefix only) and the modern `ssh-keygen` default. Older hashes are
-//! not accepted.
-//!
-//! Crate scope: which SSH key algorithms are actually accepted is
-//! determined by the `ssh-key` Cargo features enabled in `Cargo.toml`.
-//! Today only `ed25519` is on, so non-Ed25519 OpenSSH keys will fail at
-//! `from_openssh_pem` — adding e.g. RSA support is a Cargo-features
-//! change, not a code change here.
-//!
-//! Persistence: writ's signing key is held in the same `SecretStore`
-//! abstraction the GitHub App private key uses. [`load_signing_key`]
-//! fails fast if the key is missing; [`ensure_signing_key`] generates
-//! a fresh Ed25519 keypair via OS randomness on first boot and writes
-//! it back to the store, so subsequent boots are pure loads. The
-//! generation-on-first-boot path is the operator bootstrap: the
-//! fingerprint of the freshly minted key is what gets added to
-//! bailiff's allowed-signers file.
-//!
-//! Test fixtures: `tests/fixtures/ed25519_test_signing.key` (+ `.pub`)
-//! is a fixed Ed25519 keypair used by this module's tests; never
-//! reused for any real signing.
+//! The two operations use different SSH signature namespaces.
+//! [`WritSigningKey::sign`] and [`WritVerifyingKey::verify`] use `writ.run-agent`
+//! for run metadata. [`WritSigningKey::sign_commit`] uses `git` for commit
+//! signatures.
 
 use ssh_key::rand_core::OsRng;
 use ssh_key::{Algorithm, HashAlg, LineEnding, PrivateKey, PublicKey, SshSig};
@@ -71,13 +33,8 @@ pub const WRIT_SSHSIG_NAMESPACE: &str = "writ.run-agent";
 /// cannot pass off as a commit signature, or vice versa.
 pub const GIT_SSHSIG_NAMESPACE: &str = "git";
 
-/// A loaded writ signing keypair, capable of producing SSHSIG-armored
-/// signatures over arbitrary canonical bytes.
-///
-/// Construct via [`WritSigningKey::from_openssh_pem`]. The wrapped
-/// private key material is held in memory for the lifetime of this
-/// value; callers are responsible for not persisting it outside the
-/// designated `SecretStore`.
+/// A private signing key for the broker. Keep the stored copy in the configured
+/// secret store.
 #[derive(Debug, Clone)]
 pub struct WritSigningKey {
     inner: PrivateKey,
@@ -112,33 +69,23 @@ impl WritSigningKey {
         fingerprint_of(self.inner.public_key())
     }
 
-    /// The public half of this keypair. Hand this (or its OpenSSH
-    /// serialisation) to verifiers; the private key never leaves
-    /// this struct.
+    /// The public key that verifiers can use to check this signer’s signatures.
     pub fn verifying_key(&self) -> WritVerifyingKey {
         WritVerifyingKey {
             inner: self.inner.public_key().clone(),
         }
     }
 
-    /// Produce an SSHSIG-armored detached signature over `msg`,
-    /// bound to [`WRIT_SSHSIG_NAMESPACE`]. The returned
-    /// [`SshSignature`] has already passed the wire-validation gate.
+    /// Sign `msg` in the `writ.run-agent` namespace and return the detached SSH
+    /// signature.
     pub fn sign(&self, msg: &[u8]) -> Result<SshSignature, WritSigningKeyError> {
         self.sign_with_namespace(WRIT_SSHSIG_NAMESPACE, msg)
     }
 
-    /// Produce an SSHSIG-armored detached signature over
-    /// `canonical_commit_bytes`, bound to [`GIT_SSHSIG_NAMESPACE`].
-    /// Intended for the staged-push promotion path: the result
-    /// goes in the `signature` field of GitHub's
-    /// `POST /git/commits`, and the same key (verified under
-    /// `"git"`) covers Git's own commit-signature verifier.
-    ///
-    /// `canonical_commit_bytes` is meant to be the output of
-    /// [`crate::git_commit_sign::canonical_commit_bytes`]; signing
-    /// arbitrary bytes is technically supported but the intended
-    /// caller is [`crate::git_commit_sign::sign_commit_for_github`].
+    /// Sign the bytes returned by
+    /// [`crate::git_commit_sign::canonical_commit_bytes`] in the `git` namespace.
+    /// For a GitHub request, see
+    /// [`crate::git_commit_sign::sign_commit_for_github`].
     pub fn sign_commit(
         &self,
         canonical_commit_bytes: &[u8],
@@ -176,9 +123,8 @@ fn generate_keypair() -> Result<(WritSigningKey, impl AsRef<str>), WritSigningKe
     Ok((WritSigningKey { inner }, pem))
 }
 
-/// Load the writ signing key from `store` at `key`. Fails fast if no
-/// value is present at that key — operator intent must be explicit:
-/// callers that want first-boot generation use [`ensure_signing_key`].
+/// Load the existing key. If a missing key should trigger first-time setup, use
+/// [`ensure_signing_key`].
 pub fn load_signing_key(
     store: &dyn SecretStore,
     key: &SecretKey,
@@ -191,27 +137,11 @@ pub fn load_signing_key(
     }
 }
 
-/// Load the writ signing key from `store` at `key`, generating and
-/// persisting a fresh Ed25519 keypair if none is present. Idempotent
-/// across serial boots: once the first call has populated the store,
-/// every subsequent call returns [`EnsureOutcome::Loaded`] with the
-/// same key material.
+/// Load the existing key, or generate and store an Ed25519 key if the store has
+/// none. An unreadable key returns an error.
 ///
-/// The caller can branch on the returned outcome — e.g. to print the
-/// freshly-generated fingerprint at boot so the operator knows what to
-/// add to bailiff's allowed-signers file.
-///
-/// Concurrency: this function is **not race-safe against concurrent
-/// first boots**. Two callers that both observe an empty store will
-/// each generate a fresh keypair and call `put`; the second `put`
-/// wins, so the first caller returns a signer whose fingerprint is
-/// no longer in the store. This is acceptable under the v1 deployment
-/// shape — one writ daemon per host, one boot at a time, and the
-/// race window is just the first boot — but does not extend to a
-/// shared-`SecretStore` multi-daemon setup. Hardening that case
-/// requires an atomic create-if-absent operation on the `SecretStore`
-/// trait (`O_CREAT|O_EXCL` on the file backend) and is tracked in
-/// <https://github.com/Smaug123/writ/issues/101>.
+/// Run first-time setup once at a time. Two daemons starting with an empty store
+/// can generate different keys and overwrite one another.
 pub fn ensure_signing_key(
     store: &dyn SecretStore,
     key: &SecretKey,
@@ -221,16 +151,15 @@ pub fn ensure_signing_key(
             &pem,
         )?));
     }
+    // The store has no atomic create-if-absent operation. See
+    // https://github.com/Smaug123/writ/issues/101.
     let (signer, pem) = generate_keypair()?;
     store.put(key, pem.as_ref())?;
     Ok(EnsureOutcome::Generated(signer))
 }
 
-/// Result of [`ensure_signing_key`]: which arm of the load-or-generate
-/// branch fired. Both variants carry the resulting signer; the
-/// distinction exists so callers can log "generated new key
-/// (fingerprint X) — add to bailiff's allowed-signers" exactly once
-/// per boot.
+/// Whether the daemon loaded an existing key or created one to share with
+/// verifiers for the first time.
 #[derive(Debug)]
 pub enum EnsureOutcome {
     /// The key was already in the store and was loaded as-is.
@@ -241,22 +170,21 @@ pub enum EnsureOutcome {
 }
 
 impl EnsureOutcome {
-    /// Borrow the signer regardless of which arm fired.
+    /// Borrow the signer.
     pub fn signing_key(&self) -> &WritSigningKey {
         match self {
             EnsureOutcome::Loaded(k) | EnsureOutcome::Generated(k) => k,
         }
     }
 
-    /// Consume the outcome, discarding the loaded/generated tag.
+    /// Take ownership of the signer.
     pub fn into_signing_key(self) -> WritSigningKey {
         match self {
             EnsureOutcome::Loaded(k) | EnsureOutcome::Generated(k) => k,
         }
     }
 
-    /// `true` if a fresh key was generated. Useful for first-boot
-    /// logging branches.
+    /// True if this call created a new key.
     pub fn was_generated(&self) -> bool {
         matches!(self, EnsureOutcome::Generated(_))
     }
@@ -278,11 +206,7 @@ impl WritVerifyingKey {
         Ok(Self { inner })
     }
 
-    /// Emit the one-line OpenSSH public key (`ssh-ed25519 AAAA…
-    /// comment`) — the inverse of [`Self::from_openssh`] and the
-    /// format [`crate::run_verify::AllowedSigners::from_openssh_lines`]
-    /// accepts directly. Used at boot to print the freshly-generated
-    /// key in a form the operator can paste straight into bailiff's
+    /// Format the public key as a single line you can paste into an
     /// allowed-signers file.
     pub fn to_openssh(&self) -> Result<String, WritSigningKeyError> {
         self.inner
