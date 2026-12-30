@@ -1,27 +1,13 @@
-//! Stage B3's trusted evidence: the *official image*, started by a container
-//! runtime under the locked capability profile, observed from the host.
+//! Run the official guest image under the locked capability profile.
 //!
-//! Stage B2 proved the interpreter against a bespoke user namespace. This test
-//! proves the image the daemon will actually run: the runtime launches
-//! `/bin/writ-agent-vm-guest-init` from the image as the container's initial
-//! process with exactly `LOCKED_CAPABILITY_ARGV_PROFILE`, the host reads the
-//! `security-ready` record from the container's log channel, reads PID 1's
-//! status *before* releasing it (the awaiting-release acceptance type), sends
-//! `USR1`, and then reads what the released workload printed: its own
-//! `/proc/self/status` (the released acceptance type), `ip -6 addr` and
-//! `ip -6 route`, and a smoke run of `git`, `nix`, `claude`, and `codex` as
-//! UID 1000.
+//! The test starts `/sbin/writ-agent-vm-guest-init` as PID 1, waits for
+//! `security-ready` and checks PID 1’s status before sending `SIGUSR1`. The
+//! workload prints its own status and IPv6 configuration and tries to run Git,
+//! Nix, Claude and Codex as UID 1000.
 //!
-//! Two runtimes drive the same sequence. On the Linux CI runner it is Docker,
-//! against the x86_64 image loaded from the Nix-built OCI archive; on an Apple
-//! Silicon host it is Apple `container`, against the aarch64 image, which is
-//! the real platform. The two CLIs agree on every verb this test uses except
-//! how the host reads PID 1's pre-release status (Docker exposes the host PID
-//! to read `/proc` directly; `container` runs a VM, so it is read through a
-//! pre-release `exec`, which the locked profile permits *before* release).
-//!
-//! `#[ignore]`d: it needs a runtime and a loaded image, named by environment
-//! variables, so CI and a developer run it explicitly:
+//! CI uses Docker with the Linux x86_64 image. On Apple Silicon use Apple’s
+//! `container` with the aarch64 image. Load the image first, then run the ignored
+//! test explicitly.
 //!
 //! ```sh
 //! WRIT_GUEST_IMAGE_RUNTIME=docker WRIT_GUEST_IMAGE_REF=writ-agent-vm-guest:latest \
@@ -45,23 +31,20 @@ const IPV6_ROUTE_MARKER: &str = "===IPV6-ROUTE===";
 const SMOKE_MARKER: &str = "===SMOKE===";
 const DONE_MARKER: &str = "===DONE===";
 const SMOKE_TOOLS: [&str; 4] = ["git", "nix", "claude", "codex"];
-/// Each `ip -6` inspection prints its exit status after its output, so an
-/// inspection that *failed* (an empty section) is never mistaken for one that
-/// found nothing.
+/// Each `ip -6` command prints its exit status after the output. An empty list is
+/// meaningful only if the command succeeded.
 const INSPECT_RC_PREFIX: &str = "===INSPECT-RC=";
 
-/// Booting a VM and chowning the Nix store take real time on the Apple
-/// runtime; Docker is quicker. Both are bounded here.
+/// Allow time for the Apple runtime to boot a VM and transfer ownership of the
+/// Nix store.
 const READY_DEADLINE: Duration = Duration::from_secs(180);
 const DONE_DEADLINE: Duration = Duration::from_secs(180);
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
-/// No single runtime command (start, logs, inspect, exec, kill, cleanup) may
-/// take longer than this: a hung runtime fails the test inside its budget
-/// rather than hanging the CI job until the job-level timeout.
+/// Maximum time for one runtime command, including cleanup.
 const TOOL_DEADLINE: Duration = Duration::from_secs(60);
 
-/// The workload the initializer releases into: everything the host wants to
-/// see, bracketed by markers so the log can be sectioned.
+/// The workload prints markers around each result so the host can find it in the
+/// log.
 fn workload_script() -> String {
     let smoke = SMOKE_TOOLS
         .iter()
@@ -114,18 +97,14 @@ impl Runtime {
         }
     }
 
-    /// Runtime-specific `run` flags. Docker masks `/proc/sys` read-only by
-    /// default, and its default AppArmor profile separately denies writes
-    /// under `/proc/sys/net` (`deny @{PROC}/sys/[^k]** w`), either of which
-    /// would fail the IPv6 sysctl steps for a reason unrelated to the image;
-    /// so it is asked for unconfined system paths and no AppArmor profile (the
-    /// test's container is not the thing being confined, and the capability
-    /// set stays exactly the locked profile). It also gets no network, which
-    /// leaves `lo` and the sysctl tree as the handoff needs them. The Apple
-    /// runtime is left on its default network so the handoff runs against
-    /// real vmnet router advertisements.
+    /// Choose runtime flags for this integration test. Both runtimes get the same
+    /// locked capability set.
     fn run_flags(self) -> Vec<&'static str> {
         match self {
+            // Docker normally mounts /proc/sys read-only and AppArmor also blocks
+            // writes to the network settings. The test needs to write those
+            // settings, so it relaxes both restrictions and gives the container
+            // only loopback.
             Self::Docker => vec![
                 "--network",
                 "none",
@@ -134,6 +113,8 @@ impl Runtime {
                 "--security-opt",
                 "apparmor=unconfined",
             ],
+            // Keep Apple’s default network to exercise real router
+            // advertisements.
             Self::AppleContainer => vec![],
         }
     }
@@ -181,9 +162,7 @@ impl Harness {
         self.run_tool_within(args, TOOL_DEADLINE)
     }
 
-    /// Run one runtime command, killing it if it outlives `deadline`. Both
-    /// pipes are drained on their own threads so a chatty child cannot block
-    /// on a full pipe while the deadline loop waits for it.
+    /// Run one command. Kill the child if it exceeds the deadline.
     fn run_tool_within(&self, args: &[&str], deadline: Duration) -> ToolOutput {
         let mut command = Command::new(&self.tool);
         command
@@ -191,15 +170,11 @@ impl Harness {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        // Through the workspace's retrying primitive, as the spawn-hygiene
-        // guard requires.
         let mut child = writ_core::process_spawn::spawn(&mut command)
             .unwrap_or_else(|e| panic!("could not spawn {} {args:?}: {e}", self.tool));
-        // Each pipe is drained on its own thread that hands the bytes back
-        // over a channel, so the deadline also bounds the *drain*: a runtime
-        // that leaves a descendant holding the pipe open after the direct
-        // child has been reaped (or killed) cannot hold the test past its
-        // budget. The abandoned thread just blocks until that descendant goes.
+        // Read both pipes concurrently so neither fills up and stalls the child.
+        // A descendant may keep a pipe open after the child exits. Wait for
+        // results on channels so we can stop waiting at the deadline even then.
         fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> std::sync::mpsc::Receiver<Vec<u8>> {
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
@@ -263,8 +238,8 @@ impl Harness {
         out
     }
 
-    /// Start the container detached: the initializer as the initial process,
-    /// under exactly the locked capability profile, wrapping `workload`.
+    /// Start the initializer as PID 1 in a detached container. Give it `workload`
+    /// to run after release.
     fn start(&self, extra_env: &[(&str, &str)], workload: &str) {
         let mut args: Vec<&str> = vec!["run", "--detach", "--name", &self.name];
         args.extend(self.runtime.run_flags());
@@ -289,14 +264,13 @@ impl Harness {
             "{} logs did not finish within {deadline:?}",
             self.tool
         );
-        // Both runtimes interleave the container's stderr into the log
-        // channel; a failed `logs` (container gone) yields what it printed.
+        // Both runtimes can send logs to stderr. Keep diagnostics even if the
+        // container has already exited.
         format!("{}{}", out.stdout, out.stderr)
     }
 
-    /// Poll the log channel until `pred` holds, or the deadline passes. Each
-    /// read gets at most the remaining budget, so a hung `logs` cannot carry
-    /// the wait past its deadline.
+    /// Poll until the log satisfies `pred` or time runs out. Limit each read to
+    /// the time left.
     fn wait_for_log(&self, deadline: Duration, what: &str, pred: impl Fn(&str) -> bool) -> String {
         let start = Instant::now();
         loop {
@@ -314,6 +288,8 @@ impl Harness {
 
     /// PID 1's `/proc/<pid>/status`, read from the host side before release.
     fn awaiting_status(&self) -> String {
+        // Docker exposes the host PID directly. Apple runs a separate VM, so this
+        // test reads its /proc/1/status inside that VM before release.
         match self.runtime {
             Runtime::Docker => {
                 let pid = self
@@ -340,12 +316,11 @@ impl Harness {
     }
 }
 
-/// The container is released whenever the harness goes away, including by
-/// unwinding from a failed assertion: a parked initializer left behind is,
-/// on the Apple runtime, a whole VM still running after the test exits.
-/// Nothing here may panic (a panic while unwinding aborts), so every runtime
-/// call is caught and its failure ignored.
+/// Try to stop and remove the container even if an assertion fails. A waiting
+/// initializer would leave a whole VM running on Apple Silicon.
 impl Drop for Harness {
+    // Catch cleanup failures because a second panic during unwinding would abort
+    // the process.
     fn drop(&mut self) {
         let name = self.name.clone();
         let argvs: Vec<Vec<&str>> = match self.runtime {
@@ -366,8 +341,8 @@ fn record_lines(logs: &str) -> Vec<&str> {
         .collect()
 }
 
-/// An inspection section is evidence only if the command it came from exited
-/// 0: an `ip` that failed prints nothing, and nothing looks like "no IPv6".
+/// Require a successful exit before interpreting empty output as no IPv6
+/// addresses or routes.
 fn assert_inspection_succeeded(what: &str, section: &str) {
     let rc = section
         .lines()
@@ -392,8 +367,7 @@ fn official_image_handoff_releases_to_the_locked_identity_and_tools_run() {
     let harness = Harness::from_env();
     harness.start(&[], &workload_script());
 
-    // 1. The ready record appears, exactly as the ABI spells it, before any
-    //    release; a failure record here is the image failing its own handoff.
+    // Require exactly the expected ready line before release.
     let logs = harness.wait_for_log(READY_DEADLINE, "the security-ready record", |logs| {
         !record_lines(logs).is_empty()
     });
@@ -416,8 +390,7 @@ fn official_image_handoff_releases_to_the_locked_identity_and_tools_run() {
         "the workload ran before the host released it\n--- logs ---\n{logs}"
     );
 
-    // 2. Host-observed: PID 1 parked in the release wait is the locked
-    //    identity with USR1 visibly blocked.
+    // PID 1 must already have dropped privileges and still block SIGUSR1.
     let awaiting_text = harness.awaiting_status();
     let awaiting = ProcStatus::parse(awaiting_text.trim())
         .unwrap_or_else(|e| panic!("pre-release PID 1 status did not parse: {e}\n{awaiting_text}"));
@@ -428,21 +401,20 @@ fn official_image_handoff_releases_to_the_locked_identity_and_tools_run() {
         );
     }
 
-    // 3. Release, and wait for the workload to finish.
     harness.release();
     let logs = harness.wait_for_log(DONE_DEADLINE, "the workload to finish", |logs| {
         logs.contains(DONE_MARKER)
     });
     drop(harness);
 
-    // The record was emitted once, not again after release.
+    // Recheck the entire log to catch a second record after release.
     assert_eq!(
         record_lines(&logs).len(),
         1,
         "the ready record must be emitted exactly once\n--- logs ---\n{logs}"
     );
 
-    // 4. The released workload's own status is the locked identity.
+    // The workload must see the same identity with SIGUSR1 unblocked.
     let status_text = section(&logs, RELEASED_MARKER, IPV6_ADDR_MARKER)
         .unwrap_or_else(|| panic!("no released status section\n--- logs ---\n{logs}"));
     let status = ProcStatus::parse(status_text.trim())
@@ -451,14 +423,12 @@ fn official_image_handoff_releases_to_the_locked_identity_and_tools_run() {
         panic!("released workload is not the locked identity: {violations:?}\n{status_text}")
     });
 
-    // 5. No IPv6 address or live route survived, as seen by iproute2 in the
-    //    released guest (the initializer verified this itself; the host does
-    //    not take its word for it).
+    // Independently check the addresses and routes with iproute2 after release.
     let addrs = section(&logs, IPV6_ADDR_MARKER, IPV6_ROUTE_MARKER)
         .unwrap_or_else(|| panic!("no ip -6 addr section\n--- logs ---\n{logs}"));
     assert_inspection_succeeded("ip -6 addr", addrs);
-    // The address is the token after `inet6`, compared whole: `fe80::1/128`
-    // also *contains* `::1/128`.
+    // Compare the whole address. A substring check for ::1/128 would also accept
+    // fe80::1/128.
     let stray_addrs: Vec<&str> = addrs
         .lines()
         .filter(|l| {
@@ -489,8 +459,8 @@ fn official_image_handoff_releases_to_the_locked_identity_and_tools_run() {
         "live IPv6 routes survived the handoff: {live_routes:?}\n{routes}"
     );
 
-    // 6. Smoke: the identity is 1000:1000 with no supplementary groups, and
-    //    each tool starts and prints a version as that identity.
+    // Check ID 1000 for both user and group, no supplementary groups and a
+    // successful version query for each tool.
     let smoke = section(&logs, SMOKE_MARKER, DONE_MARKER)
         .unwrap_or_else(|| panic!("no smoke section\n--- logs ---\n{logs}"));
     assert!(
@@ -499,9 +469,8 @@ fn official_image_handoff_releases_to_the_locked_identity_and_tools_run() {
             .any(|l| l.trim() == "uid=1000 gid=1000 groups=1000"),
         "workload identity is not 1000:1000 with no supplementary groups\n{smoke}"
     );
-    // The initializer stays out of the released workload's reach: root-owned,
-    // and neither it nor its directory is writable as the locked identity,
-    // even though the handoff chowned the whole Nix store to that identity.
+    // The workload owns the Nix store. It must still be unable to write to the
+    // initializer or its parent directory.
     assert!(
         smoke
             .lines()
@@ -518,10 +487,8 @@ fn official_image_handoff_releases_to_the_locked_identity_and_tools_run() {
     }
 }
 
-/// A handoff step that fails inside the image prevents `exec`: one bounded
-/// failure record, and the workload never runs. Injected by pointing the
-/// Nix-store directory under a regular file so creating it fails, exactly as
-/// the B2 test does, but through the image's own initializer.
+/// Make the initializer fail by placing the Nix directory under a regular file.
+/// Expect one failure record and no workload output.
 #[test]
 #[ignore = "needs a container runtime and the built official image; see the module docs. Run with --ignored"]
 fn official_image_injected_failure_prevents_exec() {

@@ -1,67 +1,45 @@
-//! The two records the initializer writes to its stdout, as a versioned,
-//! single-line, byte-bounded ABI.
+//! Read and write the single line PID 1 sends the host before starting a
+//! workload.
 //!
-//! PID 1's stdout is the container's log stream, which is the only channel the
-//! host reads after launch (Apple `container` gives the host `container logs`,
-//! not a post-release `exec`). The initializer therefore says everything it
-//! has to say on that stream, as one of these records:
+//! The host watches the container log for [`RECORD_PREFIX`]. When the initializer
+//! has dropped its privileges and can receive the release signal, it writes
+//! [`GuestInitRecord::SecurityReady`]. If a step fails, it writes
+//! [`GuestInitRecord::HandoffFailed`] and exits without starting the workload.
 //!
-//! - [`GuestInitRecord::SecurityReady`], emitted exactly once when the handoff
-//!   has completed and the release wait is armed. It is what the host's
-//!   release gate waits for, and it carries the isolation ABI version so an
-//!   old host refuses a new guest (and the reverse) for the right reason
-//!   rather than by timing out. It carries *nothing* derived from the wrapped
-//!   workload argv: the record a correct initializer emits is one fixed line
-//!   per ABI version, so a workload cannot influence it.
-//! - [`GuestInitRecord::HandoffFailed`], emitted instead of `SecurityReady`
-//!   when a step fails, so a failure is a bounded line on the same stream
-//!   rather than a silent timeout. It names the step that failed and a
-//!   bounded, single-line reason. The initializer never `exec`s the workload
-//!   after emitting it.
+//! Readiness has one fixed spelling per protocol version, independent of the
+//! workload’s arguments. The host checks that version before releasing the guest.
+//! Parsing a record alone does not check compatibility.
 //!
-//! Both records are bounded by construction: the reason of a failure is a
-//! [`BoundedMessage`], which is single-line and at most [`MAX_MESSAGE_BYTES`]
-//! bytes however long the underlying error text was, so a rendered record is
-//! always under [`MAX_RECORD_BYTES`]. Parsing is strict: it rejects a second
-//! line, trailing tokens, an unknown tag, or an over-long input, so the host
-//! never mistakes arbitrary workload log output for a record.
+//! ```
+//! use writ_guest_init::record::{GuestInitRecord, ISOLATION_ABI_VERSION, SECURITY_READY_LINE};
+//!
+//! let record = GuestInitRecord::parse(SECURITY_READY_LINE)?;
+//! assert_eq!(record, GuestInitRecord::SecurityReady { abi: ISOLATION_ABI_VERSION });
+//! # Ok::<(), writ_guest_init::record::RecordParseError>(())
+//! ```
 
-/// The token every record begins with. Distinctive enough that the host can
-/// pick a record line out of an interleaved log stream, and unlikely to be
-/// produced by accident.
+/// The first word of each initializer record in the container log.
 pub const RECORD_PREFIX: &str = "writ-agent-vm-guest-init";
 
-/// The isolation ABI version a correct initializer stamps on its
-/// `security-ready` record. Bumped only when the host/guest contract changes;
-/// it is the same notion as the image's [`ISOLATION_ABI_LABEL`] label
-/// (Stage B3), which is held equal to this.
+/// The version the host expects in both the ready record and the image’s
+/// [`ISOLATION_ABI_LABEL`]. Change it when the protocol changes.
 pub const ISOLATION_ABI_VERSION: u32 = parse_abi_version_file(ISOLATION_ABI_VERSION_FILE);
 
-/// The OCI image label whose value is the image's declared
-/// [`ISOLATION_ABI_VERSION`].
-///
-/// Self-asserted, so it is a *compatibility* signal and not an identity: any
-/// image can carry it, and the host pins identity with the image's resolved
-/// manifest digest instead. The host reads this label out of `container
-/// inspect` as one of the facts the `ipv4_only_locked_v1` profile's admission
-/// is conditional on.
+/// The OCI label that declares which isolation protocol an image supports. Any
+/// image can set this label. The host checks the manifest digest separately to
+/// identify the image.
 pub const ISOLATION_ABI_LABEL: &str = trim_one_newline(ISOLATION_ABI_LABEL_FILE);
 
-/// The one place the ABI version is written down: a text file the official
-/// image's Nix build reads for its `org.writ.agent-vm.isolation-abi` label,
-/// and this crate reads at compile time. One source, so the label the image
-/// carries and the number the initializer announces cannot disagree.
+// Nix reads the same file to set the image label, so the version on the image
+// matches the version the initializer prints.
 const ISOLATION_ABI_VERSION_FILE: &str = include_str!("../isolation-abi-version");
 
-/// The one place the label's spelling is written down, read at compile time by
-/// this crate and at evaluation time by the official image's Nix build. One
-/// source, so the label the image stamps and the label the host looks for
-/// cannot disagree; a disagreement would refuse a correct image.
+// Share the label name with the Nix build so the host can find it in `container
+// inspect`.
 const ISOLATION_ABI_LABEL_FILE: &str = include_str!("../isolation-abi-label");
 
-/// Strip the file's single trailing newline at compile time, rejecting
-/// anything that is not one non-empty line of printable ASCII. A malformed
-/// file is a build error, not a runtime surprise.
+/// Require one nonempty line of printable ASCII at compile time and strip its
+/// trailing newline.
 const fn trim_one_newline(text: &str) -> &str {
     let bytes = text.as_bytes();
     assert!(
@@ -79,15 +57,13 @@ const fn trim_one_newline(text: &str) -> &str {
         );
         i += 1;
     }
-    // `split_at` is const; the slice is ASCII by the loop above, so the split
-    // is on a UTF-8 boundary.
+    // Each byte is ASCII, so this split falls on a UTF-8 boundary.
     let (head, _) = text.split_at(len);
     head
 }
 
-/// Parse the version file at compile time: ASCII digits, no leading zero, one
-/// trailing newline, nothing else. A malformed file is a build error, not a
-/// runtime surprise.
+/// Read decimal digits and one trailing newline at compile time. Reject leading
+/// zeroes.
 const fn parse_abi_version_file(text: &str) -> u32 {
     let bytes = text.as_bytes();
     assert!(
@@ -118,46 +94,36 @@ const fn parse_abi_version_file(text: &str) -> u32 {
     value
 }
 
-/// The most bytes a [`BoundedMessage`] keeps. An error reason longer than this
-/// is truncated on construction, on a UTF-8 boundary.
+/// The maximum length of a failure reason in UTF-8 bytes.
 pub const MAX_MESSAGE_BYTES: usize = 400;
 
-/// The most bytes a rendered record may occupy (excluding any trailing
-/// newline). Every record [`GuestInitRecord::render`] produces is under this,
-/// and [`GuestInitRecord::parse`] refuses a longer input unread.
+/// Maximum size of either record in bytes, excluding the line terminator.
 pub const MAX_RECORD_BYTES: usize = 512;
 
-/// A single-line message of bounded length.
-///
-/// Constructed one of two ways. [`BoundedMessage::new`] is lossy: it accepts
-/// any string (an OS error's text, say), replaces every control byte with a
-/// space so the result is one line, and truncates to [`MAX_MESSAGE_BYTES`] on
-/// a UTF-8 boundary. [`BoundedMessage::parse`] is strict: it accepts only a
-/// string that is already a valid bounded message, which is what a rendered
-/// record's reason field always is, and errors otherwise. So the emitter can
-/// never produce an unbounded record, and the host can never be handed one.
+/// The reason a handoff failed. Use [`BoundedMessage::new`] to fit a diagnostic
+/// onto one log line. Use [`BoundedMessage::parse`] to check text received from
+/// the guest without changing it.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub struct BoundedMessage(String);
 
-/// Why a string is not already a valid [`BoundedMessage`].
+/// Why a received failure message was rejected.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum BoundedMessageError {
     #[error("message is {len} bytes, over the {MAX_MESSAGE_BYTES}-byte bound")]
     TooLong { len: usize },
+    /// `position` counts characters from zero.
     #[error("message contains a control byte at position {position}")]
     ControlByte { position: usize },
 }
 
 impl BoundedMessage {
-    /// Coerce any string into a bounded, single-line message: control bytes
-    /// become spaces, and the result is truncated to [`MAX_MESSAGE_BYTES`] on
-    /// a character boundary.
+    /// Replace control characters with spaces and keep as many whole characters
+    /// as fit in [`MAX_MESSAGE_BYTES`] bytes.
     pub fn new(text: &str) -> Self {
         let sanitized: String = text
             .chars()
             .map(|c| if c.is_control() { ' ' } else { c })
             .collect();
-        // Truncate to the largest character boundary at or under the bound.
         let mut end = 0;
         for (index, c) in sanitized.char_indices() {
             let next = index + c.len_utf8();
@@ -169,8 +135,8 @@ impl BoundedMessage {
         Self(sanitized[..end].to_string())
     }
 
-    /// Accept a string iff it is already a valid bounded message: at most
-    /// [`MAX_MESSAGE_BYTES`] bytes and free of control bytes.
+    /// Reject text that exceeds [`MAX_MESSAGE_BYTES`] bytes or contains a control
+    /// character.
     pub fn parse(text: &str) -> Result<Self, BoundedMessageError> {
         if text.len() > MAX_MESSAGE_BYTES {
             return Err(BoundedMessageError::TooLong { len: text.len() });
@@ -181,6 +147,7 @@ impl BoundedMessage {
         Ok(Self(text.to_string()))
     }
 
+    /// The exact message to include after `reason=`.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -189,13 +156,15 @@ impl BoundedMessage {
 /// A record the initializer writes to stdout.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum GuestInitRecord {
-    /// The handoff completed and the release wait is armed. Carries the ABI
-    /// version the initializer implements.
+    /// PID 1 has given up its privileges and is ready for release. `abi`
+    /// identifies the isolation protocol it implements.
     SecurityReady { abi: u32 },
-    /// A handoff step failed; the workload was not started. Names the index of
-    /// the failing step in the handoff plan and a bounded reason.
+    /// Setup failed. The initializer will exit without starting the workload.
     HandoffFailed {
+        /// Zero-based step in the plan. A failure to block the release signal
+        /// before the first step also reports zero.
         step_index: usize,
+        /// A diagnostic suitable for a single log line.
         message: BoundedMessage,
     },
 }
@@ -252,9 +221,10 @@ impl GuestInitRecord {
         }
     }
 
-    /// Parse one line into a record, rejecting anything that is not exactly a
-    /// rendered record: a second line, an over-long input, a foreign prefix,
-    /// an unknown tag, a malformed field, or trailing tokens.
+    /// Parse one record without its trailing newline. Reject unknown tags,
+    /// missing or malformed fields and lines longer than [`MAX_RECORD_BYTES`]. A
+    /// ready record ends after the version. In a failure record, everything after
+    /// `reason=` belongs to the diagnostic, including spaces.
     pub fn parse(line: &str) -> Result<Self, RecordParseError> {
         if line.contains('\n') {
             return Err(RecordParseError::ContainsNewline);
@@ -326,9 +296,7 @@ impl GuestInitRecord {
     }
 }
 
-/// The one line a correct initializer emits when it is ready for release,
-/// spelled out so a reader can see it without running anything. Held equal to
-/// [`GuestInitRecord::SecurityReady`] with the current ABI version by a test.
+/// The ready line for [`ISOLATION_ABI_VERSION`], without a trailing newline.
 pub const SECURITY_READY_LINE: &str = "writ-agent-vm-guest-init security-ready abi=1";
 
 #[cfg(test)]
@@ -336,8 +304,7 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    /// The spelled-out ready line is exactly what the record renders, so the
-    /// ABI has one definition a reviewer can read.
+    /// Check the initializer’s output against the literal line the host expects.
     #[test]
     fn the_ready_line_is_the_spelled_out_constant() {
         let record = GuestInitRecord::SecurityReady {
@@ -350,17 +317,15 @@ mod tests {
 
     #[test]
     fn the_version_file_is_the_canonical_spelling_of_the_constant() {
-        // The Nix image build trims this file and stamps it into the label, so
-        // the file must be exactly the decimal the constant parses to, plus a
-        // newline: any other bytes would make the label and the record differ.
+        // The image builder trims the final newline and uses the rest as the
+        // label value. Check the exact decimal spelling.
         assert_eq!(
             ISOLATION_ABI_VERSION_FILE,
             format!("{ISOLATION_ABI_VERSION}\n")
         );
     }
 
-    /// Render, asserting the byte bound the ABI promises, so a change that
-    /// blows the bound fails here rather than at the host's bounded read.
+    /// Render a record and check that it fits within the host’s read limit.
     fn render_bounded(record: &GuestInitRecord) -> String {
         let line = record.render();
         assert!(
@@ -373,8 +338,7 @@ mod tests {
     }
 
     fn arb_message() -> impl Strategy<Value = BoundedMessage> {
-        // Any string at all, including control bytes and text far over the
-        // bound: `new` must tame all of it.
+        // Include control characters and messages much longer than the limit.
         prop_oneof![
             any::<String>(),
             "[\\x00-\\x7f]{0,600}",
@@ -398,19 +362,18 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(2000))]
 
-        /// `new` bounds and flattens *any* input: at most the byte bound, on a
-        /// character boundary (still valid UTF-8), and free of control bytes.
+        /// `new` always produces valid UTF-8 within the byte limit and without
+        /// control characters.
         #[test]
         fn new_bounds_and_flattens_any_input(raw in any::<String>()) {
             let message = BoundedMessage::new(&raw);
             prop_assert!(message.as_str().len() <= MAX_MESSAGE_BYTES);
             prop_assert!(message.as_str().chars().all(|c| !c.is_control()));
-            // A bounded message is always re-acceptable by the strict parser.
+            // The host must accept any message the initializer can send.
             prop_assert_eq!(BoundedMessage::parse(message.as_str()), Ok(message));
         }
 
-        /// A message already within bounds and single-line is preserved by
-        /// `new` unchanged: the coercion only touches what it must.
+        /// `new` preserves messages the parser already accepts.
         #[test]
         fn new_preserves_an_already_valid_message(
             text in "[ -~]{0,400}",
@@ -419,17 +382,15 @@ mod tests {
             prop_assert_eq!(message.as_str(), &text);
         }
 
-        /// Render then parse is the identity for every record.
+        /// Parsing a rendered record should recover the same value.
         #[test]
         fn render_then_parse_is_identity(record in arb_record()) {
             let line = render_bounded(&record);
             prop_assert_eq!(GuestInitRecord::parse(&line), Ok(record));
         }
 
-        /// The ready record carries nothing from the wrapped workload argv: a
-        /// correct initializer emits one fixed line per ABI version, whatever
-        /// it was asked to run. Modelled by asserting the rendered ready line
-        /// is independent of an arbitrary argv.
+        /// For a given protocol version the ready line must be identical for
+        /// every workload command.
         #[test]
         fn the_ready_record_is_independent_of_the_wrapped_argv(
             _argv in proptest::collection::vec(any::<String>(), 0..8),
@@ -438,19 +399,17 @@ mod tests {
             prop_assert_eq!(record.render(), SECURITY_READY_LINE);
         }
 
-        /// Arbitrary text almost never parses as a record, and when it does it
-        /// round-trips: parsing is total and never panics.
+        /// Parsing arbitrary text must never panic. Every accepted record should
+        /// survive rendering and parsing again.
         #[test]
         fn arbitrary_text_never_panics_and_round_trips_when_it_parses(line in ".*") {
             if let Ok(record) = GuestInitRecord::parse(&line) {
-                // A parsed record re-renders to something that parses back
-                // equal; the only freedom parse has over render is absent.
                 prop_assert_eq!(GuestInitRecord::parse(&record.render()), Ok(record));
             }
         }
     }
 
-    /// Each way a line can fail to be a record, named.
+    /// Check which error the parser reports for each malformed line.
     #[test]
     fn every_rejection_is_specific() {
         use RecordParseError::*;
@@ -508,8 +467,7 @@ mod tests {
         }
     }
 
-    /// A failure reason with spaces and `=` survives the round trip: the
-    /// reason is the whole remainder of the line, not a single token.
+    /// Spaces and `=` in a failure reason belong to the message.
     #[test]
     fn a_failure_reason_may_contain_spaces_and_equals() {
         let record = GuestInitRecord::HandoffFailed {
@@ -522,7 +480,7 @@ mod tests {
         assert_eq!(GuestInitRecord::parse(&line), Ok(record));
     }
 
-    /// An over-long line is rejected unread rather than parsed.
+    /// Check the size limit before parsing the fields.
     #[test]
     fn an_over_long_line_is_rejected() {
         let line = format!(
