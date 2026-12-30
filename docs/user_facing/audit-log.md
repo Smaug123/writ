@@ -236,7 +236,13 @@ ORDER BY opened_at DESC;
 
 ## Schema versioning
 
-Run `PRAGMA user_version` to see the database's schema version.
+The `schema_version` table has one row for each migration applied. To see
+the database's schema version, run:
+
+```sql
+SELECT MAX(version) FROM schema_version;
+```
+
 The daemon updates the schema and version together in one transaction
 per migration. After an interruption it resumes at the last committed
 version. If a newer daemon has already upgraded the database beyond

@@ -1,20 +1,25 @@
 //! Publish a staged Git push in two steps.
 //!
-//! [`prepare_fast_forward_plan`] uploads the objects for the proposed commits.
-//! The branch still points to its previous commit unless another writer moved it.
-//! The broker can now record that the next step might update the branch.
+//! [`prepare_promotion`] uploads the objects for the proposed commits. This
+//! doesn't change the branch. The broker can now record that the next step
+//! might do so.
 //!
-//! [`commit_prepared_promotion`] checks the branch again and sends an update only
-//! if needed. An error during that update can leave the outcome unknown. See
-//! [`CommitError`] before deciding whether to retry.
+//! [`commit_prepared_promotion`] checks the branch again, then updates or
+//! creates it if needed. An error during that request can leave the outcome
+//! unknown. See [`CommitError`] before deciding whether to retry.
+//!
+//! The audit log and the design documents call that request "the PATCH", even
+//! though creating a branch uses `POST`.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::core::RepoRef;
 use crate::git_push_trailers::TrailerSource;
-use crate::git_push_walker::{FastForwardPlan, GitObjectSource, ReplayError, replay_commits};
-use crate::github_git_db::{GitDataClient, GitDataError};
+use crate::git_push_walker::{
+    BranchCreationPlan, FastForwardPlan, GitObjectSource, ReplayError, ShaMap, replay_commits,
+};
+use crate::github_git_db::{BranchState, GitDataClient, GitDataError};
 use crate::signing::WritSigningKey;
 use crate::vm_git::{GitBranchName, GitObjectId};
 use crate::vm_git_bundle::{GitCloneBaseUrl, GitCredentialBoundary};
@@ -137,10 +142,13 @@ pub enum ExecuteOutcome {
     Noop { tip: GitObjectId },
     /// GitHub advanced the branch to the final commit recreated by the App.
     Advanced { new_app_tip: GitObjectId },
+    /// The branch did not exist, and now points at `new_app_tip`.
+    Created { new_app_tip: GitObjectId },
 }
 
-/// What remains after [`prepare_fast_forward_plan`]. Only [`Self::RefUpdate`]
-/// requires a branch update. Both variants need a final check against GitHub.
+/// What remains after [`prepare_promotion`]. [`Self::RefUpdate`] updates the
+/// branch and [`Self::RefCreate`] creates it. [`Self::Noop`] changes nothing.
+/// All three need a final check against GitHub.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PreparedPromotion {
     /// Check that GitHub still reports `tip` before recording approval.
@@ -151,16 +159,19 @@ pub enum PreparedPromotion {
         new_app_tip: GitObjectId,
         expected_remote_head: GitObjectId,
     },
+    /// Create the branch at `new_app_tip`. All of its objects are already on
+    /// GitHub.
+    RefCreate { new_app_tip: GitObjectId },
 }
 
-/// GitHub did not confirm the attempted branch update. The caller must account
-/// for the possibility that the branch moved.
+/// GitHub did not confirm the attempt to update or create the branch. The
+/// caller must account for the possibility that it succeeded.
 #[derive(Debug, thiserror::Error)]
 #[error("ref update against GitHub failed: {0}")]
 pub struct UpdateRefError(#[source] pub GitDataError);
 
 /// Failure during publication. A final lookup or comparison failure happens
-/// before a branch update is attempted. Only [`Self::UpdateRef`] leaves the
+/// before we try to change the branch. Only [`Self::UpdateRef`] leaves the
 /// result uncertain.
 #[derive(Debug, thiserror::Error)]
 pub enum CommitError {
@@ -168,15 +179,16 @@ pub enum CommitError {
     /// update was issued.
     #[error("final branch head lookup before publish failed: {0}")]
     FinalLeaseLookup(GitDataError),
-    /// The branch changed since the push was staged. This attempt did not send an
-    /// update.
+    /// The branch changed since the push was staged, or someone created the
+    /// branch that the push was going to create. This attempt did not change
+    /// it.
     #[error(
-        "branch head on GitHub is {actual}, but the staged push was authorised against \
-         expected_remote_head {expected} — branch moved after prepare; publish refused"
+        "branch on GitHub is {actual}, but the staged push was authorised against it being \
+         {expected} — branch moved after prepare; publish refused"
     )]
     FinalLeaseMoved {
-        expected: GitObjectId,
-        actual: GitObjectId,
+        expected: BranchState,
+        actual: BranchState,
     },
     /// The PATCH was issued and did not confirm. See [`UpdateRefError`].
     #[error(transparent)]
@@ -193,15 +205,16 @@ pub enum ExecuteError {
     /// retried once the GitHub-side cause is resolved.
     #[error("branch head lookup against GitHub failed: {0}")]
     LeaseLookup(GitDataError),
-    /// The branch differs from the tip in the receipt. Check the new history
-    /// before trying again. No objects were uploaded.
+    /// The branch isn't in the state that the receipt expects. It has moved, or
+    /// it already exists when the push was meant to create it. Check the new
+    /// history before trying again. No objects were uploaded.
     #[error(
-        "branch head on GitHub is {actual}, but the staged push was authorised against \
-         expected_remote_head {expected} — branch moved between staging and promotion"
+        "branch on GitHub is {actual}, but the staged push was authorised against it being \
+         {expected} — branch moved between staging and promotion"
     )]
     ExpectedHeadMoved {
-        expected: GitObjectId,
-        actual: GitObjectId,
+        expected: BranchState,
+        actual: BranchState,
     },
     /// One of the per-commit walker steps failed (object source
     /// missing the requested SHA, GitHub Git Data create-blob/tree/
@@ -222,133 +235,169 @@ pub enum ExecuteError {
     /// The branch moved during the upload. The uploaded objects remain on GitHub
     /// without a branch update from this attempt.
     #[error(
-        "branch head on GitHub moved during replay: now {actual}, expected {expected} — \
+        "branch on GitHub moved during replay: now {actual}, expected {expected} — \
          walker uploaded {uploaded_tip} but the ref was not advanced"
     )]
     ExpectedHeadMovedAfterReplay {
-        expected: GitObjectId,
-        actual: GitObjectId,
+        expected: BranchState,
+        actual: BranchState,
         uploaded_tip: GitObjectId,
     },
 }
 
-/// Prepare the commits in `plan` without changing the branch. For a replay, check
-/// the remote tip against `expected_remote_head` both before and after the
-/// upload. Include the supplied trailers and sign each new commit if
-/// `signing_key` is present.
+/// An approved push: what to do to the branch, and the commits to upload first.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PromotionPlan {
+    /// Update an existing branch, which must be at `expected_remote_head`.
+    FastForward {
+        expected_remote_head: GitObjectId,
+        plan: FastForwardPlan,
+    },
+    /// Create the branch, which must not exist yet.
+    CreateBranch(BranchCreationPlan),
+}
+
+/// Upload the commits in `plan` without changing the branch. Include the
+/// supplied trailers and sign each new commit if `signing_key` is present. If
+/// there are no commits to upload, this makes no requests.
 ///
-/// If the staged and expected tips match, this step makes no requests.
-/// [`commit_prepared_promotion`] still checks the remote branch.
-// The caller already holds the repository, its expected tip, object source and
-// replay settings separately.
-#[allow(clippy::too_many_arguments)]
-pub async fn prepare_fast_forward_plan<S: GitObjectSource>(
+/// Every error from this function means that the branch is untouched, so the
+/// caller can safely retry.
+///
+/// ## Checking the branch
+///
+/// The operator approved a change to a branch in a particular state: at a
+/// certain commit, or not existing yet. We check that the branch is still in
+/// that state three times:
+///
+/// 1. Before uploading anything, so that a stale push fails quickly. This
+///    returns [`ExecuteError::ExpectedHeadMoved`].
+/// 2. After the upload, which can take a while. This returns
+///    [`ExecuteError::ExpectedHeadMovedAfterReplay`].
+/// 3. In [`commit_prepared_promotion`], immediately before changing the branch.
+///    This returns [`CommitError::FinalLeaseMoved`].
+///
+/// The first two are skipped if there is nothing to upload.
+///
+/// We need the third check because GitHub's update only requires the new commit
+/// to descend from the current tip. Suppose someone rewinds the branch to an
+/// older commit. GitHub would accept our update, even though the operator
+/// approved a change from a different starting point. A rewind in the moment
+/// between our last check and the update still goes unnoticed, because GitHub's
+/// API has no way to prevent it.
+///
+/// Creating a branch doesn't have this problem, because GitHub rejects the
+/// request if the branch exists.
+pub async fn prepare_promotion<S: GitObjectSource>(
     client: &GitDataClient,
     repo: &RepoRef,
     branch: &GitBranchName,
-    expected_remote_head: &GitObjectId,
     source: &S,
-    plan: FastForwardPlan,
+    plan: PromotionPlan,
     trailers: &[TrailerSource],
     signing_key: Option<&WritSigningKey>,
 ) -> Result<PreparedPromotion, ExecuteError> {
+    let replay = async |lease: BranchState, commits: Vec<GitObjectId>, seed: ShaMap| {
+        let actual = client
+            .branch_state(repo, branch)
+            .await
+            .map_err(ExecuteError::LeaseLookup)?;
+        if actual != lease {
+            return Err(ExecuteError::ExpectedHeadMoved {
+                expected: lease,
+                actual,
+            });
+        }
+        let (new_app_tip, _final_map) =
+            replay_commits(client, repo, source, &commits, seed, trailers, signing_key).await?;
+        let actual = client.branch_state(repo, branch).await.map_err(|source| {
+            ExecuteError::LeaseRecheckFailed {
+                uploaded_tip: new_app_tip.clone(),
+                source,
+            }
+        })?;
+        if actual != lease {
+            return Err(ExecuteError::ExpectedHeadMovedAfterReplay {
+                expected: lease,
+                actual,
+                uploaded_tip: new_app_tip,
+            });
+        }
+        Ok(new_app_tip)
+    };
+
     match plan {
-        FastForwardPlan::AlreadyAtExpected { tip } => Ok(PreparedPromotion::Noop { tip }),
-        FastForwardPlan::Replay { commits, seed } => {
-            // A fast-forward check alone would allow a push after someone rewound
-            // the branch to an older ancestor. Compare against the exact commit
-            // in the receipt.
-            let actual_head = client
-                .get_branch_head(repo, branch)
-                .await
-                .map_err(ExecuteError::LeaseLookup)?;
-            if &actual_head != expected_remote_head {
-                return Err(ExecuteError::ExpectedHeadMoved {
-                    expected: expected_remote_head.clone(),
-                    actual: actual_head,
-                });
-            }
-            let (new_app_tip, _final_map) =
-                replay_commits(client, repo, source, &commits, seed, trailers, signing_key).await?;
-            let actual_head_after =
-                client
-                    .get_branch_head(repo, branch)
-                    .await
-                    .map_err(|source| ExecuteError::LeaseRecheckFailed {
-                        uploaded_tip: new_app_tip.clone(),
-                        source,
-                    })?;
-            if &actual_head_after != expected_remote_head {
-                return Err(ExecuteError::ExpectedHeadMovedAfterReplay {
-                    expected: expected_remote_head.clone(),
-                    actual: actual_head_after,
-                    uploaded_tip: new_app_tip,
-                });
-            }
-            Ok(PreparedPromotion::RefUpdate {
-                new_app_tip,
-                expected_remote_head: expected_remote_head.clone(),
+        PromotionPlan::FastForward {
+            expected_remote_head: _,
+            plan: FastForwardPlan::AlreadyAtExpected { tip },
+        } => Ok(PreparedPromotion::Noop { tip }),
+        PromotionPlan::FastForward {
+            expected_remote_head,
+            plan: FastForwardPlan::Replay { commits, seed },
+        } => Ok(PreparedPromotion::RefUpdate {
+            new_app_tip: replay(BranchState::At(expected_remote_head.clone()), commits, seed)
+                .await?,
+            expected_remote_head,
+        }),
+        PromotionPlan::CreateBranch(BranchCreationPlan::AlreadyPublished { tip }) => {
+            Ok(PreparedPromotion::RefCreate { new_app_tip: tip })
+        }
+        PromotionPlan::CreateBranch(BranchCreationPlan::Replay { commits, seed }) => {
+            Ok(PreparedPromotion::RefCreate {
+                new_app_tip: replay(BranchState::Absent, commits, seed).await?,
             })
         }
     }
 }
 
-/// Check the branch against the expected tip and publish any prepared update. For
-/// an unchanged tip, confirm it with GitHub and return [`ExecuteOutcome::Noop`].
+/// Check the branch one last time, then update or create it. If the branch
+/// already points to the staged commit, confirm that with GitHub and return
+/// [`ExecuteOutcome::Noop`].
 ///
-/// GitHub checks for a fast-forward but the lookup and update are separate
-/// requests. A concurrent rewind to an older ancestor between them can still
-/// allow an update based on stale history. If the update itself fails, treat
-/// [`CommitError::UpdateRef`] as an unknown outcome.
+/// If the update or creation itself fails, treat [`CommitError::UpdateRef`] as
+/// an unknown outcome. Any other error means that this attempt didn't change
+/// the branch. See [`prepare_promotion`] for what the check can miss.
 pub async fn commit_prepared_promotion(
     client: &GitDataClient,
     repo: &RepoRef,
     branch: &GitBranchName,
     prepared: PreparedPromotion,
 ) -> Result<ExecuteOutcome, CommitError> {
-    match prepared {
-        PreparedPromotion::Noop { tip } => {
-            // A noop issues no ref update, but recording it as approved
-            // is still a *claim* that the branch is at `tip` (== the
-            // `expected_remote_head` the receipt was staged against —
-            // the planner guarantees that equality for the
-            // `AlreadyAtExpected` arm). Verify the lease before the
-            // caller writes that claim: if a rival moved the branch
-            // after staging, refuse rather than record a branch state
-            // that never held. Provably no-mutation — the same
-            // pre-PATCH refusal shape the RefUpdate arm gives, so the
-            // caller resolves it identically (retryable, no quarantine).
-            let actual = client
-                .get_branch_head(repo, branch)
-                .await
-                .map_err(CommitError::FinalLeaseLookup)?;
-            if actual != tip {
-                return Err(CommitError::FinalLeaseMoved {
-                    expected: tip,
-                    actual,
-                });
-            }
-            Ok(ExecuteOutcome::Noop { tip })
-        }
+    let lease = match &prepared {
+        // Nothing will change, but the audit log will say that the branch was
+        // at `tip`, so check that it is.
+        PreparedPromotion::Noop { tip } => BranchState::At(tip.clone()),
         PreparedPromotion::RefUpdate {
-            new_app_tip,
             expected_remote_head,
-        } => {
-            let actual = client
-                .get_branch_head(repo, branch)
-                .await
-                .map_err(CommitError::FinalLeaseLookup)?;
-            if actual != expected_remote_head {
-                return Err(CommitError::FinalLeaseMoved {
-                    expected: expected_remote_head,
-                    actual,
-                });
-            }
+            ..
+        } => BranchState::At(expected_remote_head.clone()),
+        PreparedPromotion::RefCreate { .. } => BranchState::Absent,
+    };
+    let actual = client
+        .branch_state(repo, branch)
+        .await
+        .map_err(CommitError::FinalLeaseLookup)?;
+    if actual != lease {
+        return Err(CommitError::FinalLeaseMoved {
+            expected: lease,
+            actual,
+        });
+    }
+    match prepared {
+        PreparedPromotion::Noop { tip } => Ok(ExecuteOutcome::Noop { tip }),
+        PreparedPromotion::RefUpdate { new_app_tip, .. } => {
             client
                 .update_ref(repo, branch, &new_app_tip)
                 .await
                 .map_err(UpdateRefError)?;
             Ok(ExecuteOutcome::Advanced { new_app_tip })
+        }
+        PreparedPromotion::RefCreate { new_app_tip } => {
+            client
+                .create_ref(repo, branch, &new_app_tip)
+                .await
+                .map_err(UpdateRefError)?;
+            Ok(ExecuteOutcome::Created { new_app_tip })
         }
     }
 }
@@ -398,13 +447,15 @@ mod tests {
         trailers: &[TrailerSource],
         signing_key: Option<&WritSigningKey>,
     ) -> Result<ExecuteOutcome, PromoteError> {
-        let prepared = prepare_fast_forward_plan(
+        let prepared = prepare_promotion(
             client,
             repo,
             branch,
-            expected_remote_head,
             source,
-            plan,
+            PromotionPlan::FastForward {
+                expected_remote_head: expected_remote_head.clone(),
+                plan,
+            },
             trailers,
             signing_key,
         )
@@ -631,8 +682,8 @@ mod tests {
                 expected: e,
                 actual,
             } => {
-                assert_eq!(e, expected);
-                assert_eq!(actual, rewound);
+                assert_eq!(e, BranchState::At(expected));
+                assert_eq!(actual, BranchState::At(rewound));
             }
             other => panic!("expected FinalLeaseMoved, got {other:?}"),
         }
@@ -708,8 +759,8 @@ mod tests {
 
         match err {
             CommitError::FinalLeaseMoved { expected, actual } => {
-                assert_eq!(expected, tip);
-                assert_eq!(actual, moved);
+                assert_eq!(expected, BranchState::At(tip));
+                assert_eq!(actual, BranchState::At(moved));
             }
             other => panic!("expected FinalLeaseMoved, got {other:?}"),
         }
@@ -927,8 +978,8 @@ mod tests {
                 expected: e,
                 actual: a,
             }) => {
-                assert_eq!(e, expected);
-                assert_eq!(a, actual);
+                assert_eq!(e, BranchState::At(expected));
+                assert_eq!(a, BranchState::At(actual));
             }
             other => panic!("expected ExpectedHeadMoved, got {other:?}"),
         }
@@ -1085,8 +1136,8 @@ mod tests {
                 actual: a,
                 uploaded_tip,
             }) => {
-                assert_eq!(e, expected);
-                assert_eq!(a, moved);
+                assert_eq!(e, BranchState::At(expected));
+                assert_eq!(a, BranchState::At(moved));
                 assert_eq!(uploaded_tip, c1_app);
             }
             other => panic!("expected ExpectedHeadMovedAfterReplay, got {other:?}"),

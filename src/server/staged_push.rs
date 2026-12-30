@@ -532,15 +532,6 @@ async fn check_approvable_push<S: SecretStore + Send + Sync + 'static>(
         });
     }
 
-    if audit_entry.expected_remote_head.is_none() {
-        return Err(ServerMessage::Error {
-            message: format!(
-                "staged push {request_id} is a branch-creation push \
-                 (no expected_remote_head); approve does not yet support branch creation"
-            ),
-        });
-    }
-
     let session_id = audit_entry.session_id;
     let session_lookup = {
         let audit = Arc::clone(&state.audit);
@@ -744,14 +735,13 @@ async fn execute_started_attempt<S: SecretStore + Send + Sync + 'static>(
     let receipt = entry.receipt();
     let repo = receipt.repo().clone();
     let branch = receipt.branch().clone();
-    // `check_approvable_push` proved the carrier agrees with the audit
-    // row (`carrier_audit_divergence`) and then refused the audit row's
-    // branch-creation case (`expected_remote_head.is_none()`), so the
-    // carrier's `expected_remote_head` is necessarily `Some` here.
-    let expected_remote_head = receipt
-        .expected_remote_head()
-        .cloned()
-        .expect("expected_remote_head presence was checked by check_approvable_push");
+    // A receipt without a remote commit is for a push that creates a branch, so
+    // the branch must not exist. `check_approvable_push` has already checked
+    // that the receipt agrees with the audit log.
+    let lease = match receipt.expected_remote_head() {
+        Some(head) => BranchState::At(head.clone()),
+        None => BranchState::Absent,
+    };
     let bundle_tip = receipt.new_head().clone();
     let (_, bundle_bytes) = entry.into_parts();
 
@@ -767,7 +757,7 @@ async fn execute_started_attempt<S: SecretStore + Send + Sync + 'static>(
         &token,
         &repo,
         &branch,
-        &expected_remote_head,
+        &lease,
         &bundle_tip,
         &bundle_bytes,
         signing_key,
@@ -875,7 +865,7 @@ async fn execute_started_attempt<S: SecretStore + Send + Sync + 'static>(
                 message: truncate_for_wire(
                     format!(
                         "approve pipeline refused to publish: the branch could not be \
-                         re-verified at expected_remote_head immediately before update_ref; \
+                         re-verified as approved immediately before the ref update; \
                          staged push {request_id} remains retryable: {err}"
                     ),
                     MAX_WIRE_ERROR_BYTES,
@@ -889,7 +879,7 @@ async fn execute_started_attempt<S: SecretStore + Send + Sync + 'static>(
             return Err(ServerMessage::Error {
                 message: truncate_for_wire(
                     format!(
-                        "approve pipeline issued update_ref against GitHub but the response \
+                        "approve pipeline issued a ref update against GitHub but the response \
                          could not be confirmed; staged push {request_id} is quarantined and \
                          must be reconciled manually: {err}"
                     ),
@@ -948,7 +938,7 @@ async fn execute_started_attempt<S: SecretStore + Send + Sync + 'static>(
             resolve_post_patch_failure(state, attempt_id, request_id, &detail).await;
             return Err(ServerMessage::Error {
                 message: format!(
-                    "branch was advanced on GitHub (new_app_tip = {new_app_tip}) but the audit \
+                    "branch was published on GitHub (new_app_tip = {new_app_tip}) but the audit \
                      resolution row could not be committed: {err}"
                 ),
             });

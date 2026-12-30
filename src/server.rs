@@ -31,7 +31,7 @@ use crate::git_push_approve::{RunApproveError, prepare_approve};
 use crate::git_push_promote::{CommitError, PromoteRuntimeConfig};
 use crate::git_push_staging::{GitPushStagingStore, StagedEntry, StagingError};
 use crate::github::GitHubMinter;
-use crate::github_git_db::GitDataHttp;
+use crate::github_git_db::{BranchState, GitDataHttp};
 use crate::notes_repo::NotesRepo;
 use crate::openai_chatgpt_auth::ChatgptOauthAuthority;
 use crate::policy::{self, Decision, PolicyConfig};
