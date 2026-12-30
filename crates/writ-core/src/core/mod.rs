@@ -7,6 +7,7 @@ mod agent_vm;
 mod capability_set;
 mod decision;
 mod grant;
+mod model;
 mod network_health;
 mod notes_ref;
 mod pf_counters;
@@ -31,6 +32,7 @@ pub use decision::{
     MetadataAccess, PolicyDecision, TtlError, TtlSeconds,
 };
 pub use grant::CredentialGrant;
+pub use model::{MAX_MODEL_ID_BYTES, ModelId, ModelIdError, ModelVendor};
 pub use network_health::NetworkHealth;
 pub use notes_ref::{NotesRef, NotesRefError};
 pub use pf_counters::{

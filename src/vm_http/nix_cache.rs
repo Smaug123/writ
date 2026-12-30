@@ -331,6 +331,7 @@ fn record_nix_cache_request_and_outcome<S: SecretStore>(
                 target: &request.target,
                 route: nix_cache_audit_route(request, route),
                 decision: &decision,
+                model: None,
             },
             &NixCacheOutcomeRecord {
                 request_id,

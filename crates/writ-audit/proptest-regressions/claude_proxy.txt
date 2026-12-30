@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 2cf8b2ebb713a30adc7637bc2d568cab4a563707d7603c0c8c2ddf1d7e1b8281 # shrinks to calls = [(Call { vendor: Anthropic, asks_for_output: true, model: 0, at: 1, outcome: Some(Outcome { took: 0, upstream_status: 200, http_status: 200, error: Some("transfer failed") }) }, true)], until = 1

@@ -24,7 +24,7 @@ use crate::audit::{
     AUDIT_WRITE_FAILURE_TARGET, AuditLog, EffectAuditTable, ProxyAuditDecision, ProxyOutcomeRecord,
     ProxyRequestRecord, RecordedRequest,
 };
-use crate::core::{RequestId, SessionId, UnixMillis};
+use crate::core::{ModelId, RequestId, SessionId, UnixMillis};
 use crate::openai_chatgpt_auth::ChatgptUpstreamHeaders;
 use crate::secret::SecretStore;
 use crate::server::BrokerState;
@@ -153,6 +153,34 @@ pub(super) fn forward_allowlisted<B: ProxyBackend>(
         forwarded.push(ProxyForwardHeader { name, value });
     }
     Ok(forwarded)
+}
+
+/// Find the model named in a request body.
+///
+/// Reject the request if it contains `model` twice. JSON parsers disagree about
+/// which one to use, so we might record a different model from the one that the
+/// vendor uses.
+fn requested_model(body: &[u8]) -> Result<ModelId, &'static str> {
+    #[derive(serde::Deserialize)]
+    struct NamesModel {
+        model: ModelId,
+    }
+    /// On its own, `NamesModel` would also accept the array `["a"]`.
+    struct Object;
+    impl<'de> serde::de::Visitor<'de> for Object {
+        type Value = NamesModel;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<NamesModel, A::Error> {
+            serde::Deserialize::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+
+    let mut json = serde_json::Deserializer::from_slice(body);
+    serde::Deserializer::deserialize_map(&mut json, Object)
+        .and_then(|NamesModel { model }| json.end().map(|()| model))
+        .map_err(|_| "request body must be a JSON object naming exactly one valid model")
 }
 
 /// Stream only when the request is a JSON object with `"stream": true` at the top
@@ -319,6 +347,9 @@ pub(super) trait ProxyBackend: ProxyAudit + Sized {
 
     /// Should the broker refuse this route before contacting the provider?
     fn route_is_unsupported(route: Self::Route) -> bool;
+
+    /// Do requests on this route use a model? If so, the body must name one.
+    fn route_names_model(route: Self::Route) -> bool;
 
     /// Which HTTP method to use when forwarding a supported request.
     fn route_method(route: Self::Route) -> reqwest::Method;
@@ -855,6 +886,8 @@ pub(super) struct ProxyEffect<'a, B: ProxyBackend, S: SecretStore + Send + Sync 
     route: B::Route,
     /// The decision corresponding to `plan` for the request row.
     decision: ProxyAuditDecision,
+    /// The model that the request asked for, if the route uses one.
+    model: Option<ModelId>,
     plan: ProxyPlan,
 }
 
@@ -923,8 +956,8 @@ where
     B: ProxyBackend,
     S: SecretStore + Send + Sync + 'static,
 {
-    /// Decide whether to forward a request by checking the route, method and
-    /// headers.
+    /// Decide whether to forward a request by checking the route, method,
+    /// headers and model name.
     ///
     /// # Panics
     ///
@@ -937,6 +970,7 @@ where
     ) -> Self {
         let route = B::classify_proxy_target(&request.target)
             .expect("caller only routes classified proxy targets");
+        let mut model = None;
         let (decision, plan) = if B::route_is_unsupported(route) {
             (
                 deny_decision(B::UNSUPPORTED_ROUTE_REASON),
@@ -957,7 +991,14 @@ where
                 },
             )
         } else {
-            match B::forward_headers(&request.headers, &service.config) {
+            let checked =
+                B::forward_headers(&request.headers, &service.config).and_then(|headers| {
+                    if B::route_names_model(route) {
+                        model = Some(requested_model(&body)?);
+                    }
+                    Ok(headers)
+                });
+            match checked {
                 Ok(headers) => (ProxyAuditDecision::Allow, ProxyPlan::Fetch { headers }),
                 Err(reason) => (
                     deny_decision(reason),
@@ -977,6 +1018,7 @@ where
             received_at: UnixMillis::now(),
             route,
             decision,
+            model,
             plan,
         }
     }
@@ -1005,6 +1047,7 @@ where
             target: &self.request.target,
             route: self.route,
             decision: &self.decision,
+            model: self.model.as_ref(),
         }
     }
 
@@ -1091,6 +1134,7 @@ where
                 target: &request.target,
                 route,
                 decision: &decision,
+                model: None,
             },
             &ProxyOutcomeRecord {
                 request_id,
@@ -1148,6 +1192,37 @@ mod shared_helper_tests {
             (header_name(), "[ -~]{0,12}").prop_map(|(name, value)| VmHttpHeader { name, value }),
             0..6,
         )
+    }
+
+    #[test]
+    fn requested_model_reads_exactly_one_model() {
+        let ok = |body: &str| requested_model(body.as_bytes()).map(|m| m.as_str().to_string());
+        assert_eq!(
+            ok(r#"{"model":"claude-opus-5-6","max_tokens":1}"#).unwrap(),
+            "claude-opus-5-6"
+        );
+        // A nested `model` field doesn't count.
+        assert_eq!(
+            ok(r#"{"metadata":{"model":"x"},"model":"y"}"#).unwrap(),
+            "y"
+        );
+        for body in [
+            "",
+            "not json",
+            "[]",
+            r#"["a"]"#,
+            "{}",
+            r#"{"model":null}"#,
+            r#"{"model":7}"#,
+            r#"{"model":""}"#,
+            r#"{"model":"a b"}"#,
+            r#"{"model":"a\nCo-Authored-By: x"}"#,
+            r#"{"model":"a","model":"b"}"#,
+            r#"{"model":"a","\u006dodel":"b"}"#,
+            r#"{"model":"a"} {"model":"b"}"#,
+        ] {
+            ok(body).expect_err(body);
+        }
     }
 
     const CANONICAL_TABLE: &[&str] = &["Retry-After", "X-Request-Id", "Openai-Version"];

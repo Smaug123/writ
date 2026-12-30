@@ -7,6 +7,7 @@ use super::proxy_table::{
 };
 use super::validation::u16_from_sql_status;
 use super::{AuditError, AuditLog};
+use writ_core::core::ModelVendor;
 use writ_core::core::{RequestId, SessionId, UnixMillis};
 
 /// Which part of the Nix binary cache the VM tried to read.
@@ -51,6 +52,7 @@ impl ProxyAuditTable for NixCacheAuditTable {
     const REQUEST_TABLE: &'static str = "nix_cache_request";
     const OUTCOME_TABLE: &'static str = "nix_cache_outcome";
     const LABEL: &'static str = "Nix cache";
+    const VENDOR: Option<ModelVendor> = None;
 }
 
 /// Whether the broker allowed this cache request.
@@ -222,6 +224,7 @@ mod tests {
             target: "/v1/nix/cache/nix-cache-info",
             route,
             decision,
+            model: None,
         })
     }
 

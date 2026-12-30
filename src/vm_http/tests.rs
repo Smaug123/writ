@@ -1765,6 +1765,22 @@ mod brokered_route_audit_oracle {
             // before the assertions below.
             drop(dispatch);
 
+            // A refused request also records a pair, so check that the proxies
+            // really forwarded theirs.
+            let forwarded_path = match route {
+                "ClaudeProxy" => Some("messages"),
+                "OpenAiProxy" => Some("responses"),
+                _ => None,
+            };
+            if let Some(path) = forwarded_path {
+                let mut forwarded = false;
+                for upstream in &broker._upstreams {
+                    let requests = upstream.received_requests().await.unwrap();
+                    forwarded |= requests.iter().any(|r| r.url.path().ends_with(path));
+                }
+                assert!(forwarded, "`{route}` did not reach its upstream");
+            }
+
             assert!(
                 state.audit.table_row_count_for_test(outcome_table) > before,
                 "driving `{route}` recorded no `{outcome_table}` row — the drive did not reach \
@@ -1849,8 +1865,8 @@ mod brokered_route_audit_oracle {
             )
         };
         match route {
-            "ClaudeProxy" => post(VM_CLAUDE_MESSAGES_PATH, b"{}".to_vec()),
-            "OpenAiProxy" => post(VM_OPENAI_RESPONSES_PATH, b"{}".to_vec()),
+            "ClaudeProxy" => post(VM_CLAUDE_MESSAGES_PATH, br#"{"model":"m"}"#.to_vec()),
+            "OpenAiProxy" => post(VM_OPENAI_RESPONSES_PATH, br#"{"model":"m"}"#.to_vec()),
             "NixCache" => (
                 VmHttpRequest::new(
                     "GET",
