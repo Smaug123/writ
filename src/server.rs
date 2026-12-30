@@ -223,13 +223,16 @@ impl<S: SecretStore + Send + Sync + 'static> Dispatched<S> {
                 let session_id = accepted.session_id();
                 let run_id = accepted.run_id();
                 tokio::spawn(async move {
-                    // Nobody is waiting on this result, so it has to be legible
-                    // where an operator will look: the log line here, and — for
-                    // every failure downstream of the audit session being
-                    // opened — a closed session with an unpaired `agent_run`
-                    // row.
-                    match agent_vm.complete_agent_run_session(state, accepted).await {
-                        Ok(_started) => {}
+                    // Nobody is waiting for this result, so log any error here.
+                    // If the audit session had been opened, it is also closed,
+                    // without a result for the run.
+                    match agent_vm
+                        .complete_agent_run_session(Arc::clone(&state), accepted)
+                        .await
+                    {
+                        Ok(_started) => {
+                            stop_when_finished(&agent_vm, &state, session_id, run_id).await;
+                        }
                         // Not a failure: somebody asked for this, and
                         // `stop_session` has already recorded that they did.
                         // Logging it as an error would make the one outcome an
@@ -259,6 +262,44 @@ impl<S: SecretStore + Send + Sync + 'static> Dispatched<S> {
     /// the reply in a test.
     pub fn into_reply_discarding_deferred_work(self) -> ServerMessage {
         self.reply
+    }
+}
+
+/// Wait for a run to end, then stop its VM. Until then, the VM uses memory,
+/// counts towards the limit on runs and has a token for the broker. The agent's
+/// output and any staged push are already on the host, so nothing is lost.
+///
+/// A run also ends if somebody closes its session, because the agent can't use
+/// the broker after that. If they closed it by stopping the VM, stopping it again
+/// does nothing.
+async fn stop_when_finished<S: SecretStore + Send + Sync + 'static>(
+    agent_vm: &AgentVmDaemon,
+    state: &Arc<BrokerState<S>>,
+    session_id: SessionId,
+    run_id: AgentRunId,
+) {
+    let stopped = match crate::agent_vm_daemon::wait_for_agent_run_end(
+        &state.audit,
+        session_id,
+        run_id,
+        run_agent::RUN_AGENT_VM_POLL_INTERVAL,
+    )
+    .await
+    {
+        Ok(()) => agent_vm
+            .stop_session(state, session_id)
+            .await
+            .map_err(|err| err.to_string()),
+        Err(err) => Err(format!("cannot tell whether the run has finished: {err}")),
+    };
+    if let Err(error) = stopped {
+        tracing::error!(
+            session_id = %session_id,
+            run_id = %run_id,
+            error,
+            "agent VM was not stopped after its run and may still hold broker authority; \
+             stop it with `writ agent-vm stop`",
+        );
     }
 }
 

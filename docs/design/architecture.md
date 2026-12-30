@@ -356,7 +356,11 @@ and returns the rest of the start as *data* — `Dispatched::after_reply`, an in
 description the socket loop performs by calling `begin_deferred_work` **after**
 `write_all` has succeeded. `complete_agent_run_session` then waits for a slot,
 opens the audit session, writes the workspace-bootstrap and `agent_run` rows, and
-boots the VM, on a spawned task. The guarantee is:
+boots the VM, on a spawned task. The same task then waits for the run to end and stops
+the VM, which frees its slot for the next run. A run ends when the guest reports a
+result, or when somebody closes its audit session. There is no time limit. If the VM
+can't be stopped, writd logs an error and the operator has to run `writ agent-vm stop`.
+Stopping a VM that has already been stopped succeeds. The guarantee is:
 
 > writd starts nothing until it has sent the name of what it is starting.
 

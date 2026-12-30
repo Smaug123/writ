@@ -2422,6 +2422,127 @@ async fn start_agent_run_answers_while_the_run_is_still_queued() {
     drop(occupied);
 }
 
+/// What a guest reports when its agent exits successfully.
+fn a_successful_outcome(run_id: AgentRunId) -> crate::audit::AgentRunOutcomeAuditRecord {
+    use crate::agent_run::{AgentRunOutcome, AgentRunStreamSummary, AgentRunTerminalStatus};
+    let stream = |label: &str| AgentRunStreamSummary {
+        path: format!("/tmp/agent-runs/{run_id}/{label}.log").into(),
+        byte_len: 0,
+        sha256_hex: crate::agent_run::sha256_hex(b""),
+        truncated: false,
+        stopped_at_deadline: false,
+    };
+    crate::audit::AgentRunOutcomeAuditRecord {
+        completed_at: UnixMillis::now(),
+        outcome: AgentRunOutcome {
+            run_id,
+            status: AgentRunTerminalStatus::Succeeded,
+            exit_code: 0,
+            stdout: stream("stdout"),
+            stderr: stream("stderr"),
+        },
+    }
+}
+
+/// writd stops the VM that `writ agent run` started when the agent finishes, or
+/// when somebody closes its audit session. This revokes the VM's token and lets
+/// the next run start. Stopping it again by hand isn't an error.
+async fn a_run_stops_its_own_vm(end_run: impl FnOnce(&AuditLog, SessionId, AgentRunId)) {
+    let dir = tempfile::tempdir().unwrap();
+    let args_log = dir.path().join("args.log");
+    let env_path_log = dir.path().join("env-path.log");
+    let env_log = dir.path().join("env.log");
+    let fake_tool =
+        write_fake_workspace_success_tool(dir.path(), &args_log, &env_path_log, &env_log);
+    let (config, state_store) = daemon_config(dir.path(), &fake_tool);
+    let daemon = Arc::new(AgentVmDaemon::new(config));
+    let state = state_with_one_run_slot(AuditLog::open(dir.path().join("audit.db")).unwrap());
+
+    let dispatched = crate::server::dispatch_message_with_agent_vm(
+        crate::protocol::ClientMessage::StartAgentRun {
+            label: None,
+            agent_kind: AgentKind::Claude,
+            agent_model: "claude-test".into(),
+            workspace: AgentVmWorkspaceBootstrap {
+                repo: "owner/repo".parse().unwrap(),
+                destination: None,
+                warm: WorkspaceWarmMode::Sources,
+            },
+            prompt: crate::agent_run::AgentPrompt::new("do it"),
+            correlation_id: None,
+        },
+        &state,
+        Some(&daemon),
+    )
+    .await;
+    let crate::protocol::ServerMessage::AgentRunAccepted { session_id, run_id } =
+        *dispatched.reply()
+    else {
+        panic!("expected AgentRunAccepted, got {:?}", dispatched.reply());
+    };
+    dispatched.begin_deferred_work();
+
+    // Only here so that a broken test doesn't hang forever.
+    let eventually = async |what: &str, done: &dyn Fn() -> bool| {
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            while !done() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+    };
+    let is_open = || {
+        let session = state.audit.get_session(session_id).unwrap();
+        session.is_some_and(|s| s.closed_at.is_none())
+    };
+    let is_running = || {
+        let record = state_store.load(session_id);
+        is_open()
+            && state.agent_run_slots.available() == 0
+            && record.is_ok_and(|record| record.status() == AgentVmSessionStateStatus::Running)
+    };
+    eventually("the run to start", &is_running).await;
+    // Wait for several checks. The VM must keep running until the agent
+    // finishes.
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    assert!(is_running(), "the VM must run until its agent finishes");
+
+    end_run(&state.audit, session_id, run_id);
+    eventually("the VM to be stopped", &|| {
+        let is_slot_free = state.agent_run_slots.available() == 1;
+        let is_subnet_free = matches!(
+            state_store.load(session_id),
+            Err(AgentVmSessionStateError::NotFound { .. })
+        );
+        // The next run starts when it gets the slot, and then needs a subnet.
+        assert!(is_subnet_free || !is_slot_free);
+        is_slot_free
+    })
+    .await;
+    assert!(!is_open());
+
+    daemon.stop_session(&state, session_id).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_finished_agent_run_stops_its_own_vm() {
+    a_run_stops_its_own_vm(|audit, _, run_id| {
+        audit
+            .record_agent_run_outcome(&a_successful_outcome(run_id))
+            .unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn closing_the_session_of_an_agent_run_stops_its_vm() {
+    a_run_stops_its_own_vm(|audit, session_id, _| {
+        audit.close_session(session_id, UnixMillis::now()).unwrap();
+    })
+    .await;
+}
+
 /// An accepted run that is simply dropped leaves nothing behind.
 ///
 /// Accepting hands out a value that owns a queue place and a registry entry, so

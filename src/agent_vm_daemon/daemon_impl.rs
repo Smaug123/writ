@@ -599,6 +599,21 @@ impl AgentVmDaemon {
         // VM-broker session's log tail attached rather than orphaned.
         let managed = self.agent_vm_session_is_managed(session_id).await?;
 
+        // If the session is closed and has no VM, it has already been stopped. For
+        // example, writd stops a VM when its agent finishes, and the operator may
+        // try to stop it at the same time.
+        let has_runtime = self.running.lock().await.contains_key(&session_id);
+        if !managed
+            && !has_runtime
+            && state
+                .audit
+                .get_session(session_id)
+                .map_err(AgentVmDaemonError::Audit)?
+                .is_some_and(|session| session.closed_at.is_some())
+        {
+            return Ok(());
+        }
+
         // Drain+stop the broker log tail *before* cleanup — a successful stop
         // removes the per-session material dir that holds the log file (the
         // `spawn_remove_broker_material` step below), so a drain afterwards would
@@ -649,12 +664,12 @@ impl AgentVmDaemon {
         // guest is disconnected, and the runtime-map lock is released before awaiting
         // `shutdown()` so a slow drain cannot block listing or unrelated sessions.
         let running = self.running.lock().await.remove(&session_id);
-        let http_shutdown = match running {
-            // Destructured so the concurrency slot's release is visible here
-            // rather than implied: it is freed when `_slot` drops at the end of
-            // this statement, whatever the shutdown returns.
-            Some(RunningAgentVm { session, _slot }) => session.shutdown().await,
-            None => Ok(()),
+        // Keep the slot until the end of this function. The next run can start as
+        // soon as we give it up, and it may need the subnet that this session's
+        // state record still holds.
+        let (http_shutdown, _slot) = match running {
+            Some(RunningAgentVm { session, _slot }) => (session.shutdown().await, Some(_slot)),
+            None => (Ok(()), None),
         };
 
         // If the up-front close failed transiently (e.g. `SQLITE_BUSY` from the live
