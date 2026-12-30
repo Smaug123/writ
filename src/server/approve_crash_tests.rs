@@ -25,7 +25,7 @@ use crate::core::AgentKind;
 use crate::core::RepoRef;
 use crate::crash_point::{CrashOutcome, CrashPlan, run_until_crash};
 use crate::fake_github::FakeGitHub;
-use crate::fake_origin::{FakeOrigin, ORIGIN_NAME, ORIGIN_OWNER};
+use crate::fake_origin::{FakeOrigin, NEW_BRANCH, ORIGIN_NAME, ORIGIN_OWNER};
 use crate::signing::WritSigningKey;
 use crate::test_support::{broker_state, github_app, required_tool};
 use crate::vm_git::{GitBranchName, GitCloneRepo, VmGitPushMetadata};
@@ -33,8 +33,30 @@ use crate::vm_git_bundle::{GitCredentialBoundary, GitSecretEnvVar};
 
 use crate::test_support::ED25519_SIGNING_PEM as SIGNING_PEM;
 const INSTALLATION_ID: u64 = 999;
-pub(super) const WORLD_BRANCH: &str = "main";
+/// The branch that already exists on the origin and on the fake GitHub.
+const EXISTING_BRANCH: &str = "main";
 pub(super) const OPERATOR: &str = "alice";
+
+/// What the staged push does to its branch. Every crash test runs for both.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum PushShape {
+    /// Update an existing branch.
+    FastForward,
+    /// Create a new branch.
+    CreateBranch,
+}
+
+impl PushShape {
+    pub(super) const ALL: [Self; 2] = [Self::FastForward, Self::CreateBranch];
+
+    fn branch(self) -> &'static str {
+        match self {
+            Self::FastForward => EXISTING_BRANCH,
+            // This name contains a slash, as agents' branch names often do.
+            Self::CreateBranch => NEW_BRANCH,
+        }
+    }
+}
 
 /// The real broker wired to the fakes, with one staged push ready to
 /// approve. Fields are the handles the sweep's oracle needs.
@@ -43,6 +65,7 @@ pub(super) struct ApproveWorld {
     pub(super) github: FakeGitHub,
     pub(super) origin: FakeOrigin,
     pub(super) request_id: RequestId,
+    shape: PushShape,
     /// The audit DB file — reopened across simulated reboots.
     pub(super) audit_path: PathBuf,
     staging_path: PathBuf,
@@ -59,21 +82,24 @@ impl ApproveWorld {
     /// grants the approve-time mint — the setup every crash-recovery oracle
     /// wants. Use [`start_with_writable_repos`](Self::start_with_writable_repos)
     /// to exercise a policy that denies.
-    pub(super) async fn start() -> Self {
+    pub(super) async fn start(shape: PushShape) -> Self {
         let repo: RepoRef = format!("{ORIGIN_OWNER}/{ORIGIN_NAME}").parse().unwrap();
-        Self::start_with_writable_repos(vec![repo]).await
+        Self::start_with_writable_repos(shape, vec![repo]).await
     }
 
     /// As [`start`](Self::start), but with an explicit write allowlist.
     /// The staged push always targets `ORIGIN_OWNER/ORIGIN_NAME`; pass
     /// an allowlist that omits it to build a world whose policy denies
     /// the approve.
-    pub(super) async fn start_with_writable_repos(writable_repos: Vec<RepoRef>) -> Self {
+    pub(super) async fn start_with_writable_repos(
+        shape: PushShape,
+        writable_repos: Vec<RepoRef>,
+    ) -> Self {
         let origin = FakeOrigin::start().await;
         let github = FakeGitHub::start(ORIGIN_OWNER, ORIGIN_NAME, INSTALLATION_ID).await;
-        // GitHub's branch is at the prerequisite — exactly the state
-        // the staged receipt's lease was taken against.
-        github.set_ref(WORLD_BRANCH, origin.prereq().as_str());
+        // The existing branch points to the commit that the bundle builds on.
+        // An update starts from here, and a new branch forks from here.
+        github.set_ref(EXISTING_BRANCH, origin.prereq().as_str());
 
         let tmp = tempfile::tempdir().expect("approve world tempdir");
         let audit_path = tmp.path().join("audit.sqlite3");
@@ -96,15 +122,19 @@ impl ApproveWorld {
         let session_id = open_session(&state).await;
         let request_id = RequestId::new();
         let repo: GitCloneRepo = format!("{ORIGIN_OWNER}/{ORIGIN_NAME}").parse().unwrap();
-        let branch: GitBranchName = WORLD_BRANCH.parse().unwrap();
+        let branch: GitBranchName = shape.branch().parse().unwrap();
+        let (expected_remote_head, bundle) = match shape {
+            PushShape::FastForward => (Some(origin.prereq().clone()), origin.bundle_bytes()),
+            PushShape::CreateBranch => (None, origin.full_history_bundle_bytes()),
+        };
+        let bundle = bundle.to_vec();
         let metadata = VmGitPushMetadata::new(
             repo.clone(),
             branch.clone(),
-            Some(origin.prereq().clone()),
+            expected_remote_head.clone(),
             origin.tip().clone(),
         );
         let staging = state.staging_store.as_ref().unwrap().clone();
-        let bundle = origin.bundle_bytes().to_vec();
         tokio::task::spawn_blocking(move || {
             staging
                 .stage(
@@ -125,7 +155,7 @@ impl ApproveWorld {
                 received_at: UnixMillis::from_millis(1_700_000_040_500),
                 repo,
                 branch,
-                expected_remote_head: Some(origin.prereq().clone()),
+                expected_remote_head,
                 new_head: origin.tip().clone(),
                 correlation_id: None,
             })
@@ -146,12 +176,33 @@ impl ApproveWorld {
             github,
             origin,
             request_id,
+            shape,
             audit_path,
             staging_path,
             work_root,
             writable_repos,
             _tmp: tmp,
         }
+    }
+
+    /// The branch that the staged push changes.
+    pub(super) fn branch(&self) -> &'static str {
+        self.shape.branch()
+    }
+
+    /// Where the branch is before anything is published. `None` means that it
+    /// doesn't exist.
+    pub(super) fn baseline(&self) -> Option<String> {
+        match self.shape {
+            PushShape::FastForward => Some(self.origin.prereq().as_str().to_string()),
+            PushShape::CreateBranch => None,
+        }
+    }
+
+    /// How many times the branch has changed since then.
+    fn publishes(&self) -> usize {
+        let seeded = usize::from(self.baseline().is_some());
+        self.github.ref_history(self.branch()).len() - seeded
     }
 
     pub(super) fn approve_message(&self) -> ClientMessage {
@@ -223,7 +274,13 @@ fn build_state(
 /// ledger).
 #[tokio::test]
 async fn approve_pipeline_succeeds_end_to_end_against_fake_github() {
-    let world = ApproveWorld::start().await;
+    for shape in PushShape::ALL {
+        approve_pipeline_succeeds_end_to_end(shape).await;
+    }
+}
+
+async fn approve_pipeline_succeeds_end_to_end(shape: PushShape) {
+    let world = ApproveWorld::start(shape).await;
 
     let resp = dispatch_message(world.approve_message(), &world.state).await;
     let ServerMessage::StagedPushApproved {
@@ -231,21 +288,33 @@ async fn approve_pipeline_succeeds_end_to_end_against_fake_github() {
         new_app_tip,
     } = resp
     else {
-        panic!("expected StagedPushApproved, got {resp:?}");
+        panic!("expected StagedPushApproved for {shape:?}, got {resp:?}");
     };
     assert_eq!(request_id, world.request_id);
 
     // The fake's ground truth agrees with the wire reply.
     assert_eq!(
-        world.github.ref_of(WORLD_BRANCH).unwrap(),
+        world.github.ref_of(world.branch()).unwrap(),
         new_app_tip.as_str(),
     );
-    assert_eq!(
-        world.github.ref_history(WORLD_BRANCH).len(),
-        2,
-        "seed plus exactly one publish",
-    );
-    assert_eq!(world.github.patch_requests().len(), 1);
+    assert_eq!(world.publishes(), 1, "exactly one publish");
+    assert_eq!(world.github.ref_write_requests().len(), 1);
+    // Only the new commit should be uploaded, because GitHub already has its
+    // parent. This is true even when the bundle contains the whole history.
+    let commits_created = world
+        .github
+        .requests()
+        .iter()
+        .filter(|r| r.path.ends_with("/git/commits"))
+        .count();
+    assert_eq!(commits_created, 1, "only unpublished commits are replayed");
+    if shape == PushShape::CreateBranch {
+        assert_eq!(
+            world.github.ref_history(EXISTING_BRANCH),
+            vec![world.origin.prereq().as_str().to_string()],
+            "creating a branch must not move the one it grew from",
+        );
+    }
 
     // And so does the audit log.
     let attempts = world
@@ -311,8 +380,15 @@ async fn approve_of_push_to_non_writable_repo_is_denied() {
     // to the staged repo under this policy, and the approve path must
     // reach the same verdict.
     let other: RepoRef = format!("{ORIGIN_OWNER}/some-other-repo").parse().unwrap();
-    let world = ApproveWorld::start_with_writable_repos(vec![other]).await;
+    for shape in PushShape::ALL {
+        approve_is_denied(
+            ApproveWorld::start_with_writable_repos(shape, vec![other.clone()]).await,
+        )
+        .await;
+    }
+}
 
+async fn approve_is_denied(world: ApproveWorld) {
     let resp = dispatch_message(world.approve_message(), &world.state).await;
 
     // The security-critical fact: no installation token was minted for
@@ -332,12 +408,12 @@ async fn approve_of_push_to_non_writable_repo_is_denied() {
     // Corollaries at the Git Data API: no branch update was attempted,
     // and the branch still sits at the lease baseline.
     assert!(
-        world.github.patch_requests().is_empty(),
+        world.github.ref_write_requests().is_empty(),
         "approve issued a branch PATCH for a policy-denied repo: {resp:?}",
     );
     assert_eq!(
-        world.github.ref_of(WORLD_BRANCH).unwrap(),
-        world.origin.prereq().as_str(),
+        world.github.ref_of(world.branch()),
+        world.baseline(),
         "the branch moved despite the push being denied by policy: {resp:?}",
     );
 
@@ -354,38 +430,46 @@ async fn approve_of_push_to_non_writable_repo_is_denied() {
 /// names are printed on failure to make a shrinkage legible.
 #[tokio::test]
 async fn counting_run_reports_the_sweeps_upper_bound() {
-    let world = ApproveWorld::start().await;
+    for shape in PushShape::ALL {
+        let world = ApproveWorld::start(shape).await;
 
+        let plan = CrashPlan::count();
+        let resp = run_until_crash(
+            &plan,
+            dispatch_message(world.approve_message(), &world.state),
+        )
+        .await
+        .expect_completed("counting mode must not crash");
+        assert!(
+            matches!(resp, ServerMessage::StagedPushApproved { .. }),
+            "counting mode must not perturb the {shape:?} pipeline: {resp:?}",
+        );
+        assert!(
+            plan.points_passed() >= 12,
+            "expected at least the 13 instrumented boundaries for {shape:?}, saw {} ({:?})",
+            plan.points_passed(),
+            plan.names(),
+        );
+    }
+}
+
+/// One counting run over a fresh world: the sweep's upper bound `N`
+/// and the point names (for labels). `None` when `git` is absent.
+pub(super) async fn count_points(shape: PushShape) -> (usize, Vec<&'static str>) {
+    let world = ApproveWorld::start(shape).await;
     let plan = CrashPlan::count();
     let resp = run_until_crash(
         &plan,
         dispatch_message(world.approve_message(), &world.state),
     )
     .await
-    .expect_completed("counting mode must not crash");
+    .expect_completed("counting run must complete");
+    // If the approval had been refused, it would have reached few of these
+    // points or none, and the crash tests wouldn't be testing anything.
     assert!(
         matches!(resp, ServerMessage::StagedPushApproved { .. }),
-        "counting mode must not perturb the pipeline: {resp:?}",
+        "the counted {shape:?} run must publish, got {resp:?}",
     );
-    assert!(
-        plan.points_passed() >= 12,
-        "expected at least the 13 instrumented boundaries, saw {} ({:?})",
-        plan.points_passed(),
-        plan.names(),
-    );
-}
-
-/// One counting run over a fresh world: the sweep's upper bound `N`
-/// and the point names (for labels). `None` when `git` is absent.
-pub(super) async fn count_points() -> (usize, Vec<&'static str>) {
-    let world = ApproveWorld::start().await;
-    let plan = CrashPlan::count();
-    run_until_crash(
-        &plan,
-        dispatch_message(world.approve_message(), &world.state),
-    )
-    .await
-    .expect_completed("counting run must complete");
     let n = plan.points_passed();
     let names = plan.names();
     assert_eq!(names.len(), n);
@@ -466,8 +550,8 @@ fn unblock_retry(world: &ApproveWorld, audit: &AuditLog, label: &str) -> Recover
         crate::audit::ReconciliationTarget::Eligible {
             attempt_id: supersedes,
         } => {
-            let current = world.github.ref_of(WORLD_BRANCH).unwrap();
-            if current == world.origin.prereq().as_str() {
+            let current = world.github.ref_of(world.branch());
+            if current == world.baseline() {
                 audit
                     .record_reconciliation_attempt_not_applied(
                         ApproveAttemptId::new(),
@@ -479,6 +563,7 @@ fn unblock_retry(world: &ApproveWorld, audit: &AuditLog, label: &str) -> Recover
                     .unwrap_or_else(|err| panic!("NotApplied must land at {label}: {err}"));
                 RecoveryStep::RetryUnblocked
             } else {
+                let current = current.expect("a publish leaves the branch in place");
                 audit
                     .record_reconciliation_attempt_applied(
                         ApproveAttemptId::new(),
@@ -551,17 +636,17 @@ fn assert_single_publish(world: &ApproveWorld, label: &str) {
         "I-D: exactly one succeeded attempt at {label}"
     );
     assert_eq!(
-        world.github.patch_requests().len(),
+        world.github.ref_write_requests().len(),
         1,
         "I-D: exactly one PATCH at {label}"
     );
     assert_eq!(
-        world.github.ref_history(WORLD_BRANCH).len(),
-        2,
-        "I-D: seed plus exactly one ref movement at {label}"
+        world.publishes(),
+        1,
+        "I-D: exactly one ref movement at {label}"
     );
     assert_eq!(
-        world.github.ref_of(WORLD_BRANCH).unwrap(),
+        world.github.ref_of(world.branch()).unwrap(),
         tips[0],
         "I-D: the fake's ref must sit at the published tip at {label}"
     );
@@ -575,13 +660,24 @@ fn assert_single_publish(world: &ApproveWorld, label: &str) {
 /// reconciliation when the PATCH had already reached the fake.
 #[tokio::test]
 async fn crash_sweep_every_index_recovers_to_one_approved_publish() {
-    let (_, names) = count_points().await;
+    crash_sweep_recovers(PushShape::FastForward).await;
+}
+
+/// The same test for a push that creates a branch. What's uncertain after a
+/// crash is now whether the branch exists.
+#[tokio::test]
+async fn crash_sweep_of_branch_creation_recovers_to_one_approved_publish() {
+    crash_sweep_recovers(PushShape::CreateBranch).await;
+}
+
+async fn crash_sweep_recovers(shape: PushShape) {
+    let (_, names) = count_points(shape).await;
 
     let mut saw_pre_patch = false;
     let mut saw_post_patch = false;
     for (k, &name) in names.iter().enumerate() {
         let label = format!("k={k} ({name})");
-        let world = ApproveWorld::start().await;
+        let world = ApproveWorld::start(shape).await;
         let plan = CrashPlan::crash_at(k);
         let (index, _) = run_until_crash(
             &plan,
@@ -595,7 +691,7 @@ async fn crash_sweep_every_index_recovers_to_one_approved_publish() {
 
         // Classify pre- vs post-PATCH from the fake's request log —
         // the ground truth, not the audit log under test.
-        let patches_from_crashed_attempt = world.github.patch_requests().len();
+        let patches_from_crashed_attempt = world.github.ref_write_requests().len();
         if patches_from_crashed_attempt == 0 {
             saw_pre_patch = true;
             // I-B: pre-PATCH truth. The branch is untouched. Whether
@@ -606,11 +702,11 @@ async fn crash_sweep_every_index_recovers_to_one_approved_publish() {
             // quarantines. Reject is allowed exactly when the crashed
             // attempt never reached Uncertain.
             assert_eq!(
-                world.github.ref_of(WORLD_BRANCH).unwrap(),
-                world.origin.prereq().as_str(),
+                world.github.ref_of(world.branch()),
+                world.baseline(),
                 "I-B: branch moved without a PATCH at k={k} ({name})",
             );
-            assert_eq!(world.github.ref_history(WORLD_BRANCH).len(), 1);
+            assert_eq!(world.publishes(), 0);
             let uncertain_survivor = audit
                 .approve_attempts_for_push(world.request_id)
                 .unwrap()
@@ -630,7 +726,7 @@ async fn crash_sweep_every_index_recovers_to_one_approved_publish() {
             // ref must show the movement the audit log is uncertain
             // about (or certain of, if the crash landed even later).
             assert!(
-                world.github.ref_history(WORLD_BRANCH).len() >= 2,
+                world.publishes() >= 1,
                 "I-C: a PATCH was received but the ref never moved at k={k} ({name})",
             );
         }
@@ -659,10 +755,19 @@ async fn crash_sweep_every_index_recovers_to_one_approved_publish() {
 /// applied PATCH.
 #[tokio::test]
 async fn crash_sweep_reject_is_permitted_exactly_when_the_patch_provably_never_fired() {
-    let (_, names) = count_points().await;
+    crash_sweep_reject(PushShape::FastForward).await;
+}
+
+#[tokio::test]
+async fn crash_sweep_of_branch_creation_permits_reject_exactly_when_nothing_was_published() {
+    crash_sweep_reject(PushShape::CreateBranch).await;
+}
+
+async fn crash_sweep_reject(shape: PushShape) {
+    let (_, names) = count_points(shape).await;
 
     for (k, &name) in names.iter().enumerate() {
-        let world = ApproveWorld::start().await;
+        let world = ApproveWorld::start(shape).await;
         let plan = CrashPlan::crash_at(k);
         run_until_crash(
             &plan,
@@ -678,7 +783,7 @@ async fn crash_sweep_reject_is_permitted_exactly_when_the_patch_provably_never_f
             .unwrap()
             .resolution
             .is_some();
-        let patched = !world.github.patch_requests().is_empty();
+        let patched = !world.github.ref_write_requests().is_empty();
 
         let rebooted = world.rebooted_state();
         let reject = ClientMessage::RejectStagedPush {
@@ -708,8 +813,8 @@ async fn crash_sweep_reject_is_permitted_exactly_when_the_patch_provably_never_f
                 "pre-PATCH crash: reject must land at k={k} ({name}), got {resp:?}",
             );
             assert_eq!(
-                world.github.ref_of(WORLD_BRANCH).unwrap(),
-                world.origin.prereq().as_str(),
+                world.github.ref_of(world.branch()),
+                world.baseline(),
                 "rejected push must leave the branch untouched at k={k} ({name})",
             );
         } else if !patched {
@@ -744,8 +849,8 @@ async fn crash_sweep_reject_is_permitted_exactly_when_the_patch_provably_never_f
                 "post-NotApplied reject must land at k={k} ({name}), got {resp:?}",
             );
             assert_eq!(
-                world.github.ref_of(WORLD_BRANCH).unwrap(),
-                world.origin.prereq().as_str(),
+                world.github.ref_of(world.branch()),
+                world.baseline(),
                 "rejected push must leave the branch untouched at k={k} ({name})",
             );
         } else {
@@ -765,7 +870,7 @@ async fn crash_sweep_reject_is_permitted_exactly_when_the_patch_provably_never_f
             else {
                 panic!("quarantined push must be reconcilable at k={k} ({name})");
             };
-            let current = world.github.ref_of(WORLD_BRANCH).unwrap();
+            let current = world.github.ref_of(world.branch()).unwrap();
             audit
                 .record_reconciliation_attempt_applied(
                     ApproveAttemptId::new(),
@@ -795,10 +900,12 @@ async fn crash_sweep_reject_is_permitted_exactly_when_the_patch_provably_never_f
 /// keep the property honest without the bill.
 #[test]
 fn double_crash_sampled_pairs_recover_to_one_approved_publish() {
+    use proptest::prelude::any;
+    use proptest::sample::{Index, select};
     use proptest::test_runner::{Config, TestRunner};
 
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-    let (n, _) = rt.block_on(count_points());
+    let points = PushShape::ALL.map(|shape| (shape, rt.block_on(count_points(shape)).0));
 
     let mut config = Config::with_cases(32);
     config.source_file = Some(file!());
@@ -814,16 +921,19 @@ fn double_crash_sampled_pairs_recover_to_one_approved_publish() {
     config.timeout = 0;
     let mut runner = TestRunner::new(config);
     runner
-        .run(&(0..n, 0..n), |(k1, k2)| {
-            rt.block_on(double_crash_case(k1, k2));
-            Ok(())
-        })
+        .run(
+            &(select(points.to_vec()), any::<Index>(), any::<Index>()),
+            |((shape, n), k1, k2)| {
+                rt.block_on(double_crash_case(shape, k1.index(n), k2.index(n)));
+                Ok(())
+            },
+        )
         .unwrap_or_else(|err| panic!("double-crash property failed: {err}"));
 }
 
-async fn double_crash_case(k1: usize, k2: usize) {
-    let label = format!("k1={k1}, k2={k2}");
-    let world = ApproveWorld::start().await;
+async fn double_crash_case(shape: PushShape, k1: usize, k2: usize) {
+    let label = format!("{shape:?}, k1={k1}, k2={k2}");
+    let world = ApproveWorld::start(shape).await;
     let plan = CrashPlan::crash_at(k1);
     run_until_crash(
         &plan,
@@ -872,7 +982,10 @@ async fn double_crash_case(k1: usize, k2: usize) {
 /// ever reads a dead attempt's directory.
 #[tokio::test]
 async fn torn_staging_residue_never_blocks_the_retry() {
-    let (_, names) = count_points().await;
+    // One kind of push is enough here, because both create the directory in the
+    // same way.
+    let shape = PushShape::FastForward;
+    let (_, names) = count_points(shape).await;
 
     #[derive(Clone, Copy, Debug)]
     enum Tear {
@@ -893,7 +1006,7 @@ async fn torn_staging_residue_never_blocks_the_retry() {
     for &k in &staging_indices {
         for tear in [Tear::TruncateBundle, Tear::EmptyDir] {
             let label = format!("k={k} ({}), {tear:?}", names[k]);
-            let world = ApproveWorld::start().await;
+            let world = ApproveWorld::start(shape).await;
             let plan = CrashPlan::crash_at(k);
             run_until_crash(
                 &plan,

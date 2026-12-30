@@ -100,9 +100,10 @@ enum PromoteCmd {
     Show { request_id: String },
     /// Publish the proposed commits on GitHub under the App's identity.
     ///
-    /// The broker signs each commit and updates the branch. On success, this
-    /// prints the new commit ID on GitHub. The broker records `$USER` as the
-    /// operator, or `unknown` if it is unset.
+    /// The broker signs each commit and updates the branch, or creates it if
+    /// the push was staged with `--create-branch`. On success, this prints the
+    /// new commit ID on GitHub. The broker records `$USER` as the operator, or
+    /// `unknown` if it is unset.
     Approve { request_id: String },
     /// Record why you rejected the push and remove the staged files. The broker
     /// records `$USER` as the operator, or `unknown` if it is unset.

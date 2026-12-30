@@ -2,8 +2,8 @@
 
 use super::*;
 pub(super) use crate::test_support::{
-    commit_empty, commit_merge, init_test_repo, required_tool, rev_parse, run_git, sample_identity,
-    sample_object_id, sample_repo, shell_quote_path, write_executable_script,
+    commit_empty, commit_merge, git_stdout, init_test_repo, required_tool, rev_parse, run_git,
+    sample_identity, sample_object_id, sample_repo, shell_quote_path, write_executable_script,
 };
 
 use crate::github_git_db::GitDataHttp;

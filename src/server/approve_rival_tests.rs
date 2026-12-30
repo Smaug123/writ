@@ -24,7 +24,7 @@
 //! `expected_remote_head`, never from the rival's tip — or resolves
 //! as a failure that leaves the ref exactly where the rival put it.
 
-use super::approve_crash_tests::{ApproveWorld, WORLD_BRANCH, count_points};
+use super::approve_crash_tests::{ApproveWorld, PushShape, count_points};
 use super::*;
 use crate::audit::{GitPushApproveAttemptOutcome, GitPushApproveAttemptState};
 use crate::crash_point::{CrashPlan, run_until_crash};
@@ -52,14 +52,14 @@ impl Rival {
 
 #[tokio::test]
 async fn rival_ref_moves_at_every_point_never_publish_off_the_approved_baseline() {
-    let (n, names) = count_points().await;
+    let (n, names) = count_points(PushShape::FastForward).await;
 
     for rival in [Rival::RewindToAncestor, Rival::AdvanceToForeign] {
         let mut saw_publish = false;
         let mut saw_failure = false;
         for (k, &name) in names.iter().enumerate() {
             let label = format!("k={k} ({name}) [{rival:?}]");
-            let world = ApproveWorld::start().await;
+            let world = ApproveWorld::start(PushShape::FastForward).await;
             // Teach the model the graph that makes the rival's moves
             // meaningful: the seeded head descends from ANCESTOR (so a
             // rewind is a *plausible* baseline for a fast-forward, not
@@ -70,8 +70,10 @@ async fn rival_ref_moves_at_every_point_never_publish_off_the_approved_baseline(
                 .seed_commit(world.origin.prereq().as_str(), &[ANCESTOR]);
             world.github.seed_commit(FOREIGN, &[]);
 
-            let plan =
-                CrashPlan::act_at(k, world.github.force_ref_setter(WORLD_BRANCH, rival.sha()));
+            let plan = CrashPlan::act_at(
+                k,
+                world.github.force_ref_setter(world.branch(), rival.sha()),
+            );
             let resp = run_until_crash(
                 &plan,
                 dispatch_message(world.approve_message(), &world.state),
@@ -80,7 +82,7 @@ async fn rival_ref_moves_at_every_point_never_publish_off_the_approved_baseline(
             .expect_completed("the rival mode never parks the handler");
             assert!(plan.acted(), "the rival's move must fire at {label}");
 
-            let history = world.github.ref_history(WORLD_BRANCH);
+            let history = world.github.ref_history(world.branch());
             match resp {
                 ServerMessage::StagedPushApproved { new_app_tip, .. } => {
                     saw_publish = true;
@@ -102,7 +104,7 @@ async fn rival_ref_moves_at_every_point_never_publish_off_the_approved_baseline(
                          not the rival's tip, at {label}",
                     );
                     assert_eq!(
-                        world.github.patch_requests().len(),
+                        world.github.ref_write_requests().len(),
                         1,
                         "exactly one PATCH behind a publish at {label}",
                     );
@@ -112,7 +114,7 @@ async fn rival_ref_moves_at_every_point_never_publish_off_the_approved_baseline(
                     // Failure must leave the world exactly as the rival
                     // made it: no publish, ref at the rival's tip.
                     assert_eq!(
-                        world.github.ref_of(WORLD_BRANCH).unwrap(),
+                        world.github.ref_of(world.branch()).unwrap(),
                         rival.sha(),
                         "failure must leave the ref where the rival put it at {label}",
                     );
@@ -131,9 +133,9 @@ async fn rival_ref_moves_at_every_point_never_publish_off_the_approved_baseline(
                     // rejected one — would mean the handler tried to
                     // publish on top of the rival's tip.
                     assert!(
-                        world.github.patch_requests().is_empty(),
+                        world.github.ref_write_requests().is_empty(),
                         "a refused rival move must send no PATCH at {label}: {:?}",
-                        world.github.patch_requests(),
+                        world.github.ref_write_requests(),
                     );
                     // The handler lived, so its own error handling ran.
                     // The pre-PATCH refusal resolves the attempt
@@ -173,4 +175,76 @@ async fn rival_ref_moves_at_every_point_never_publish_off_the_approved_baseline(
              (publish: {saw_publish}, failure: {saw_failure})",
         );
     }
+}
+
+/// Someone else creates the branch while we are approving a push that would
+/// create it. Try this at every point in the process. Either we published
+/// first, or we fail and their branch stays as they made it. We must never move
+/// or take over a branch that the operator didn't know about.
+#[tokio::test]
+async fn a_rival_creating_the_branch_first_is_never_overwritten() {
+    let (n, names) = count_points(PushShape::CreateBranch).await;
+
+    let mut saw_publish = false;
+    let mut saw_failure = false;
+    for (k, &name) in names.iter().enumerate() {
+        let label = format!("k={k} ({name})");
+        let world = ApproveWorld::start(PushShape::CreateBranch).await;
+        world.github.seed_commit(FOREIGN, &[]);
+
+        let plan = CrashPlan::act_at(k, world.github.force_ref_setter(world.branch(), FOREIGN));
+        let resp = run_until_crash(
+            &plan,
+            dispatch_message(world.approve_message(), &world.state),
+        )
+        .await
+        .expect_completed("the rival mode never parks the handler");
+        assert!(plan.acted(), "the rival's move must fire at {label}");
+
+        let history = world.github.ref_history(world.branch());
+        match resp {
+            ServerMessage::StagedPushApproved { new_app_tip, .. } => {
+                saw_publish = true;
+                assert_eq!(
+                    history,
+                    vec![new_app_tip.as_str().to_string(), FOREIGN.to_string()],
+                    "a publish must have been the branch's creation at {label}",
+                );
+            }
+            ServerMessage::Error { .. } => {
+                saw_failure = true;
+                assert_eq!(
+                    history,
+                    vec![FOREIGN.to_string()],
+                    "a refusal must leave the rival's branch alone at {label}",
+                );
+                assert!(
+                    world.github.ref_write_requests().is_empty(),
+                    "the lease check must refuse before any ref write at {label}",
+                );
+                let attempts = world
+                    .state
+                    .audit
+                    .approve_attempts_for_push(world.request_id)
+                    .unwrap();
+                assert!(
+                    !attempts.is_empty()
+                        && attempts.iter().all(|a| matches!(
+                            a.state,
+                            GitPushApproveAttemptState::Resolved {
+                                outcome: GitPushApproveAttemptOutcome::PrePatchFailure { .. },
+                                ..
+                            }
+                        )),
+                    "a refusal must resolve PrePatchFailure at {label}: {attempts:?}",
+                );
+            }
+            other => panic!("unexpected reply at {label}: {other:?}"),
+        }
+    }
+    assert!(
+        saw_publish && saw_failure,
+        "the sweep over {n} points must observe both outcomes \
+         (publish: {saw_publish}, failure: {saw_failure})",
+    );
 }

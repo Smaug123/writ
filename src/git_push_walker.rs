@@ -1,14 +1,17 @@
 //! Find new commits in a guest’s Git bundle and recreate them on GitHub.
 //!
-//! Start with [`plan_fast_forward_via_rev_list`]. For example, suppose the branch
-//! points at commit A and a bundle adds B followed by C. The plan lists B, then
-//! C. The [`ShaMap`] already knows A because both repositories use the same ID
-//! for it.
+//! Start with [`plan_fast_forward_via_rev_list`]. For example, suppose the
+//! branch points at commit A and a bundle adds B followed by C. The plan lists
+//! B, then C. The [`ShaMap`] already knows A because both repositories use the
+//! same ID for it.
+//!
+//! For a push that creates a branch, use [`plan_branch_creation_via_rev_list`]
+//! instead. It lists the commits that aren't on any of GitHub's branches.
 //!
 //! [`replay_commits`] reads the bundle’s objects from a [`GitObjectSource`]. It
-//! uploads the files and trees, then recreates B with the requested trailers and
-//! signature. Those changes can give B a different ID. When recreating C, the
-//! walker uses the new ID of B as its parent.
+//! uploads the files and trees, then recreates B with the requested trailers
+//! and signature. Those changes can give B a different ID. When recreating C,
+//! the walker uses the new ID of B as its parent.
 //!
 //! Replay returns the new tip and the ID mappings. The caller still needs to
 //! update the branch. A signing or verification failure stops the replay before
@@ -443,8 +446,16 @@ pub enum FastForwardPlanError {
         expected_remote_head: String,
         bundle_tip: String,
     },
+    /// The new branch has no commits in common with GitHub. This also happens
+    /// if GitHub has no branches. Uploading it would copy a whole unrelated
+    /// repository.
+    #[error(
+        "bundle tip {bundle_tip} shares no history with any branch on GitHub; \
+         refusing to create a branch from unrelated history"
+    )]
+    UnrelatedHistory { bundle_tip: String },
     /// Git stops traversing history at shallow commits. Fetch the complete
-    /// ancestry of the expected remote tip before trying again.
+    /// ancestry of the commits on GitHub before trying again.
     #[error(
         "staging repo at {staging_repo} is shallow: `git rev-list --boundary` cannot \
          traverse past the shallow boundary so we cannot tell which bundle commits are \
@@ -466,12 +477,13 @@ pub enum FastForwardPlanError {
     RevListOutputTooLarge { cap: usize },
 }
 
-/// Plan how to replay a bundle that descends from `expected_remote_head`. Supply
-/// a bare staging repository containing both commits and their full history, and
-/// the path to the host’s Git executable.
+/// Plan how to replay a bundle that descends from `expected_remote_head`.
+/// Supply a bare staging repository containing both commits and their full
+/// history, and the path to the host’s Git executable. `expected_remote_head`
+/// must be reachable from a ref in that repository.
 ///
-/// If the tips match, return [`FastForwardPlan::AlreadyAtExpected`]. A rewind, a
-/// fork from an older ancestor or an unrelated history returns
+/// If the tips match, return [`FastForwardPlan::AlreadyAtExpected`]. A rewind,
+/// a fork from an older ancestor or an unrelated history returns
 /// [`FastForwardPlanError::DivergedHistory`].
 ///
 /// Each Git command has its own `step_timeout`. The listing of commits must fit
@@ -484,41 +496,15 @@ pub async fn plan_fast_forward_via_rev_list(
     step_timeout: Duration,
     stdout_byte_cap: usize,
 ) -> Result<FastForwardPlan, FastForwardPlanError> {
-    let shallow_invocation = build_is_shallow_invocation(staging_repo, git_program);
-    let shallow_stdout = clean_git::run_clean_git_capture_stdout(
-        &shallow_invocation,
-        step_timeout,
-        SMALL_STDOUT_CAP,
-        None,
-    )
-    .await?;
-    if parse_is_shallow_output(&shallow_stdout)? {
-        return Err(FastForwardPlanError::ShallowStagingRepo {
-            staging_repo: staging_repo.display().to_string(),
-        });
-    }
-
-    let invocation = build_rev_list_boundary_invocation(
+    let (commits, boundaries) = rev_list_past(
+        bundle_tip,
+        std::slice::from_ref(expected_remote_head),
         staging_repo,
         git_program,
-        bundle_tip,
-        expected_remote_head,
-    );
-    let stdout = match clean_git::run_clean_git_capture_stdout(
-        &invocation,
         step_timeout,
         stdout_byte_cap,
-        None,
     )
-    .await
-    {
-        Ok(stdout) => stdout,
-        Err(CleanGitError::StdoutCapExceeded { cap }) => {
-            return Err(FastForwardPlanError::RevListOutputTooLarge { cap });
-        }
-        Err(err) => return Err(err.into()),
-    };
-    let (commits, boundaries) = parse_rev_list_boundary_output(&stdout)?;
+    .await?;
 
     let diverged = || FastForwardPlanError::DivergedHistory {
         expected_remote_head: expected_remote_head.as_str().to_string(),
@@ -546,12 +532,137 @@ pub async fn plan_fast_forward_via_rev_list(
         return Err(diverged());
     }
 
+    Ok(FastForwardPlan::Replay {
+        commits,
+        seed: seed_from_boundaries(boundaries),
+    })
+}
+
+/// What to upload before creating a branch.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BranchCreationPlan {
+    /// Upload `commits`, then create the branch. The fields mean the same as in
+    /// [`FastForwardPlan::Replay`].
+    Replay {
+        commits: Vec<GitObjectId>,
+        seed: ShaMap,
+    },
+    /// GitHub already has `tip`, so there is nothing to upload. The branch
+    /// still has to be created.
+    AlreadyPublished { tip: GitObjectId },
+}
+
+/// Plan a push that creates a branch. Find the commits that `bundle_tip` can
+/// reach and none of `published_heads` can. Those need uploading, and the rest
+/// keep their IDs.
+///
+/// `published_heads` must be the branch tips that the broker itself read from
+/// GitHub. Don't use anything that the guest says about where its branch
+/// started. The staging repository must contain their full history, and a ref
+/// for each one.
+///
+/// Return [`FastForwardPlanError::UnrelatedHistory`] if the bundle has no
+/// commits in common with GitHub. The other arguments are the same as for
+/// [`plan_fast_forward_via_rev_list`].
+pub async fn plan_branch_creation_via_rev_list(
+    bundle_tip: &GitObjectId,
+    published_heads: &[GitObjectId],
+    staging_repo: &Path,
+    git_program: &Path,
+    step_timeout: Duration,
+    stdout_byte_cap: usize,
+) -> Result<BranchCreationPlan, FastForwardPlanError> {
+    let (commits, boundaries) = rev_list_past(
+        bundle_tip,
+        published_heads,
+        staging_repo,
+        git_program,
+        step_timeout,
+        stdout_byte_cap,
+    )
+    .await?;
+    if commits.is_empty() {
+        return Ok(BranchCreationPlan::AlreadyPublished {
+            tip: bundle_tip.clone(),
+        });
+    }
+    if boundaries.is_empty() {
+        return Err(FastForwardPlanError::UnrelatedHistory {
+            bundle_tip: bundle_tip.as_str().to_string(),
+        });
+    }
+    Ok(BranchCreationPlan::Replay {
+        commits,
+        seed: seed_from_boundaries(boundaries),
+    })
+}
+
+/// These commits are already on GitHub, so each one maps to itself.
+fn seed_from_boundaries(boundaries: Vec<GitObjectId>) -> ShaMap {
     let mut seed = ShaMap::new();
     for boundary in boundaries {
         seed.seed_commit_identity(boundary);
     }
+    seed
+}
 
-    Ok(FastForwardPlan::Replay { commits, seed })
+/// List the commits that `bundle_tip` can reach and none of the baselines can,
+/// parents first. Also return the commits just outside that list, which are the
+/// parents that GitHub already has.
+///
+/// Each baseline must be reachable from a ref in `staging_repo`, so that it is
+/// included in the commit graph. Otherwise the result can depend on commit
+/// dates.
+async fn rev_list_past(
+    bundle_tip: &GitObjectId,
+    baselines: &[GitObjectId],
+    staging_repo: &Path,
+    git_program: &Path,
+    step_timeout: Duration,
+    stdout_byte_cap: usize,
+) -> Result<(Vec<GitObjectId>, Vec<GitObjectId>), FastForwardPlanError> {
+    let shallow_invocation = build_is_shallow_invocation(staging_repo, git_program);
+    let shallow_stdout = clean_git::run_clean_git_capture_stdout(
+        &shallow_invocation,
+        step_timeout,
+        SMALL_STDOUT_CAP,
+        None,
+    )
+    .await?;
+    if parse_is_shallow_output(&shallow_stdout)? {
+        return Err(FastForwardPlanError::ShallowStagingRepo {
+            staging_repo: staging_repo.display().to_string(),
+        });
+    }
+
+    // Without a commit graph, Git uses commit dates to decide when to stop
+    // searching. If the dates are out of order, it can stop too early and list
+    // commits that GitHub already has. The commit graph gives it a reliable
+    // order.
+    clean_git::run_clean_git(
+        &build_commit_graph_invocation(staging_repo, git_program),
+        step_timeout,
+        None,
+    )
+    .await?;
+
+    let invocation =
+        build_rev_list_boundary_invocation(staging_repo, git_program, bundle_tip, baselines);
+    let stdout = match clean_git::run_clean_git_capture_stdout(
+        &invocation,
+        step_timeout,
+        stdout_byte_cap,
+        None,
+    )
+    .await
+    {
+        Ok(stdout) => stdout,
+        Err(CleanGitError::StdoutCapExceeded { cap }) => {
+            return Err(FastForwardPlanError::RevListOutputTooLarge { cap });
+        }
+        Err(err) => return Err(err.into()),
+    };
+    parse_rev_list_boundary_output(&stdout)
 }
 
 /// Build the `git -C <staging> rev-parse --is-shallow-repository`
@@ -594,30 +705,50 @@ fn parse_is_shallow_output(stdout: &[u8]) -> Result<bool, FastForwardPlanError> 
     }
 }
 
-/// Build the `git -C <staging> rev-list --topo-order --reverse
-/// --boundary ^<baseline> <bundle_tip>` invocation under the
-/// hardened clean-git environment.
-///
-/// Pure helper exposed for tests so the argv shape can be pinned
-/// without running git.
-fn build_rev_list_boundary_invocation(
-    staging_repo: &Path,
-    git_program: &Path,
-    bundle_tip: &GitObjectId,
-    baseline: &GitObjectId,
-) -> CleanGitInvocation {
+/// Build the `git -C <staging> commit-graph write --reachable` invocation,
+/// which indexes every commit that a ref can reach.
+fn build_commit_graph_invocation(staging_repo: &Path, git_program: &Path) -> CleanGitInvocation {
     CleanGitInvocation::new(
         git_program.to_path_buf(),
         [
             OsString::from("-C"),
             staging_repo.as_os_str().to_os_string(),
-            OsString::from("rev-list"),
-            OsString::from("--topo-order"),
-            OsString::from("--reverse"),
-            OsString::from("--boundary"),
-            OsString::from(format!("^{}", baseline.as_str())),
-            OsString::from(bundle_tip.as_str()),
+            OsString::from("commit-graph"),
+            OsString::from("write"),
+            OsString::from("--reachable"),
+            OsString::from("--no-progress"),
         ],
+        clean_git_config_env(),
+        Vec::new(),
+    )
+}
+
+/// Build the `git -C <staging> rev-list --topo-order --reverse --boundary
+/// ^<baseline>... <bundle_tip>` invocation. This is a separate function so that
+/// tests can check the arguments without running Git.
+fn build_rev_list_boundary_invocation(
+    staging_repo: &Path,
+    git_program: &Path,
+    bundle_tip: &GitObjectId,
+    baselines: &[GitObjectId],
+) -> CleanGitInvocation {
+    let mut args = vec![
+        OsString::from("-C"),
+        staging_repo.as_os_str().to_os_string(),
+        OsString::from("rev-list"),
+        OsString::from("--topo-order"),
+        OsString::from("--reverse"),
+        OsString::from("--boundary"),
+    ];
+    args.extend(
+        baselines
+            .iter()
+            .map(|baseline| OsString::from(format!("^{}", baseline.as_str()))),
+    );
+    args.push(OsString::from(bundle_tip.as_str()));
+    CleanGitInvocation::new(
+        git_program.to_path_buf(),
+        args,
         clean_git_config_env(),
         Vec::new(),
     )
@@ -775,6 +906,8 @@ pub(crate) fn render_replay_message(
     render_message(original, trailers, bundle_commit_sha)
 }
 
+#[cfg(test)]
+mod branch_creation_plan_tests;
 #[cfg(test)]
 mod fast_forward_plan_tests;
 #[cfg(test)]
