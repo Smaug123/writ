@@ -1,27 +1,13 @@
-//! Validated newtype for a SHA-256 digest expressed as 64 lowercase
-//! hexadecimal characters.
-//!
-//! Used wherever the wire carries a hash that a downstream verifier
-//! recomputes — most notably `SignedRunMetadata.prompt_sha256` and
-//! `SignedRunMetadata.output_envelope_sha256`, the two digests that
-//! bailiff (or any third party) re-derives to confirm a writ signature
-//! covers the bytes it claims to cover. Constructing the wrapper at
-//! the wire boundary means interior code can read `.as_str()` without
-//! re-asserting "is this really hex?"
-//!
-//! Validation is intentionally narrow: 64 chars, all in `[0-9a-f]`.
-//! Uppercase is rejected so two equal hashes always render to the same
-//! string — picking either case as canonical is arbitrary, but keeping
-//! exactly one case prevents accidental "valid signature, mismatched
-//! casing" comparisons.
+//! How Writ represents the SHA-256 digests of an agent's prompt and output. Using
+//! one spelling lets a verifier compare the recorded digest with one it computes
+//! from the original bytes.
 
 const SHA256_HEX_LEN: usize = 64;
 
 crate::validated_string! {
-    /// A SHA-256 digest as 64 lowercase hex characters. Text from the wire
-    /// enters via [`Sha256Hex::try_new`] (or its `FromStr` / `Deserialize`
-    /// equivalents); a digest this process computed enters via
-    /// [`Sha256Hex::from_digest`], which cannot fail.
+    /// A SHA-256 digest written as exactly 64 lowercase hexadecimal characters. Use
+    /// [`Sha256Hex::try_new`] for text or [`Sha256Hex::from_digest`] for a computed
+    /// digest. Uppercase letters are rejected.
     pub struct Sha256Hex;
     error = Sha256HexError;
     constructor = try_new;
@@ -42,9 +28,7 @@ fn validate_sha256_hex(s: &str) -> Result<(), Sha256HexError> {
 }
 
 impl Sha256Hex {
-    /// The canonical rendering of a raw 32-byte digest. Infallible by
-    /// construction, so hashing code never round-trips through `try_new`
-    /// and an `expect` to say what the type already guarantees.
+    /// Format the 32 bytes of a digest as lowercase hexadecimal.
     pub fn from_digest(digest: &[u8; 32]) -> Self {
         const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut out = String::with_capacity(SHA256_HEX_LEN);
@@ -56,6 +40,8 @@ impl Sha256Hex {
     }
 }
 
+/// The digest text had the wrong length or contained a character outside `0–9` and
+/// `a–f`.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum Sha256HexError {
     #[error("sha256 hex must be {expected} characters, got {got}")]

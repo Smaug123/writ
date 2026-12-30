@@ -1,36 +1,6 @@
-//! Workflow function that drives `bailiff plan review`:
-//! read the planner's submission note, fetch + verify the signed
-//! envelope it points to, decode the planner's stdout as the plan
-//! body, compose the reviewer's effective prompt, open a writ
-//! session, run the reviewer agent, persist a
-//! [`crate::bailiff_plan_note::ReviewNote`] in bailiff's repo, close
-//! the session.
-//!
-//! Sibling to [`crate::bailiff_plan_submit`]: the post-`OpenSession`
-//! contract is identical (close-on-error on every later failure). The
-//! pre-RPC chain reads back one of bailiff's own writ-signed envelopes
-//! to compose the reviewer's prompt; every step of the trip from
-//! `SignedRunEnvelope` → `OutputEnvelope` → UTF-8 stdout has a variant
-//! of [`ReadPlanBodyError`].
-//!
-//! # Composition
-//!
-//! The reviewer prompt is `reviewer_instructions` + the separator
-//! [`crate::bailiff_stage::PlanBodyStage::Review`] names
-//! (`# Proposed plan`) + the plan body bytes, joined inline (rather
-//! than re-wrapping the bytes in a structured plan-body type first) to
-//! avoid unwrapping them again for signing.
-//!
-//! # Error handling
-//!
-//! Pre-RPC failures (read-side and prompt composition) return
-//! without ever opening a writ session, so writ's audit log stays
-//! clean. After the session opens, every failure path attempts to
-//! close the session before returning. A close-during-cleanup
-//! failure is suppressed in favour of the original error — the
-//! original is always the more actionable one. Returning a
-//! close-only failure is still surfaced when the workflow itself
-//! succeeded.
+//! Ask a reviewer to assess a submitted plan. The operator uses the review to
+//! decide whether to accept the plan. Only the original plan and the
+//! operator’s instructions go to an implementer.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -55,92 +25,55 @@ use writ::run_verify::AllowedSigners;
 use writ::vm_git::GitObjectId;
 use writ::writ_client::{RunAgentCompleted, WritClient, WritClientError};
 
-/// Inputs to [`submit_review`]. Mirror of [`crate::bailiff_plan_submit::SubmitPlanInputs`]
-/// with `plan_id` non-optional (the plan must already exist) and
-/// `reviewer_instructions` carrying the operator's prompt — the
-/// composed prompt is built inside [`submit_review`] and never appears
-/// on the input struct.
+/// The plan to review and the settings for a new reviewer session.
 #[derive(Debug)]
 pub struct SubmitReviewInputs {
-    /// Plan to review. The submission note must already exist under
-    /// [`crate::bailiff_plan_note::plan_notes_ref`]`(plan_id)` or
-    /// [`submit_review`] surfaces [`SubmitReviewError::IllegalTransition`].
+    /// The ID returned by
+    /// [`submit_plan`](crate::bailiff_plan_submit::submit_plan). Each plan
+    /// can be reviewed once.
     pub plan_id: PlanId,
-    /// Reviewer instructions the operator authored. The composed
-    /// prompt is `reviewer_instructions` + separator + plan body;
-    /// the boundary byte-cap check fires on the *composed* prompt,
-    /// so a near-cap reviewer prompt can still overflow even though
-    /// it parsed cleanly here.
+    /// What to ask the reviewer. Leave room in the prompt for the verified
+    /// plan and its heading.
     pub reviewer_instructions: AgentPrompt,
-    /// Capabilities granted to the reviewer run. Today the CLI
-    /// builds a single-element `Vec` with `WorkspaceRead` on the
-    /// reviewer's target repo; the field is a `Vec` because the wire
-    /// shape is and a future stage may grant several.
+    /// Permissions requested for the reviewer. The CLI requests only
+    /// `WorkspaceRead` for the selected repository.
     pub capabilities: Vec<CapabilitySet>,
-    /// Opaque tag bailiff sends on `RunAgent`. Writ stores it
-    /// verbatim in its audit row and on the review note in bailiff's
-    /// repo; useful for cross-correlation, never policy-interpreted.
-    ///
-    /// Parsed at bailiff's CLI boundary, so a purpose writ would refuse
-    /// fails before any session is opened or audit row spent.
+    /// A label that identifies the run in both writ’s audit log and bailiff’s
+    /// note.
     pub purpose: RunPurpose,
-    /// Notes ref bailiff asks writ to write the reviewer envelope
-    /// to. Today this is always `refs/notes/writ/v1/agent-outputs`;
-    /// surfacing it as a parameter (rather than a constant) keeps
-    /// the function honest about the same ref bailiff later passes
-    /// to [`crate::bailiff_plan_write::write_stage_note`].
+    /// The Git notes ref for the planner’s signed result and this run’s
+    /// result. Use the same ref you supplied at submission.
     pub writ_output_ref: NotesRef,
-    /// Optional human-readable session label. Stored on writ's audit
-    /// session row; informational only.
+    /// An optional label for finding the session in writ’s audit log.
     pub session_label: Option<String>,
-    /// Optional coarse agent identity. Writ uses it for GitHub-App
-    /// selection on credential mints; with a `WorkspaceRead`-only
-    /// capability set the field is unused, but is plumbed so a
-    /// future review run that mints GitHub credentials can pass it
-    /// without a downstream refactor.
+    /// The identity to supply when opening the session. Writ may require it
+    /// when a GitHub App registry is configured.
     pub session_agent_kind: Option<AgentKind>,
-    /// Optional model identifier (e.g. `"claude-opus-4-7"`). Stored
-    /// on writ's audit session row alongside `agent_kind`.
+    /// The model name to record on the session.
     pub session_agent_model: Option<String>,
 }
 
-/// Outcome of a successful [`submit_review`] call. Carries the
-/// inputs a caller needs to refer back to the persisted artefacts
-/// without re-deriving them.
+/// The saved review and the writ run that produced it.
 #[derive(Clone, Debug)]
 pub struct SubmitReviewOutcome {
-    /// The plan id reviewed (passed through from
-    /// [`SubmitReviewInputs::plan_id`]; surfaced again so the CLI
-    /// can print it without juggling the input back to the call
-    /// site).
+    /// The plan the reviewer assessed.
     pub plan_id: PlanId,
-    /// Bailiff-side OID where the review note is attached. The
-    /// deterministic seed-blob OID
-    /// [`crate::bailiff_plan_note::plan_review_seed_blob_bytes`]
-    /// hashes to; callable readers can recompute it but having it
-    /// on the result avoids the recomputation.
+    /// The object in bailiff’s repository that the review note is attached
+    /// to.
     pub review_note_oid: GitObjectId,
-    /// Writ's session id for the *reviewer run only* — the
-    /// authority/audit window writ minted for this `RunAgent` call,
-    /// closed on the happy path before this outcome is returned.
-    /// Surfaced so callers can correlate the run with writ's audit
-    /// row; not a handle later workflow stages reuse.
+    /// The reviewer’s session in writ’s audit log.
     pub reviewer_session_id: SessionId,
-    /// What writ returned for the reviewer run — the OID of the
-    /// signed envelope note in writ's repo, plus the signed metadata
-    /// and signature. Lets a caller verify or display the run
-    /// without a second round-trip.
+    /// The object ID of writ’s output, the signed metadata and the signature.
     pub run: RunAgentCompleted,
 }
 
-/// Drive the full plan-review workflow against a live writ broker.
+/// Run a reviewer on a submitted plan and record the result. Bailiff fetches
+/// the planner’s output from `writ_repo_path` and verifies it against
+/// `allowed_signers` before opening the reviewer’s session. The reviewer sees
+/// your instructions followed by a `Proposed plan` heading and the plan text.
 ///
-/// Three phases from [`crate::bailiff_stage`], composed: gate, compose
-/// the prompt from the verified plan body, then run under a session
-/// bailiff owns. The plan lock
-/// [`crate::bailiff_stage::open_plan_stage`] returns is held until this
-/// function returns, so the gate and the eventual note write cannot be
-/// interleaved by another workflow — in this process or another.
+/// Bailiff verifies the review before recording it. If only closing the
+/// reviewer’s session fails, the review has already been saved.
 pub async fn submit_review(
     client: &WritClient,
     bailiff_repo: Arc<NotesRepo>,
@@ -148,9 +81,8 @@ pub async fn submit_review(
     allowed_signers: AllowedSigners,
     inputs: SubmitReviewInputs,
 ) -> Result<SubmitReviewOutcome, SubmitReviewError> {
-    // `Review` is legal from `Submitted` only: reviewer feedback is an
-    // input to the verdict, so a plan that already has one is past this
-    // stage.
+    // Keep the guard through the write so two callers can’t both start a
+    // review.
     let plan_id = inputs.plan_id;
     let mut guard = open_plan_stage(
         bailiff_repo,
@@ -159,10 +91,7 @@ pub async fn submit_review(
     )
     .await?;
 
-    // Pre-RPC: read the submission note, fetch+verify+decode the
-    // planner envelope, splice the plan body under `# Proposed plan`.
-    // Done before opening a session so a missing or unverifiable
-    // submission never burns a writ audit row.
+    // A bad submission should fail before we open a session.
     let reviewer_prompt = compose_with_plan_body(
         &mut guard,
         writ_repo_path,
@@ -205,9 +134,6 @@ pub async fn submit_review(
     })
 }
 
-/// Total map from the gate phase's failures onto this workflow's. All
-/// four variants are produced by [`open_plan_stage`] for every caller,
-/// so the match is exhaustive with no unreachable arm.
 impl From<OpenPlanStageError> for SubmitReviewError {
     fn from(source: OpenPlanStageError) -> Self {
         match source {
@@ -221,8 +147,6 @@ impl From<OpenPlanStageError> for SubmitReviewError {
     }
 }
 
-/// Total map from the prompt-composition phase's failures onto this
-/// workflow's.
 impl From<ComposePlanPromptError> for SubmitReviewError {
     fn from(source: ComposePlanPromptError) -> Self {
         match source {
@@ -234,8 +158,6 @@ impl From<ComposePlanPromptError> for SubmitReviewError {
     }
 }
 
-/// Total map from the owned-session run phase's failures onto this
-/// workflow's.
 impl From<OwnedSessionRunError> for SubmitReviewError {
     fn from(source: OwnedSessionRunError) -> Self {
         match source {
@@ -263,123 +185,74 @@ impl From<OwnedSessionRunError> for SubmitReviewError {
     }
 }
 
-/// Tagged failure modes of [`submit_review`]. Pre-RPC variants
-/// return before any writ session is opened; post-RPC variants
-/// carry the [`SessionId`] [`submit_review`] minted, and by the
-/// time the variant is returned, [`submit_review`] has *attempted*
-/// to close that session. `CloseSession` is the one variant where
-/// the close itself failed — the session may still be open.
+/// Why the review failed. If a session was opened, bailiff tries to close it
+/// before returning the error.
 #[derive(Debug, Error)]
 pub enum SubmitReviewError {
-    /// This plan's lock could not be taken — another bailiff process
-    /// is working on it, or the lockfile is unusable. Pre-RPC: no
-    /// session was opened and no note was read.
+    /// Bailiff couldn’t acquire the plan lock. A busy lock causes a wait.
     #[error("locking plan: {0}")]
     PlanLock(#[source] PlanGuardError),
-    /// The `spawn_blocking` task that owns the pre-RPC read chain
-    /// panicked or was cancelled. Surfaces separately from
-    /// `ReadPlanNote` / `ReadPlanEnvelope` because the cause is a
-    /// tokio-runtime condition, not a bailiff/writ contract
-    /// violation. Pre-RPC: no session was opened.
+    /// The task reading the plan panicked or was cancelled.
     #[error("plan-body read task failed: {0}")]
     ReadTaskFailed(#[source] JoinError),
-    /// [`crate::bailiff_plan_read::read_plan_note`] returned an error.
-    /// The gate has already
-    /// passed by the time this read runs, so this is "bailiff's repo
-    /// broke between two reads", not "the plan is in the wrong
-    /// state" — that is [`Self::IllegalTransition`]. Pre-RPC.
+    /// Bailiff couldn’t read the local submission.
     #[error("reading the plan submission note failed: {0}")]
     ReadPlanNote(#[source] ReadPlanError),
-    /// Reading the four notes to determine the plan's state failed.
-    /// Distinct from [`Self::IllegalTransition`] (the state was read
-    /// fine and forbids the stage) so the operator can tell
-    /// "bailiff's repo is broken" from "this plan is not ready".
-    /// Pre-RPC.
+    /// Bailiff couldn’t read the notes that determine the plan’s state.
     #[error("reading the plan's state failed: {0}")]
     ReadPlanState(#[source] SummarizePlanError),
-    /// The plan is not in a state from which `review` may run.
-    ///
-    /// Replaces `PlanSubmissionMissing`, and additionally catches the
-    /// case the old gate missed entirely: reviewing a plan whose
-    /// decision is `rejected`, or one with no verdict yet. Pre-RPC:
-    /// no session was opened.
+    /// A review requires a submitted plan with no previous review.
     #[error("plan {plan_id}: {source}")]
     IllegalTransition {
         plan_id: PlanId,
         #[source]
         source: IllegalTransition,
     },
-    /// The fetch / verify / decode chain that extracts the plan
-    /// body from the planner envelope failed. The wrapped
-    /// [`ReadPlanBodyError`] names the specific step. Pre-RPC.
+    /// Bailiff couldn’t retrieve a complete, verified plan from writ.
     #[error("reading the planner envelope failed: {0}")]
     ReadPlanEnvelope(#[source] ReadPlanBodyError),
-    /// The composed reviewer prompt (`reviewer_instructions` +
-    /// separator + `plan_body`) exceeded
-    /// [`writ::agent_run::MAX_AGENT_PROMPT_BYTES`]. Either the
-    /// reviewer instructions are large, the plan body is large, or
-    /// both — the operator's recourse is to narrow one side.
-    /// Pre-RPC.
+    /// The combined instructions and plan failed validation, for example
+    /// because the prompt was too long.
     #[error("composing the reviewer prompt failed: {0}")]
     ComposeReviewerPrompt(#[source] AgentPromptError),
-    /// The initial `OpenSession` RPC failed. Workflow never
-    /// started; no cleanup needed.
+    /// Writ couldn’t open a session.
     #[error("opening writ session failed: {0}")]
     OpenSession(#[source] WritClientError),
-    /// The `RunAgent` RPC failed. The session was closed before
-    /// returning this error so writ's audit log shows the workflow
-    /// ended cleanly.
+    /// Writ couldn’t complete the request to run the reviewer.
     #[error("RunAgent RPC failed (session {session_id}): {source}")]
     RunAgent {
         session_id: SessionId,
         #[source]
         source: WritClientError,
     },
-    /// The broker stamped a different session id into the signed
-    /// metadata than the one we asked it to bind. Indicates the
-    /// broker is at a wire version that ignores the `session_id`
-    /// field — the envelope is unusable because it can't be
-    /// correlated to our audit row. The session bailiff opened was
-    /// closed before this error returned; no bailiff-side review
-    /// note is written.
+    /// The signed result belongs to a different session. Bailiff refused to
+    /// record it.
     #[error(
         "broker returned signed metadata bound to session {returned_session_id}, \
          expected {session_id}"
     )]
     SessionIdMismatch {
-        /// The session id bailiff opened and passed in `RunAgent`.
+        /// The session bailiff opened.
         session_id: SessionId,
-        /// The session id the broker actually stamped into the
-        /// signed metadata.
+        /// The session in writ’s signed result.
         returned_session_id: SessionId,
     },
-    /// Fetch/verify/write of the bailiff-side review note failed.
-    /// Writ already ran the reviewer agent and signed the envelope,
-    /// so an operator can re-attempt the review-note write against
-    /// the same envelope without re-running the agent. Includes the
-    /// idempotency-conflict case
-    /// ([`crate::bailiff_plan_write::WriteStageNoteError::AlreadyRecorded`]).
+    /// The reviewer ran, but bailiff couldn’t verify or save the review.
     #[error("writing the bailiff-side review note failed (session {session_id}): {source}")]
     WriteReviewNote {
         session_id: SessionId,
         #[source]
         source: WriteStageNoteError,
     },
-    /// The `spawn_blocking` task that owns the `write_review_note`
-    /// call panicked or was cancelled. Surfaces separately from
-    /// `WriteReviewNote` because the cause is a tokio-runtime
-    /// condition, not a bailiff/writ contract violation.
+    /// The task writing the note panicked or was cancelled. Inspect the plan
+    /// before trying again.
     #[error("review-note write task failed (session {session_id}): {source}")]
     WriteTaskFailed {
         session_id: SessionId,
         #[source]
         source: JoinError,
     },
-    /// The review note was written but the closing `CloseSession`
-    /// failed. The workflow's persistent state (the review note in
-    /// bailiff's repo) is already in place; this is a session-row
-    /// cleanup failure that an operator can ignore in most cases,
-    /// but the variant surfaces it so scripts can react if needed.
+    /// Bailiff saved the review but couldn’t close the reviewer’s session.
     #[error("closing writ session {session_id} after review submit failed: {source}")]
     CloseSession {
         session_id: SessionId,
@@ -390,12 +263,8 @@ pub enum SubmitReviewError {
 
 #[cfg(test)]
 mod end_to_end_tests {
-    //! End-to-end against a real writ broker. Pattern mirrors
-    //! [`crate::bailiff_plan_submit::end_to_end_tests`]: bring up
-    //! the broker, plant a planner envelope so a submission note
-    //! can be recorded, drive `submit_review`, assert the review
-    //! note lands in bailiff's repo and the session row in writ's
-    //! audit log transitions open → closed.
+    //! Use a real writ broker to check the review note and the reviewer’s
+    //! session.
     use std::sync::Arc;
     use std::time::Duration;
     use writ::test_support::{
@@ -421,8 +290,7 @@ mod end_to_end_tests {
     use writ::test_support::ED25519_SIGNING_PEM as SIGNING_PEM;
     use writ::test_support::ED25519_SIGNING_PUB as SIGNING_PUB;
 
-    /// Build a broker, return (state, socket path, broker join
-    /// handle). Reused across the three end-to-end tests.
+    /// Start the broker used by this test.
     async fn spawn_broker(
         tmp: &tempfile::TempDir,
         signing_key: WritSigningKey,
@@ -443,14 +311,7 @@ mod end_to_end_tests {
         (state, socket_path, broker_task)
     }
 
-    /// Run `submit_plan` against the broker so a submission note is
-    /// recorded in bailiff's repo. Returns the plan id and bailiff
-    /// repo handle so the caller can drive a `submit_review` against
-    /// the same plan.
-    /// Plant an accepted decision note so the plan reaches
-    /// `PlanState::Accepted`, the only state `review` is legal from.
-    /// Written through `write_decision_note` so the on-disk shape
-    /// matches what `bailiff plan decide` produces.
+    /// Submit a plan through writ so the reviewer has a signed plan to read.
     async fn record_acceptance(bailiff: &Arc<NotesRepo>, plan_id: PlanId) {
         let bailiff = Arc::clone(bailiff);
         let note = DecisionNote {
@@ -502,10 +363,8 @@ mod end_to_end_tests {
         plan_id
     }
 
-    /// Happy path: submit a plan first (so bailiff has a submission
-    /// note to read), then drive `submit_review`. The review note
-    /// must decode from bailiff's repo and reference the reviewer's
-    /// writ-side OID; the reviewer's session must close.
+    // The stored note should point to the reviewer’s result and the session
+    // should be closed.
     #[tokio::test]
     async fn submit_review_round_trips_through_open_run_write_close() {
         let tmp = tempfile::tempdir().unwrap();
@@ -518,9 +377,8 @@ mod end_to_end_tests {
         let allowed = AllowedSigners::from_openssh_lines(SIGNING_PUB).unwrap();
         let client = WritClient::new(&socket_path);
 
-        // `cat` echoes its stdin to stdout — submitting "the plan
-        // body" produces an envelope whose stdout *is* "the plan
-        // body". This is the round-trip property D2 hangs on.
+        // The planner is `cat`, so the instructions we submit become the plan
+        // text.
         let plan_body = "# Plan\n\nReplace bar with baz.\n";
         let plan_id =
             record_submission(&bailiff, &client, &writ_repo_path, &allowed, plan_body).await;
@@ -596,8 +454,7 @@ mod end_to_end_tests {
         broker_task.stop().await;
     }
 
-    /// A plan that already carries a verdict is past `review`, and the
-    /// refusal says so rather than pointing at a later stage.
+    // A decision rules out another review.
     #[tokio::test]
     async fn submit_review_refuses_a_decided_plan_before_opening_a_session() {
         let tmp = tempfile::tempdir().unwrap();
@@ -680,10 +537,7 @@ mod end_to_end_tests {
         broker_task.stop().await;
     }
 
-    /// Pre-RPC: `submit_review` against a plan id that has no
-    /// submission note returns `IllegalTransition` *without
-    /// opening a session*. Verified by inspecting writ's audit log:
-    /// no session row should exist for an id that was never opened.
+    // An unused plan ID must fail before writ is contacted.
     #[tokio::test]
     async fn submit_review_returns_plan_submission_missing_without_opening_session() {
         let tmp = tempfile::tempdir().unwrap();
@@ -737,24 +591,12 @@ mod end_to_end_tests {
             }
             other => panic!("expected IllegalTransition, got: {other:?}"),
         }
-        // The variant alone witnesses that `open_session` was never
-        // reached: `submit_review` gates strictly before the
-        // `client.open_session` call.
 
         broker_task.stop().await;
     }
 
-    /// Second `submit_review` against an already-reviewed plan is
-    /// refused *before any RPC*, and the first review note survives.
-    ///
-    /// `Review` is illegal from `Reviewed`, so the duplicate costs no
-    /// session and no agent run.
-    ///
-    /// `SubmitReviewError::WriteReviewNote { source:
-    /// ReviewAlreadyRecorded }` is consequently unreachable through the
-    /// workflow: the workflow-held [`PlanGuard`] means nothing, in this
-    /// process or another, can attach a review note between this gate
-    /// and the write. The write-side check stays as the backstop.
+    // A second review must stop before starting another agent. The first note
+    // must still point to the original reviewer’s result.
     #[tokio::test]
     async fn submit_review_refuses_a_duplicate_before_opening_a_session() {
         let tmp = tempfile::tempdir().unwrap();
@@ -827,10 +669,7 @@ mod end_to_end_tests {
             other => panic!("expected IllegalTransition, got: {other:?}"),
         }
 
-        // Witness that no second run happened: the first reviewer's
-        // session is still the only one, and it is closed. A
-        // post-RPC rejection would have left a second, distinct
-        // session id in the audit log.
+        // The original reviewer’s session should still be the one recorded.
         let first_session = first.reviewer_session_id;
         let audit = Arc::clone(&state.audit);
         let session_row = tokio::task::spawn_blocking(move || audit.get_session(first_session))

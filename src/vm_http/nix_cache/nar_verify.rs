@@ -1,7 +1,6 @@
-//! Verifying a NAR body against the metadata admitted from its narinfo: the
-//! admitted-NAR descriptor, the declared/observed length checks, and the
-//! (optionally xz-/zstd-decompressing) hash+size verification that runs on the
-//! blocking pool. Pure given its inputs apart from the `spawn_blocking` hop.
+//! Check an upstream Nix archive (NAR) against its signed metadata. HTTP
+//! `Content-Length` describes the bytes transferred. `NarSize` and `NarHash`
+//! describe the archive after decompression.
 
 use crate::nix_binary_cache::{
     NixCacheNarFileName, NixNarBodyHashError, NixNarCompression, NixNarHash, NixNarInfo, NixNarSize,
@@ -10,17 +9,13 @@ use writ_core::byte_size::ByteSize;
 
 const XZ_DECODER_MEMLIMIT_OVERHEAD: u64 = 16 * 1024 * 1024;
 
-/// The zstd decode-window ceiling we admit, as a `windowLog` (log2 of the
-/// window size in bytes). It cannot be derived from `max_nar_bytes`:
-/// cache.nixos.org's zstd NARs come from a streaming compressor that advertises
-/// `windowLog = 21` (a 2 MiB window) *regardless* of the NAR's own size, so a
-/// size-derived ceiling would reject real content. We instead match libzstd's
-/// own default limit (`ZSTD_WINDOWLOG_LIMIT_DEFAULT`), so the broker accepts
-/// exactly the frames the guest's Nix would and refuses (rather than allocates)
-/// any larger declared window — bounding peak decoder window memory at
-/// 2^27 = 128 MiB per decode.
+/// Largest zstd window, expressed as the base-2 logarithm of its size in bytes.
+/// The libzstd default allows 128 MiB per decoder. A limit based on the archive
+/// size would reject valid small files. For example, the streaming compressor on
+/// `cache.nixos.org` can request a 2 MiB window even for a tiny NAR.
 pub(super) const ZSTD_DECODER_WINDOW_LOG_MAX: u32 = 27;
 
+/// Expected download and contents from a `.narinfo` file the broker has accepted.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct VmHttpNixCacheAdmittedNar {
     pub(super) file: NixCacheNarFileName,
@@ -30,6 +25,7 @@ pub(super) struct VmHttpNixCacheAdmittedNar {
 }
 
 impl VmHttpNixCacheAdmittedNar {
+    /// Keep the metadata needed to check the archive when the guest asks for it.
     pub(super) fn from_narinfo(narinfo: &NixNarInfo) -> Self {
         Self {
             file: narinfo.nar_file().clone(),
@@ -40,17 +36,20 @@ impl VmHttpNixCacheAdmittedNar {
     }
 }
 
+/// Missing or excessive `Content-Length` on the upstream response.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(super) enum VmHttpNixCacheNarLengthError {
     Missing,
     TooLarge { max: u64, actual: u64 },
 }
 
+/// The download length differs from the advertised `Content-Length`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(super) enum VmHttpNixCacheNarBodyLengthError {
     Mismatch { expected: u64, actual: u64 },
 }
 
+/// Why the broker could not verify the decoded archive.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub(super) enum VmHttpNixCacheNarVerifyError {
     #[error("NAR verification task failed: {message}")]
@@ -63,6 +62,7 @@ pub(super) enum VmHttpNixCacheNarVerifyError {
     Hash(#[from] NixNarBodyHashError),
 }
 
+/// Require a declared download size within the configured byte limit.
 pub(super) fn validate_nar_content_length(
     content_length: Option<ByteSize>,
     max: ByteSize,
@@ -79,6 +79,7 @@ pub(super) fn validate_nar_content_length(
     Ok(content_length)
 }
 
+/// Compare the bytes received with the declared length before decompression.
 pub(super) fn validate_nar_body_length(
     actual: ByteSize,
     expected: ByteSize,
@@ -121,6 +122,8 @@ impl VmHttpNixCacheNarVerifyError {
     }
 }
 
+/// Check the archive on a blocking worker and return the original bytes, still
+/// compressed if the upstream compressed them.
 pub(super) async fn verify_nar_body_on_blocking_thread(
     admission: VmHttpNixCacheAdmittedNar,
     body: Vec<u8>,
@@ -136,6 +139,9 @@ pub(super) async fn verify_nar_body_on_blocking_thread(
     })?
 }
 
+/// Decode if necessary, then compare the size and hash with the accepted
+/// metadata. The caller must already have bounded the download and declared
+/// `NarSize`.
 pub(super) fn verify_nar_body(
     admission: &VmHttpNixCacheAdmittedNar,
     body: &[u8],
@@ -144,18 +150,14 @@ pub(super) fn verify_nar_body(
     match admission.compression {
         NixNarCompression::None => verify_raw_nar_body(admission, body),
         NixNarCompression::Xz => {
-            // Peak memory is bounded by compressed Content-Length plus signed
-            // NarSize plus the explicit decoder-state memlimit below;
-            // decompression runs on the blocking pool because xz is
-            // synchronous and can be CPU-heavy on hostile input.
+            // Budget for the download, decoded bytes and the xz decoder's own
+            // memory separately.
             let raw_body = decode_xz_nar_body(body, admission.nar_size.get(), max_nar_bytes)?;
             verify_raw_nar_body(admission, &raw_body)
         }
         NixNarCompression::Zstd => {
-            // As for xz: the decoded output is capped at the signed NarSize by
-            // the read loop, and the decoder's own window buffer is bounded by
-            // an explicit windowLog ceiling (a frame declaring a larger window
-            // is rejected, not allocated). See `ZSTD_DECODER_WINDOW_LOG_MAX`.
+            // The read limit bounds the output. The window limit also bounds the
+            // decoder's own buffer.
             let raw_body = decode_zstd_nar_body(body, admission.nar_size.get())?;
             verify_raw_nar_body(admission, &raw_body)
         }

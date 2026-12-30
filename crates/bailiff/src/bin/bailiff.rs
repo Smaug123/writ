@@ -1,25 +1,5 @@
-//! `bailiff` — the workflow orchestrator that drives plan submission,
-//! review, decision, and implementation on top of writ's `RunAgent`
-//! RPC.
-//!
-//! The workflows live in the library; this binary is the thin CLI
-//! layer that resolves paths, parses flags, and prints the resulting
-//! id or OID. `bailiff plan submit` opens a writ session, runs the
-//! planner agent, verifies writ's signed envelope, and persists a
-//! [`bailiff::bailiff_plan_note::PlanNote`] in bailiff's own bare repo
-//! ([`bailiff::bailiff_plan_submit::submit_plan`]). `bailiff plan
-//! review` reads the submission note, runs the reviewer agent through
-//! writ, and persists a [`bailiff::bailiff_plan_note::ReviewNote`].
-//! `bailiff plan implement` mirrors review but grants the implementer
-//! agent `WorkspaceWrite`, composes the operator's feature prompt with
-//! the verified plan body, and persists an
-//! [`bailiff::bailiff_plan_note::ImplementNote`].
-//!
-//! Paths default to the same XDG convention `docs/design/broker.md`
-//! pins for writ, mirrored under `bailiff/`:
-//! `$XDG_DATA_HOME/bailiff/repo` for bailiff's bare repo and
-//! `$XDG_DATA_HOME/writ/repo` for the writ-owned repo bailiff
-//! fetches from. `--bailiff-repo` and `--writ-repo` override either.
+//! The `bailiff plan` commands run agents through writ, record your decision
+//! and let you inspect the results.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -50,19 +30,18 @@ use writ::run_verify::AllowedSigners;
 use writ::vm_git::{AgentVmWorkspaceBootstrap, GitCloneRepo, WorkspaceWarmMode};
 use writ::writ_client::WritClient;
 
-/// Notes ref writ writes the signed envelope to. Bailiff is the
-/// consumer here: it names the ref in `RunAgent` and reads from the
-/// same ref under writ's namespace after fetch. The slice-B4 pinned
-/// design fixes this as the v1 convention; bumping it is a coordinated
-/// `writ/v1` → `writ/v2` change handled in a future slice.
+/// The Git notes ref where writ stores signed agent results. Bailiff asks
+/// writ to use this ref and reads from the same ref after fetching.
 const WRIT_OUTPUT_REF: &str = "refs/notes/writ/v1/agent-outputs";
 
 #[derive(Parser)]
-#[command(name = "bailiff", about = "bailiff workflow orchestrator")]
+#[command(
+    name = "bailiff",
+    about = "Draft, review and implement plans with agents run by writ"
+)]
 struct Args {
-    /// Path to the writ broker Unix socket. Falls back to
-    /// `writ::config::default_paths::SOCKET` if neither the flag nor `WRIT_SOCKET`
-    /// is set, matching the writ CLI's resolution order.
+    /// Unix socket for writd. Defaults to $XDG_RUNTIME_DIR/writ/writd.sock
+    /// or, if XDG_RUNTIME_DIR is unset, ~/.local/run/writ/writd.sock.
     #[arg(long, env = "WRIT_SOCKET")]
     socket: Option<PathBuf>,
 
@@ -72,350 +51,228 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Plan workflows: submit / decide / review / implement, plus
-    /// the read-only list / show verbs.
+    /// Submit, review, decide on and implement plans, or inspect the results.
     Plan {
         #[command(subcommand)]
         action: PlanCmd,
     },
 }
 
-/// The flags every agent-run verb (`submit`, `review`, `implement`) takes:
-/// the prompt, the repo the agent works in, and the two repos plus signer
-/// list bailiff reads envelopes with. [`WorkflowArgs::open`] reads and
-/// validates all of them before the verb's first RPC.
+/// Options shared by the three commands that run agents.
 #[derive(clap::Args)]
 struct WorkflowArgs {
-    /// File containing the agent's prompt. The bytes are read once and
-    /// validated through [`AgentPrompt::try_new`]; `submit` passes them to
-    /// writ verbatim, while `review` and `implement` compose them with the
-    /// verified plan body first.
+    /// UTF-8 file containing instructions for the agent. Reviewers and
+    /// implementers also get the verified plan after these instructions.
     #[arg(long)]
     prompt_file: PathBuf,
-    /// Repository the agent works in, in `owner/name` form. `submit` and
-    /// `review` grant a single `WorkspaceRead` capability on it;
-    /// `implement` grants `WorkspaceWrite`, which is what lets the
-    /// implementer push.
+    /// Repository for the agent to work in, in owner/name form. Planners and
+    /// reviewers get read access. Implementers can propose changes for
+    /// approval.
     #[arg(long)]
     repo: String,
-    /// Path to bailiff's bare git repo. Defaults to
-    /// `$XDG_DATA_HOME/bailiff/repo` (or `~/.local/share/bailiff/repo` if
-    /// `XDG_DATA_HOME` is unset). Created on first use via
-    /// [`NotesRepo::init_or_open`].
+    /// Bailiff’s bare Git repository. Bailiff creates it on first use.
+    /// Defaults to $XDG_DATA_HOME/bailiff/repo or, if XDG_DATA_HOME is unset,
+    /// ~/.local/share/bailiff/repo.
     #[arg(long)]
     bailiff_repo: Option<PathBuf>,
-    /// Path to writ's bare git repo. Defaults to `$XDG_DATA_HOME/writ/repo`.
-    /// Bailiff fetches writ's notes namespace from this path (`review` and
-    /// `implement` twice: once to read the planner's envelope, once after
-    /// the run to verify the new envelope); it does not write to it.
+    /// Writ’s bare Git repository. Bailiff fetches signed results from here.
+    /// Defaults to $XDG_DATA_HOME/writ/repo or, if XDG_DATA_HOME is unset,
+    /// ~/.local/share/writ/repo.
     #[arg(long)]
     writ_repo: Option<PathBuf>,
-    /// OpenSSH `allowed_signers` file enumerating which writ signing keys
-    /// bailiff will accept envelopes from. Bootstrap is "writ prints its
-    /// key fingerprint on first run; operator adds it here."
+    /// OpenSSH allowed_signers file listing the writ keys you trust to sign
+    /// agent results.
     #[arg(long)]
     writ_allowed_signers: PathBuf,
 }
 
 #[derive(Subcommand)]
 enum PlanCmd {
-    /// Submit a new plan: open a writ session, run the planner
-    /// agent, verify the signed envelope, and persist the
-    /// bailiff-side plan note. Prints the plan id to stdout on
-    /// success.
+    /// Ask a planner to draft a new plan and print its ID.
+    ///
+    /// Bailiff checks writ’s signature before saving the submission. Use the
+    /// printed ID with the review command.
     Submit {
         #[command(flatten)]
         workflow: WorkflowArgs,
-        /// Optional bailiff plan id; one is generated if omitted.
-        /// Surfaced for replay and for test scripting; production
-        /// callers normally let bailiff allocate it.
+        /// Unused UUID for this plan. Leave it out to generate one.
         #[arg(long)]
         plan_id: Option<PlanId>,
-        /// Opaque tag recorded verbatim on writ's audit row and on
-        /// the bailiff-side plan note. Defaults to
-        /// `"plan-submit"`. Printable ASCII, at most 128 bytes,
-        /// no leading or trailing space.
+        /// Label for the run in writ’s audit log and bailiff’s notes. Use up
+        /// to 128 bytes of printable ASCII with no leading or trailing
+        /// spaces.
         #[arg(long, default_value = "plan-submit", value_parser = parse_run_purpose)]
         purpose: RunPurpose,
-        /// Human-readable session label stored in writ's audit
-        /// log. Informational only; useful for cross-referencing
-        /// when an operator inspects writ's session table.
+        /// Session label to help you find this run in writ’s audit log.
         #[arg(long)]
         label: Option<String>,
-        /// Coarse agent identity passed to writ's `OpenSession`.
-        /// Required because writ refuses to open a session without
-        /// one when a GitHub-app registry is configured. Defaults
-        /// to `claude` to match the common-case planner identity.
+        /// Agent to identify as the planner when opening the writ session.
         #[arg(long, default_value = "claude", value_parser = parse_agent_kind)]
         agent: AgentKind,
-        /// Optional model identifier stored on writ's session row.
+        /// Model name to record on the writ session.
         #[arg(long)]
         model: Option<String>,
     },
-    /// Record an operator verdict on a previously-submitted plan.
-    /// Exactly one of `--accept` / `--reject` is required.
+    /// Accept or reject a reviewed plan.
     ///
-    /// Legal only from `reviewed`: reviewer feedback is an input to
-    /// the verdict, so `bailiff plan review` runs first. The gate is
-    /// [`bailiff::bailiff_plan_state::allows`], the same relation
-    /// every other verb consults.
+    /// Run 'bailiff plan review' first, then choose either --accept or
+    /// --reject. You can decide only once per plan.
     #[command(group(
         ArgGroup::new("decide_outcome")
             .required(true)
             .args(["accept", "reject"]),
     ))]
     Decide {
-        /// Plan to rule on. Must parse as the canonical UUID form
-        /// `PlanId` prints.
+        /// UUID of the reviewed plan.
         #[arg(long)]
         plan_id: PlanId,
-        /// Record the plan as accepted. Mutually exclusive with
-        /// `--reject`; clap's `ArgGroup` enforces exactly-one.
+        /// Allow an implementer to work on this plan.
         #[arg(long)]
         accept: bool,
-        /// Record the plan as rejected. The plan is dead from
-        /// bailiff's perspective; the operator decides what (if
-        /// anything) to do next. No auto-restart.
+        /// End work on this plan. To try again, submit a new plan.
         #[arg(long)]
         reject: bool,
-        /// Override the decider attribution recorded on the note.
-        /// Defaults to `cli:$USER`; the verb fails if neither flag
-        /// nor `$USER` is set. bailiff treats an unattributable
-        /// verdict as an operator-config bug rather than silently
-        /// degrading audit value.
+        /// Name to record as the person making the decision. Defaults to
+        /// cli:$USER. Supply a name if $USER is unset or empty.
         #[arg(long)]
         decider: Option<String>,
-        /// Path to bailiff's bare git repo. Defaults to
-        /// `$XDG_DATA_HOME/bailiff/repo` (or
-        /// `~/.local/share/bailiff/repo` if `XDG_DATA_HOME` is
-        /// unset). Created on first use via
-        /// [`NotesRepo::init_or_open`].
+        /// Bailiff’s bare Git repository. Bailiff creates it on first use.
+        /// Defaults to $XDG_DATA_HOME/bailiff/repo or, if XDG_DATA_HOME is
+        /// unset, ~/.local/share/bailiff/repo.
         #[arg(long)]
         bailiff_repo: Option<PathBuf>,
     },
-    /// Run a reviewer agent against a previously-submitted plan and
-    /// persist the bailiff-side review note. The plan body is fetched
-    /// from writ's signed envelope, re-verified, and composed into
-    /// the reviewer's prompt before the agent runs. Prints the review
-    /// note's bailiff-side OID on success.
+    /// Ask a reviewer to assess a submitted plan.
     ///
-    /// Mirrors [`PlanCmd::Submit`] minus auto-allocation of
-    /// `--plan-id` (review needs an existing plan) and with
-    /// `--purpose` defaulting to `"plan-review"`.
+    /// Bailiff checks writ’s signature on the plan, appends the plan to your
+    /// instructions and runs the reviewer. On success it prints the Git
+    /// object ID of the review note.
     Review {
-        /// Plan to review. Must parse as the canonical UUID form
-        /// `PlanId` prints. Unlike `plan submit`, the id is required:
-        /// there is no auto-allocation, since reviewing presupposes
-        /// an existing submission.
+        /// UUID of the submitted plan.
         #[arg(long)]
         plan_id: PlanId,
         #[command(flatten)]
         workflow: WorkflowArgs,
-        /// Opaque tag recorded verbatim on writ's audit row and on
-        /// the bailiff-side review note. Defaults to
-        /// `"plan-review"`. Printable ASCII, at most 128 bytes,
-        /// no leading or trailing space.
+        /// Label for the run in writ’s audit log and bailiff’s notes. Use up
+        /// to 128 bytes of printable ASCII with no leading or trailing
+        /// spaces.
         #[arg(long, default_value = "plan-review", value_parser = parse_run_purpose)]
         purpose: RunPurpose,
-        /// Human-readable session label stored in writ's audit log.
-        /// Informational only.
+        /// Session label to help you find this run in writ’s audit log.
         #[arg(long)]
         label: Option<String>,
-        /// Coarse agent identity passed to writ's `OpenSession`.
-        /// Defaults to `claude`, matching `plan submit`. Required by
-        /// writ when a GitHub-app registry is configured.
+        /// Agent to identify as the reviewer when opening the writ session.
         #[arg(long, default_value = "claude", value_parser = parse_agent_kind)]
         agent: AgentKind,
-        /// Optional model identifier stored on writ's session row.
+        /// Model name to record on the writ session.
         #[arg(long)]
         model: Option<String>,
     },
-    /// Run an implementer agent against a previously-submitted,
-    /// *accepted* plan and persist the bailiff-side implement note.
-    /// Bailiff fetches the planner envelope, re-verifies its
-    /// signature, decodes the plan body, and composes the
-    /// implementer's effective prompt as
-    /// `--prompt-file bytes + separator + plan body` before handing
-    /// the result to writ. The implementer is granted
-    /// `WorkspaceWrite` on `--repo` so it can push. Prints the
-    /// implement note's bailiff-side OID on success.
+    /// Run an implementer on an accepted plan in a virtual machine.
     ///
-    /// Pre-RPC gates the verb surfaces (each as a typed
-    /// [`SubmitImplementError`] variant):
-    /// - missing submission note → "run `bailiff plan submit` first"
-    /// - missing decision note → "run `bailiff plan decide --accept` first"
-    /// - rejected decision → "submit a fresh plan"
+    /// Bailiff appends the verified plan to your instructions. If the agent
+    /// pushes changes, Writ holds them for review. An operator must approve
+    /// each push separately before Writ updates the branch on GitHub.
+    /// Use 'writ promote list' to see pending pushes.
     ///
-    /// **Repeatable, up to 32 attempts per plan.** An accepted plan
-    /// may take several implementer runs — that is fan-out — so
-    /// running this verb again on an already-implemented plan starts a
-    /// *new attempt* rather than being refused. Each run therefore
-    /// pushes; there is no duplicate gate foreclosing a second one, so
-    /// a repeat is a deliberate act rather than something a
-    /// double-click is protected from. What is guaranteed is that an
-    /// earlier attempt's note is never rewritten: attempts occupy
-    /// distinct, append-only slots, and the plan lock serialises the
-    /// choice of index so two concurrent runs cannot claim the same
-    /// one. The index is chosen by bailiff, never named by the
-    /// operator. Past the 32nd, the verb refuses and the recourse is a
-    /// fresh plan.
-    ///
-    /// Mirrors [`PlanCmd::Review`] minus auto-allocation of
-    /// `--plan-id` (implement needs an existing, decided plan), with
-    /// `--purpose` defaulting to `"plan-implement"`, and with the
-    /// implementer's capability set being `WorkspaceWrite` rather
-    /// than `WorkspaceRead`.
+    /// On success, Bailiff prints the Git object ID of the implementation
+    /// note. Running this command again starts a new attempt. Use 'bailiff
+    /// plan dossier' to compare the results. After 32 recorded attempts
+    /// you’ll need to submit a new plan.
     Implement {
-        /// Plan to implement. Must parse as the canonical UUID form
-        /// `PlanId` prints. As with `review`, the id is required:
-        /// there is no auto-allocation, since implementing
-        /// presupposes an existing accepted plan.
+        /// UUID of the accepted plan.
         #[arg(long)]
         plan_id: PlanId,
         #[command(flatten)]
         workflow: WorkflowArgs,
-        /// Opaque tag recorded verbatim on writ's audit row and on
-        /// the bailiff-side implement note. Defaults to
-        /// `"plan-implement"`. Printable ASCII, at most 128 bytes, no
-        /// leading or trailing space.
+        /// Label for the run in writ’s audit log and bailiff’s notes. Use up
+        /// to 128 bytes of printable ASCII with no leading or trailing
+        /// spaces.
         #[arg(long, default_value = "plan-implement", value_parser = parse_run_purpose)]
         purpose: RunPurpose,
-        /// Coarse agent identity passed to writ's VM dispatch arm.
-        /// With `WorkspaceWrite` granted, this field selects which
-        /// GitHub App writ uses to mint push credentials. Defaults
-        /// to `claude`. Required (not optional) on the wire because
-        /// writd's VM dispatch arm rejects a `RunAgent` carrying a
-        /// workspace bootstrap but no `agent_kind`.
+        /// Implementer identity. Writ uses it to select the GitHub App when
+        /// an operator approves a push.
         #[arg(long, default_value = "claude", value_parser = parse_agent_kind)]
         agent: AgentKind,
-        /// Model identifier stored on writ's session row. Required
-        /// (not optional) because writd's VM dispatch arm rejects a
-        /// `RunAgent` carrying a workspace bootstrap but no
-        /// `agent_model`: `bailiff plan implement` always routes
-        /// into VM mode (the implementer holds `WorkspaceWrite`), so
-        /// omitting the flag would be a guaranteed broker-side
-        /// failure rather than a sensible default.
+        /// Model name for this run. Writ requires it for agents running in a
+        /// virtual machine.
         #[arg(long)]
         model: String,
-        /// How aggressively to pre-warm the per-run VM checkout
-        /// before the agent runs. `none` does nothing,
-        /// `sources` fetches Nix sources for the flake's
-        /// `devShell`, and `devshell` (the default) materialises
-        /// the dev-shell environment in full. The cost / hit-rate
-        /// trade-off is operator-tunable per invocation;
-        /// `devshell` matches what the broker would do on its own
-        /// if the operator omitted the flag.
+        /// How much of the Nix environment to prepare before the agent
+        /// starts. Choose 'none' to skip preparation, 'sources' to fetch the
+        /// sources for the flake’s devShell or 'devshell' to build the full
+        /// environment.
         #[arg(long, default_value = "devshell", value_parser = parse_workspace_warm)]
         workspace_warm: WorkspaceWarmMode,
-        /// Override the workspace checkout location inside the VM.
-        /// Defaults to `default_workspace_destination(repo)`
-        /// (`/workspace/<repo-name>`); only override if a flake
-        /// expects the checkout at a different path.
+        /// Where to check out the repository in the VM. For owner/example,
+        /// the default is /workspace/example.
         #[arg(long)]
         workspace_destination: Option<PathBuf>,
     },
-    /// Enumerate every plan in bailiff's repo. Lists plan id +
-    /// workflow state + the four per-stage timestamps, one
-    /// key=value block per plan separated by blank lines. Empty
-    /// repo prints a single `no plans` line, exit 0.
+    /// List each plan’s ID, state and timestamps.
     ///
-    /// Read-only. Verifies nothing — each row is metadata pulled from
-    /// bailiff's own notes; `bailiff plan show` is where writ-side
-    /// signature verification happens.
+    /// Bailiff reads local notes without checking signatures. Use 'bailiff
+    /// plan show' to verify the records for one plan. An empty repository
+    /// prints 'no plans'.
     List {
-        /// Path to bailiff's bare git repo. Defaults to
-        /// `$XDG_DATA_HOME/bailiff/repo` (or
-        /// `~/.local/share/bailiff/repo` if `XDG_DATA_HOME` is
-        /// unset). Created on first use via
-        /// [`NotesRepo::init_or_open`] — listing an empty repo is
-        /// not an error.
+        /// Bailiff’s bare Git repository. Bailiff creates it on first use.
+        /// Defaults to $XDG_DATA_HOME/bailiff/repo or, if XDG_DATA_HOME is
+        /// unset, ~/.local/share/bailiff/repo.
         #[arg(long)]
         bailiff_repo: Option<PathBuf>,
     },
-    /// Render every available note for one plan, verifying the
-    /// writ-side envelope per signed section. Reads bailiff's own
-    /// notes plus bailiff's local copy of writ's
-    /// `refs/notes/writ/v1/agent-outputs`; does NOT touch the writ
-    /// socket and does NOT fetch from writ. If the operator wants
-    /// "show what's on writ right now," they should re-run the
-    /// relevant `submit*` verb to bring fresh envelopes across.
+    /// Show a plan’s history and check the signatures on its agent results.
     ///
-    /// Sections render in a fixed
-    /// order — Plan / Decision / Review / Implement — each headed by
-    /// its verification status; missing-because-not-yet-written
-    /// sections render with an explicit `<none>` and a
-    /// missing-because-not-fetched section renders with the failure
-    /// noted explicitly (see `VerifiedSection`).
+    /// This command works offline. It uses bailiff’s local copy of writ’s
+    /// records, so a missing result may mean that copy is out of date. Each
+    /// agent run gets its own verification status. The operator’s decision is
+    /// unsigned.
     Show {
-        /// Plan to render. Must parse as the canonical UUID form
-        /// `PlanId` prints. Matches `decide` and `review`'s flag
-        /// shape rather than taking the id as a positional, so the
-        /// three per-plan verbs feel consistent.
+        /// UUID of the plan to inspect.
         #[arg(long)]
         plan_id: PlanId,
-        /// OpenSSH `allowed_signers` file enumerating which writ
-        /// signing keys bailiff will accept envelopes from. Used by
-        /// every signed section's verification step.
+        /// OpenSSH allowed_signers file listing the writ keys you trust to
+        /// sign agent results.
         #[arg(long)]
         writ_allowed_signers: PathBuf,
-        /// Path to bailiff's bare git repo. Defaults to
-        /// `$XDG_DATA_HOME/bailiff/repo` (or
-        /// `~/.local/share/bailiff/repo` if `XDG_DATA_HOME` is
-        /// unset). Created on first use via
-        /// [`NotesRepo::init_or_open`].
+        /// Bailiff’s bare Git repository. Bailiff creates it on first use.
+        /// Defaults to $XDG_DATA_HOME/bailiff/repo or, if XDG_DATA_HOME is
+        /// unset, ~/.local/share/bailiff/repo.
         #[arg(long)]
         bailiff_repo: Option<PathBuf>,
     },
-    /// Assemble the per-plan dossier: the approved plan body once,
-    /// then every implementer attempt's verified output verbatim.
+    /// Compare the outputs of all implementation attempts for a plan.
     ///
-    /// The comparison surface for fan-out. `plan show` renders each
-    /// attempt's *metadata* and verification status; this renders what
-    /// each run actually produced, which is what makes N variants
-    /// comparable.
+    /// Bailiff fetches writ’s records, then prints the plan once followed by
+    /// each attempt’s output. If a check fails, you’ll see the error in place
+    /// of that output.
     ///
-    /// Unlike `plan show`, this **fetches** writ's notes namespace, so
-    /// it needs `--writ-repo`: the outputs are re-verified against
-    /// writ's current copy rather than trusted from the note. An
-    /// attempt whose envelope fails to verify contributes its failure
-    /// and none of its bytes.
-    ///
-    /// Output carries agent-controlled bytes, so they are
-    /// length-prefixed: a `stdout_bytes=<n>` line, then exactly `n`
-    /// bytes, then a newline. Everything else is one line per key as
-    /// usual.
+    /// Redirect the result to a file. Agents can write arbitrary bytes. A
+    /// line such as stdout_bytes=12 means exactly 12 bytes follow, then a
+    /// newline. The plan uses the same format with plan_body_bytes.
     Dossier {
-        /// Plan to assemble. Must parse as the canonical UUID form
-        /// `PlanId` prints.
+        /// UUID of the plan to inspect.
         #[arg(long)]
         plan_id: PlanId,
-        /// Path to bailiff's bare git repo. Defaults to
-        /// `$XDG_DATA_HOME/bailiff/repo`.
+        /// Bailiff’s bare Git repository. Bailiff creates it on first use.
+        /// Defaults to $XDG_DATA_HOME/bailiff/repo or, if XDG_DATA_HOME is
+        /// unset, ~/.local/share/bailiff/repo.
         #[arg(long)]
         bailiff_repo: Option<PathBuf>,
-        /// Path to writ's bare git repo, fetched from to re-verify
-        /// each attempt's envelope. Defaults to
-        /// `$XDG_DATA_HOME/writ/repo`.
+        /// Writ’s bare Git repository. Bailiff fetches signed results from
+        /// here. Defaults to $XDG_DATA_HOME/writ/repo or, if XDG_DATA_HOME is
+        /// unset, ~/.local/share/writ/repo.
         #[arg(long)]
         writ_repo: Option<PathBuf>,
-        /// OpenSSH `allowed_signers` file enumerating which writ
-        /// signing keys bailiff will accept envelopes from.
+        /// OpenSSH allowed_signers file listing the writ keys you trust to
+        /// sign agent results.
         #[arg(long)]
         writ_allowed_signers: PathBuf,
-        /// Write agent bytes to a terminal anyway.
+        /// Allow raw agent output on a terminal.
         ///
-        /// Without this the verb refuses when stdout is a TTY. The
-        /// output embeds implementer stdout verbatim, and an
-        /// implementer controls those bytes: ANSI CSI/OSC sequences can
-        /// erase or rewrite lines already on screen, including the
-        /// `verification=` header that says whether the output beneath
-        /// it can be trusted. Length-prefixing keeps a *parser* safe;
-        /// it does nothing for a terminal, which interprets rather than
-        /// counts.
-        ///
-        /// Redirecting to a file or a pager is the normal answer; this
-        /// flag exists for an operator who has decided the risk is
-        /// theirs to take.
+        /// Bailiff normally refuses to print a dossier to a terminal. An
+        /// agent can include control sequences that erase or rewrite earlier
+        /// lines, even the verification results.
         #[arg(long)]
         allow_terminal: bool,
     },
@@ -425,22 +282,12 @@ fn parse_agent_kind(raw: &str) -> Result<AgentKind, String> {
     raw.parse::<AgentKind>().map_err(|e| e.to_string())
 }
 
-/// clap value parser for `--purpose`.
-///
-/// Parsing here rather than at the writ call means an unusable purpose
-/// costs the operator a re-run of the command, not a half-finished
-/// workflow: by the time `RunAgent` is sent, bailiff has taken the plan
-/// lock and opened a writ session, and failing then means unwinding
-/// both to report a typo.
+// Reject a typo before we lock the plan or open a writ session.
 fn parse_run_purpose(raw: &str) -> Result<RunPurpose, String> {
     raw.parse::<RunPurpose>().map_err(|e| e.to_string())
 }
 
-/// clap value parser for `--workspace-warm`. Matches the JSON
-/// `snake_case` rendering of [`WorkspaceWarmMode`] so the on-disk and
-/// CLI surfaces stay aligned: a config dumper that round-trips a
-/// bootstrap through JSON and a CLI operator typing the flag both
-/// spell the variants the same way.
+// Keep the flag values in sync with the workspace settings writ accepts.
 fn parse_workspace_warm(raw: &str) -> Result<WorkspaceWarmMode, String> {
     match raw {
         "none" => Ok(WorkspaceWarmMode::None),
@@ -452,26 +299,14 @@ fn parse_workspace_warm(raw: &str) -> Result<WorkspaceWarmMode, String> {
     }
 }
 
-/// Validate `--workspace-destination` and assemble the per-run VM
-/// workspace bootstrap. The UTF-8 check is what makes the surrounding
-/// CLI safe: `AgentVmWorkspaceBootstrap` carries `destination:
-/// Option<PathBuf>`, and on Unix a `PathBuf` can hold arbitrary bytes
-/// — but the wire is JSON, and `serde_json` returns an error rather
-/// than emit a non-UTF-8 byte sequence. The writ client's `roundtrip`
-/// path `.expect()`s serialization to succeed (every other
-/// `ClientMessage` variant uses serializer-infallible types), so a
-/// non-UTF-8 destination smuggled past clap would crash the client
-/// instead of surfacing as a `WritClientError`. The validation is
-/// here, not on `AgentVmWorkspaceBootstrap` itself, because the
-/// invariant is *outbound* — the broker never accepts an inbound
-/// non-UTF-8 path either, but that's a server-side concern. Mirrors
-/// [`writ::cli::workspace::build_workspace_bootstrap_from_repo`]'s
-/// check for the writ-side `--workspace` flag.
+/// Prepare the VM checkout and reject paths that writ can’t receive as JSON.
 fn build_implement_workspace_bootstrap(
     repo: &RepoRef,
     destination: Option<PathBuf>,
     warm: WorkspaceWarmMode,
 ) -> Result<AgentVmWorkspaceBootstrap, String> {
+    // Unix paths can contain invalid UTF-8. The client assumes it can
+    // serialise every request and would panic on such a path.
     if let Some(dest) = destination.as_ref()
         && dest.to_str().is_none()
     {
@@ -507,14 +342,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     runtime.block_on(dispatch(args.cmd, args.socket))
 }
 
-/// The daemon socket, for the arms that actually talk to writd.
-///
-/// Resolved per-arm rather than once in `run`, because resolving it can now
-/// *fail*: `plan decide`, `list`, `show` and `dossier` never open a connection
-/// and work entirely from local paths the operator supplies, so making them
-/// depend on a usable `$XDG_RUNTIME_DIR`/`$HOME` would take away plan
-/// inspection and decisions in exactly the stripped-down environment where the
-/// operator most needs to look at what happened.
+// Only commands that contact writd need a socket. Let an operator inspect a
+// plan or record a decision even when there’s no default runtime directory.
 fn socket_path(socket: Option<PathBuf>) -> Result<PathBuf, BaseDirError> {
     writ::config::default_paths::SOCKET.or_resolve(socket)
 }
@@ -686,12 +515,7 @@ async fn plan_review(
             println!("{}", outcome.review_note_oid);
             Ok(())
         }
-        // The duplicate-stage invariant. Surface it with the same
-        // actionable shape `plan decide` uses for
-        // `DecisionAlreadyRecorded`, so an operator who re-ran the
-        // verb sees what to do next rather than a generic formatted
-        // error chain. One `AlreadyRecorded` variant covers all three
-        // stages and names its own noun.
+        // A different writer may have recorded a review while the agent ran.
         Err(SubmitReviewError::WriteReviewNote {
             session_id: _,
             source:
@@ -711,20 +535,7 @@ async fn plan_review(
     }
 }
 
-/// Drive `submit_implement` from the CLI: read the feature prompt and
-/// allowed-signers file, open bailiff's repo, build the inputs (with
-/// the single `WorkspaceWrite` capability that distinguishes this
-/// verb from `submit` / `review`), call the workflow, and surface its
-/// outcome.
-///
-/// The error-mapping arms below cover the variants where the
-/// passthrough `format!("{e}")` would be the wrong shape — either
-/// because the operator's recourse is non-obvious from
-/// [`SubmitImplementError`]'s `#[error]` message alone, or because the
-/// invariant lives in a wrapped error and the unwrapped message would
-/// not name it. The remaining variants fall through to the passthrough
-/// because their existing `#[error]` strings already name the broken
-/// precondition.
+/// Run one implementation attempt and print its note’s object ID.
 #[allow(clippy::too_many_arguments)]
 async fn plan_implement(
     socket_path: PathBuf,
@@ -745,12 +556,8 @@ async fn plan_implement(
         writ_output_ref,
     } = workflow.open().await?;
 
-    // Workspace bootstrap routes the run into writd's VM dispatch
-    // arm. The bootstrap repo and the `WorkspaceWrite` capability
-    // must agree on `owner/name` — both come from `--repo` so they
-    // do by construction. The helper also rejects a non-UTF-8
-    // `--workspace-destination` so the wire-serialiser's UTF-8
-    // assumption holds.
+    // The VM checkout and the write permission must refer to the same
+    // repository. Use --repo for both.
     let workspace =
         build_implement_workspace_bootstrap(&repo, workspace_destination, workspace_warm)?;
 
@@ -771,17 +578,8 @@ async fn plan_implement(
             println!("{}", outcome.implement_note_oid);
             Ok(())
         }
-        // `IllegalTransition` renders its own message — observed state,
-        // blocked stage, and the operator's next command, all derived
-        // from the transition relation — so it falls through to the
-        // passthrough arm below; the remedy text cannot drift from the
-        // gate, because the gate generates it.
-        //
-        // Post-RPC variant of the idempotency invariant: the
-        // implementer agent ran and writ stamped an envelope, but
-        // bailiff's note-write lost a race against another caller.
-        // Recourse is identical to the pre-RPC `IllegalTransition`
-        // case — same message, surfaced verbatim.
+        // The implementer has already run. Another writer claimed this
+        // attempt number before we could save its result.
         Err(SubmitImplementError::WriteImplementNote {
             session_id: _,
             source:
@@ -801,9 +599,7 @@ async fn plan_implement(
     }
 }
 
-/// What [`WorkflowArgs::open`] yields: every on-disk input read and
-/// validated, and bailiff's repo open, so the verb's first RPC comes after
-/// its last chance to fail on operator input.
+/// The local inputs and open notes repository for one agent run.
 struct OpenedWorkflow {
     prompt: AgentPrompt,
     repo: RepoRef,
@@ -814,9 +610,8 @@ struct OpenedWorkflow {
 }
 
 impl WorkflowArgs {
-    /// Resolve and read every on-disk input before opening any RPCs: a bad
-    /// prompt path or malformed allowed-signers file surfaces before
-    /// bailiff makes a side-effecting writ call.
+    /// Validate the prompt, repository name and signing keys before
+    /// contacting writ.
     async fn open(self) -> Result<OpenedWorkflow, Box<dyn std::error::Error>> {
         let prompt = read_prompt(&self.prompt_file)?;
         let repo: RepoRef = self
@@ -838,7 +633,7 @@ impl WorkflowArgs {
     }
 }
 
-/// The prompt file's bytes as a validated [`AgentPrompt`].
+/// Read a UTF-8 prompt and check that writ will accept it.
 fn read_prompt(prompt_file: &Path) -> Result<AgentPrompt, Box<dyn std::error::Error>> {
     let prompt_bytes = std::fs::read(prompt_file)
         .map_err(|e| format!("reading prompt file {}: {e}", prompt_file.display()))?;
@@ -852,7 +647,7 @@ fn read_prompt(prompt_file: &Path) -> Result<AgentPrompt, Box<dyn std::error::Er
         .map_err(|e| format!("prompt from {} rejected: {e}", prompt_file.display()).into())
 }
 
-/// The OpenSSH `allowed_signers` file, parsed.
+/// Read the keys the operator trusts to sign writ results.
 fn read_allowed_signers(path: &Path) -> Result<AllowedSigners, Box<dyn std::error::Error>> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("reading writ allowed-signers file {}: {e}", path.display()))?;
@@ -860,8 +655,7 @@ fn read_allowed_signers(path: &Path) -> Result<AllowedSigners, Box<dyn std::erro
         .map_err(|e| format!("parsing writ allowed-signers file {}: {e}", path.display()).into())
 }
 
-/// `NotesRepo::init_or_open` shells out to git; run it on a blocking
-/// thread so the runtime stays responsive.
+// Opening a repository runs Git, which would block the async runtime.
 async fn open_bailiff_repo(path: PathBuf) -> Result<NotesRepo, Box<dyn std::error::Error>> {
     let path_for_init = path.clone();
     tokio::task::spawn_blocking(move || NotesRepo::init_or_open(path_for_init))
@@ -874,9 +668,7 @@ fn writ_output_ref() -> NotesRef {
     NotesRef::try_new(WRIT_OUTPUT_REF).expect("WRIT_OUTPUT_REF is a static well-formed ref")
 }
 
-/// Bailiff's own bare repo, declared with writ's [`DefaultPath`] vocabulary
-/// and resolved by writ's resolver — it is bailiff's path, so bailiff owns the
-/// declaration, but there is only one implementation of "where does this go".
+/// Where bailiff keeps plan notes.
 const BAILIFF_REPO: DefaultPath = DefaultPath {
     what: "bailiff's notes repo",
     override_hint: "`--bailiff-repo`",
@@ -885,14 +677,8 @@ const BAILIFF_REPO: DefaultPath = DefaultPath {
     home_suffix: ".local/share/bailiff/repo",
 };
 
-/// Where writd keeps the notes bailiff fetches from: writd's *own* entry,
-/// carrying bailiff's override advice.
-///
-/// Reusing writd's entry makes agreement an identity rather than an invariant
-/// to test: a divergence would be silent, since bailiff would fetch from an
-/// empty repo and report no notes rather than erroring. Only the override hint is
-/// replaced: an operator running `bailiff` cannot act on writd's
-/// `run_agent.notes_repo_path` config key.
+// Use writd’s default location, but point users to the flag this command
+// accepts if they need to override it.
 const WRIT_NOTES_REPO: DefaultPath =
     writ::config::default_paths::NOTES_REPO.with_override_hint("`--writ-repo`");
 
@@ -910,26 +696,17 @@ async fn plan_decide(
 
     let repo = open_bailiff_repo(bailiff_repo_path).await?;
 
-    // `decide` takes the plan's lock and gate like every other mutating
-    // verb, through the `open_plan_stage` the three agent-run workflows
-    // share; it is the one mutating verb that runs no agent, which is
-    // why that phase takes a `PlanStage` rather than an `AgentStage`.
-    // `write_decision_note`'s `DecisionAlreadyRecorded` remains the
-    // backstop beneath the gate. Without the gate, a verdict for a plan
-    // that was never submitted would create the per-plan ref and render
-    // as `corrupt` in `bailiff plan list`.
+    // A decision can only follow a review. Without this check, writing a
+    // decision for an unknown ID would create a plan with no submission.
     let mut guard = open_plan_stage(Arc::new(repo), plan_id, PlanStage::Decide)
         .await
         .map_err(|e| format!("{e}"))?;
 
     let result = guard
         .run_blocking(move |repo| {
-            // Stamped here, not before the lock. The lock waits, and
-            // it can wait for the length of another workflow's agent
-            // run, so a timestamp taken at command start could claim
-            // the verdict predates the submission it rules on. The
-            // note is the audit record; its clock must be the moment
-            // it was actually decidable.
+            // We might have waited for an entire review while taking the
+            // lock. A timestamp taken before that wait could put the decision
+            // before the review.
             let note = DecisionNote {
                 plan_id,
                 outcome,
@@ -957,11 +734,8 @@ async fn plan_decide(
 async fn plan_list(bailiff_repo: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
     let bailiff_repo_path = BAILIFF_REPO.or_resolve(bailiff_repo)?;
 
-    // Both `init_or_open` and the read helpers shell out to git; do
-    // them on a blocking thread so the runtime stays responsive
-    // (mirrors the pattern `plan_submit` / `plan_decide` use). The
-    // pure-data result (`Vec<BailiffPlanSummary>`) is what we hand to
-    // the formatter on the runtime thread.
+    // Run all the blocking Git commands together and return only the
+    // summaries.
     let bailiff_repo_path_for_task = bailiff_repo_path.clone();
     let result: Result<Vec<_>, ListError> = tokio::task::spawn_blocking(move || {
         let repo = NotesRepo::init_or_open(bailiff_repo_path_for_task)?;
@@ -994,10 +768,7 @@ async fn plan_list(bailiff_repo: Option<PathBuf>) -> Result<(), Box<dyn std::err
     Ok(())
 }
 
-/// Tagged failure modes for the `spawn_blocking` list closure.
-/// Mirrors `ShowError`'s pattern: tag enough to give the post-await
-/// arm a specific error message rather than collapsing everything
-/// into a single string. Local to this binary; not a wire contract.
+/// Which step failed while listing the plans.
 enum ListError {
     OpenRepo(writ::notes_repo::NotesRepoError),
     List(bailiff::bailiff_plan_read::ListPlanIdsError),
@@ -1015,17 +786,13 @@ async fn plan_show(
     writ_allowed_signers: PathBuf,
     bailiff_repo: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Pre-RPC discipline: read & parse the allowed-signers file
-    // before any git work, so a bad path or malformed file surfaces
-    // before bailiff opens its repo.
+    // Check the keys before opening or creating the repository.
     let allowed = read_allowed_signers(&writ_allowed_signers)?;
 
     let bailiff_repo_path = BAILIFF_REPO.or_resolve(bailiff_repo)?;
 
-    // Both `init_or_open` and `read_full_plan` shell out to git; do
-    // them on a blocking thread so the runtime stays responsive
-    // (mirrors `plan_list`). The pure-data result (`PlanFullView`) is
-    // what we hand to the formatter on the runtime thread.
+    // Keep both the Git commands and the signature checks off the async
+    // runtime.
     let bailiff_repo_path_for_task = bailiff_repo_path.clone();
     let result: Result<_, ShowError> = tokio::task::spawn_blocking(move || {
         let repo = NotesRepo::init_or_open(bailiff_repo_path_for_task)?;
@@ -1052,12 +819,8 @@ async fn plan_show(
     Ok(())
 }
 
-/// Drive `read_dossier` from the CLI. Mirrors `plan_show`'s shape —
-/// parse the allowed-signers file before touching git, do the git work
-/// on a blocking thread, render the pure-data result on the runtime
-/// thread — and adds `--writ-repo`, because a dossier re-verifies
-/// against writ's current copy rather than trusting what the notes
-/// recorded.
+/// Write the plan and the output of each attempt, refusing raw terminal
+/// output unless the operator opts in.
 async fn plan_dossier(
     plan_id: PlanId,
     bailiff_repo: Option<PathBuf>,
@@ -1065,18 +828,8 @@ async fn plan_dossier(
     writ_allowed_signers: PathBuf,
     allow_terminal: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Refuse before doing any work, not after: the point is that the
-    // operator never sees agent-controlled bytes on a terminal, and a
-    // check after the git work would still have produced them.
-    //
-    // This is the one output in bailiff that embeds bytes an agent
-    // chose. A length prefix makes the format safe to *parse*; a
-    // terminal does not parse, it interprets, so an implementer can
-    // emit CSI sequences that scroll away or overwrite the
-    // `verification=failed` line sitting above its own output. The
-    // whole verb exists so an operator can tell trustworthy output
-    // from untrustworthy output, and that guarantee cannot survive a
-    // renderer the untrusted party controls.
+    // An agent can print control sequences that overwrite the verification
+    // status on screen. Check the destination before fetching anything.
     if !allow_terminal && std::io::IsTerminal::is_terminal(&std::io::stdout()) {
         return Err(
             "refusing to write a dossier to a terminal: it embeds implementer stdout \
@@ -1122,25 +875,13 @@ async fn plan_dossier(
     Ok(())
 }
 
-/// Tagged failure modes for the `spawn_blocking` show closure. Mirrors
-/// `ListError`'s pattern: tag enough to give the
-/// post-await arm a specific error message rather than collapsing
-/// everything into a single string. Local to this binary; not a wire
-/// contract.
+/// Which step failed while reading the history for `show`.
 enum ShowError {
     OpenRepo(writ::notes_repo::NotesRepoError),
     ReadFullPlan(bailiff::bailiff_plan_read::ReadFullPlanError),
 }
 
-/// Tagged failure modes for the `spawn_blocking` dossier closure.
-///
-/// Separate from [`ShowError`] rather than a shared enum with both
-/// read variants. A shared one would give each function an arm it
-/// cannot produce, and the only way to discharge that is an
-/// `unreachable!` — a representable illegal state, which is the
-/// defect the stage phases in `bailiff_stage` were shaped to avoid.
-/// Two three-line enums cost less than one union plus a panic that
-/// claims to be impossible.
+/// Which step failed while collecting the outputs for `dossier`.
 enum DossierError {
     OpenRepo(writ::notes_repo::NotesRepoError),
     ReadDossier(bailiff::bailiff_plan_read::ReadDossierError),
@@ -1158,10 +899,7 @@ impl From<writ::notes_repo::NotesRepoError> for ShowError {
     }
 }
 
-/// Map the parsed `--accept` / `--reject` flags to a [`Decision`].
-/// Clap's `ArgGroup` enforces exactly-one before we get here, so the
-/// `(false, false)` and `(true, true)` cases are unreachable in
-/// practice — they panic loudly rather than guess.
+/// Read the operator’s verdict. Clap requires exactly one flag.
 fn resolve_decision_outcome(accept: bool, reject: bool) -> Decision {
     match (accept, reject) {
         (true, false) => Decision::Accepted,
@@ -1172,15 +910,8 @@ fn resolve_decision_outcome(accept: bool, reject: bool) -> Decision {
     }
 }
 
-/// Resolve the [`Decider`] from the `--decider` flag or fall back to
-/// `cli:<user>` where `user` is the caller-supplied `$USER` value.
-/// Fails with a user-actionable message if neither source produces a
-/// non-empty value.
-///
-/// `user_env` is injected (not read from the live process) so tests
-/// don't have to mutate the global env, which concurrent tests would
-/// race on. Callers in `main()` pass
-/// `std::env::var("USER").ok().filter(|s| !s.is_empty())`.
+/// Use `--decider` if supplied. Otherwise record `cli:<user>` from `$USER`.
+/// Fail if neither identifies the operator.
 fn resolve_decider(
     flag: Option<String>,
     user_env: Option<String>,

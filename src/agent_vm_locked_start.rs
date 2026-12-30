@@ -1,76 +1,17 @@
-//! The locked profile's `container run`, and the readback that proves the
-//! running VM is the one the host asked for.
+//! Create and check a container for the locked profile before running the
+//! guest initializer.
 //!
-//! Stage E2b of `docs/plans/2026-09-01-ipv4-only-locked-v1.md`. Inert: no
-//! session can be in the locked mode until Stage E2c gives
-//! [`Ipv6IsolationMode`](crate::agent_vm_lifecycle::Ipv6IsolationMode) a
-//! variant for it.
+//! Apple’s `container` command identifies a local image by tag. A tag can
+//! point to a different image between admission and launch. Use `container
+//! create` to resolve the tag while the VM is stopped. Then
+//! [`LockedContainerShape::verify`] checks the manifest digest, capabilities,
+//! read-only paths and process that will run as PID 1. Only start the
+//! container after these checks pass.
 //!
-//! # Why a readback and not a digest reference
-//!
-//! The design asks the locked start to name its image by the digest Stage D
-//! inspected, so the image that was admitted is the image that runs. Apple
-//! `container` 1.4.1 cannot do that for the guest image: a `name@sha256:…`
-//! reference is resolved against the registry (`container run
-//! writ-agent-vm-guest@sha256:…` fails with a 401 from `registry-1.docker.io`),
-//! and the guest image is built locally and pushed nowhere. A bare digest or
-//! image id is refused outright ("cannot specify 64 byte hex string as
-//! reference"). Only a tag names a local image.
-//!
-//! So the guarantee is taken the other way round, the same way Stage C2 takes
-//! it for PF: start by tag, then *read back* what actually started and refuse
-//! to go on unless it matches. [`LockedContainerShape`] is what
-//! `container inspect <vm>` reports about the running VM, and
-//! [`LockedContainerShape::verify`] accepts only the admitted digest, exactly
-//! the Stage B1 capability set, exactly the intended `/proc` relaxation, and
-//! the initializer as PID 1 running as root.
-//!
-//! This is stronger than the reference would have been. A digest reference
-//! says what the host *asked for*; the readback says what the runtime
-//! *actually built*, which is also where a flag that was accepted but ignored
-//! would show up.
-//!
-//! The readback must therefore happen **before the container runs**, and that
-//! is why the locked launch is `container create` then `container start`
-//! rather than `container run`. `create` resolves the tag and records the
-//! resolved digest without executing anything, so the verification happens
-//! while the container is still `stopped`. Reasoning that a post-`run` window
-//! is harmless because PID 1 is the initializer waiting for release would be
-//! circular: if the tag were repointed between admission and launch, the
-//! replacement image's PID 1 is whatever its author chose, need not wait for
-//! anything, and would already be running behind only the bootstrap
-//! firewall.
-//!
-//! # Why `/proc/sys` is writable
-//!
-//! Apple `container`'s vminit mounts `/proc/bus`, `/proc/fs`, `/proc/irq` and
-//! `/proc/sys` read-only. The Stage B1 handoff *must* write
-//! `net.ipv6.conf.*.disable_ipv6` — `Ipv6Sysctl::must_exist` makes a missing
-//! `disable_ipv6` a handoff failure, because the verification step relies on
-//! it — so under the defaults the locked handoff cannot complete. Measured on
-//! `container` 1.4.1: the write fails with `EROFS` even holding
-//! `CAP_NET_ADMIN`.
-//!
-//! `--read-only-path` only ever *adds* to the defaults, except for the value
-//! `NONE`, which clears them. So the launch clears them and gives back every
-//! one except `/proc/sys`, which is the smallest relaxation that lets the
-//! handoff run: measured, `/proc/sys` becomes writable and a write to
-//! `/proc/irq` is still refused.
-//!
-//! The relaxation is spent inside the trusted window. PID 1 writes the
-//! sysctls, then drops every capability, sets `NoNewPrivs`, and becomes
-//! 1000:1000; the workload that follows is unprivileged and the sysctl files
-//! are root-owned, so it can no more write them than it could under the
-//! default mount. The list of paths to give back is specific to a `container`
-//! version, which is safe because Stage D pins the CLI version as a whole
-//! record — a runtime that grew a fifth default read-only path would close the
-//! profile until the proof was re-run against it.
-//!
-//! Note the legacy profile's `--kernel-arg ipv6.disable=1` is deliberately
-//! *not* used here: it removes `/proc/sys/net/ipv6` entirely, which is exactly
-//! the `disable_ipv6` the handoff requires to exist. The locked profile's
-//! IPv6 posture is the initializer's writes plus the capability drop that
-//! makes them irreversible, with host PF as the backstop either way.
+//! The initializer must be able to disable IPv6 through `/proc/sys`. It
+//! writes those settings while privileged, then drops its capabilities and
+//! switches to the unprivileged workload identity. The host also checks the
+//! firewall before releasing the workload.
 
 use std::collections::BTreeSet;
 
@@ -80,27 +21,15 @@ use crate::agent_vm_lifecycle::ProcessInvocation;
 use crate::agent_vm_locked_admission::ImageDigest;
 use crate::agent_vm_locked_lifecycle::LockedPhase;
 
-/// Where the official image installs the guest initializer.
-///
-/// A regular file outside `/nix` and outside `/bin`'s store symlinks, because
-/// the handoff chowns the store to the workload; see `flake.nix`. The locked
-/// launch names this path as the container command, leaving the image's own
-/// entrypoint alone so the legacy profile's launch of the same image is
-/// untouched.
+/// Where the guest image installs the initializer that must run as PID 1.
 pub const GUEST_INIT_PATH: &str = "/sbin/writ-agent-vm-guest-init";
 
-/// The `container` runtime's default read-only paths that the locked launch
-/// keeps, i.e. every one except `/proc/sys`.
-///
-/// Measured against Apple `container` 1.4.1, whose defaults are these three
-/// plus `/proc/sys`. See the module docs for why the list is version-specific
-/// and why that is safe.
+/// Paths that stay read-only in the guest. The initializer needs write access
+/// to `/proc/sys` before it drops privileges.
 pub const LOCKED_KEPT_READONLY_PATHS: [&str; 3] = ["/proc/bus", "/proc/fs", "/proc/irq"];
 
-/// The `--read-only-path` arguments that relax exactly `/proc/sys`.
-///
-/// `NONE` first, which clears the runtime defaults, then each path that is
-/// given back.
+/// Build the arguments that keep the default protections for `/proc/bus`,
+/// `/proc/fs` and `/proc/irq` while allowing writes under `/proc/sys`.
 pub fn locked_readonly_path_argv() -> Vec<String> {
     let mut argv = vec!["--read-only-path".to_string(), "NONE".to_string()];
     for path in LOCKED_KEPT_READONLY_PATHS {
@@ -110,12 +39,8 @@ pub fn locked_readonly_path_argv() -> Vec<String> {
     argv
 }
 
-/// How `container inspect` spells a capability: the argv's bare name with a
-/// `CAP_` prefix.
-///
-/// The two spellings are a real difference, not a detail — `--cap-add CHOWN`
-/// reads back as `CAP_CHOWN` — so the readback converts rather than comparing
-/// the strings it sent.
+/// Translate a capability name from its command-line spelling to the spelling
+/// reported by `container inspect`.
 fn inspect_capability_name(capability: TemporaryCapability) -> String {
     format!("CAP_{}", capability.container_name())
 }
@@ -129,10 +54,8 @@ fn expected_cap_add() -> BTreeSet<String> {
         .collect()
 }
 
-/// What `container inspect <vm>` says the running locked VM actually is.
-///
-/// Every field is one the launch chose, so every field is one a readback can
-/// disagree about.
+/// The image and settings the runtime recorded for a created container. Parse
+/// these from `container inspect` and check them before `container start`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LockedContainerShape {
     image_digest: ImageDigest,
@@ -157,11 +80,8 @@ pub enum LockedShapeParseError {
     ImageDigest(#[from] crate::agent_vm_locked_admission::ImageDigestParseError),
 }
 
-/// Why the running container is not the one the host asked for.
-///
-/// Each variant names the field that disagrees and both sides of the
-/// disagreement, because an operator reading a refused start needs to know
-/// which of the two moved.
+/// The first difference between the created container and the locked
+/// configuration.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum LockedShapeMismatch {
     #[error("the running VM is image {running}, not the admitted {admitted}")]
@@ -214,21 +134,15 @@ impl LockedContainerShape {
         &self.image_digest
     }
 
-    /// What the runtime resolved the tag to, for the operator's benefit. Not
-    /// part of [`Self::verify`]: the reference is a name, and the digest is
-    /// the identity.
+    /// The image reference reported by the runtime. Use
+    /// [`Self::image_digest`] to identify the resolved image.
     pub fn image_reference(&self) -> &str {
         &self.image_reference
     }
 
-    /// Accept this running container iff it is the one the locked launch asked
-    /// for: the admitted image, exactly Stage B1's capability set over a
-    /// dropped-all base, exactly the intended `/proc` relaxation, and the
-    /// initializer as a root PID 1.
-    ///
-    /// Checked in the order a reader would ask them, and the first
-    /// disagreement is the one reported — a container running the wrong image
-    /// has nothing useful to say about its capabilities.
+    /// Check that the runtime selected `admitted` and applied exactly the
+    /// intended capabilities and read-only paths. The guest initializer must
+    /// run as root and as PID 1. Returns the first mismatch.
     pub fn verify(&self, admitted: &ImageDigest) -> Result<(), LockedShapeMismatch> {
         if &self.image_digest != admitted {
             return Err(LockedShapeMismatch::ImageDigest {
@@ -343,50 +257,34 @@ mod wire {
 
 // --- the locked start sequence, as ordered data ------------------------------
 
-/// One step of the locked profile's start, in the order it happens.
-///
-/// A separate machine from [`AgentVmStartStep`](crate::agent_vm_lifecycle::AgentVmStartStep)
-/// rather than more variants on it, because the two are interpreted by
-/// different things. The legacy steps are each a process the synchronous
-/// runner runs and checks; the locked sequence's tail is not — waiting for the
-/// guest record is a bounded poll, and the release is minted by the state
-/// store rather than constructed by a caller. Keeping them apart means the
-/// legacy interpreter cannot be handed a step it has no way to carry out, and
-/// the locked phases stay next to the [`LockedPhase`] they establish.
-///
-/// Every variant carries what an operator would want to see in a dry run, and
-/// nothing an interpreter needs beyond it: Stage E2c wires the daemon to this
-/// order.
+/// One operation in a locked start. Creation and verification precede
+/// startup. The running initializer then waits for the host to check the
+/// final firewall and the guest’s readiness record before releasing the
+/// agent.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LockedStartStep {
-    /// `container create`: resolve the image tag and build the VM's
-    /// configuration without running it.
+    /// Resolve the image tag and save the configuration without executing
+    /// guest code.
     CreateVm(ProcessInvocation),
-    /// `container inspect`: read back what was built, and refuse to go on
-    /// unless it is what was asked for.
+    /// Inspect the saved configuration and check it against the approved
+    /// image and settings.
     VerifyVm(ProcessInvocation),
-    /// `container start`: run the verified VM. Its PID 1 is the initializer,
-    /// which locks itself down and then waits to be released.
+    /// Start the verified VM. Its initializer prepares the guest and waits
+    /// for release.
     StartVm(ProcessInvocation),
-    /// Replace the bootstrap anchor with the interface-scoped one, now that
-    /// the VM's bridge exists.
+    /// Replace the initial rules with rules for the VM’s bridge and its
+    /// members.
     InstallFinalFirewall(ProcessInvocation),
-    /// Read the guest's `security-ready` record from its own log channel.
-    /// Bounded and polled, so it is a wait rather than a command.
+    /// Wait for the initializer’s `security-ready` record in the guest log.
     AwaitGuestSecurityLocked(ProcessInvocation),
-    /// `container kill --signal USR1`, which the state store mints only after
-    /// recording that it was about to be sent. The invocation here is for
-    /// display: an interpreter must obtain the real one from the store.
+    /// Preview the release signal. To send it, use the command issued by the
+    /// state store after it records the release attempt.
     ReleaseWorkload(ProcessInvocation),
 }
 
 impl LockedStartStep {
-    /// The phase this step establishes once it succeeds.
-    ///
-    /// Two steps share [`LockedPhase::AgentVmStarted`]: verifying the created
-    /// VM proves nothing new about the *host*, and starting it is what makes
-    /// the initializer run. Nothing establishes [`LockedPhase::Claimed`],
-    /// which is where a start begins rather than something it reaches.
+    /// The phase associated with this operation. Several operations can
+    /// contribute to one phase.
     pub fn establishes(&self) -> LockedPhase {
         match self {
             Self::CreateVm(_) | Self::VerifyVm(_) | Self::StartVm(_) => LockedPhase::AgentVmStarted,

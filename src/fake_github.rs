@@ -1,13 +1,9 @@
-//! A stateful fake GitHub for pipeline tests (test-only).
+//! Track GitHub objects, branch tips and received requests in a shared
+//! [`GitHubModel`].
 //!
-//! `wiremock`'s static request/response matching can't answer the
-//! question the crash harness needs answered — *"is the branch where
-//! the audit log claims it is?"* — so this module mounts stateful
-//! responders over a shared [`GitHubModel`] instead: an object store,
-//! a refs map with real fast-forward `PATCH` semantics, and a request
-//! log. The model is the harness's ground truth: pre- vs post-PATCH
-//! crashes are classified by what the fake *actually received*, never
-//! by the audit log under test.
+//! For example, an approval can stop after GitHub updates a branch but before the
+//! broker records success. Use the model's branch tip to check what happened,
+//! independently of the audit log under test.
 //!
 //! Implemented endpoints (the five the Git Data client uses, plus the
 //! installation-token mint):

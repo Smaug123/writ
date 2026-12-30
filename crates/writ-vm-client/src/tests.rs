@@ -1,7 +1,6 @@
-//! Tests for the guest-side `writ-vm` command surface (git clone/push bundle
-//! flows, workspace warm, broker HTTP framing, temp-file lifecycles). Split out
-//! of `lib.rs` (an inline `#[cfg(test)]` module) to keep the crate root
-//! readable; the tests are unchanged.
+//! Exercise the guest client against a local HTTP server. Check the Git bundles
+//! it sends and receives, the Nix commands it runs, and when it removes temporary
+//! files.
 
 use super::*;
 use proptest::prelude::*;
@@ -166,11 +165,8 @@ fn leaked_bundle_count(dir: &Path) -> usize {
         .count()
 }
 
-/// `run_test_git` for the callers that need stdout back.
-///
-/// Exists so that wanting the output is not a reason to drop the hardened
-/// environment: every raw `Command::new(git)` in this file was one of these, and
-/// each was hardened-adjacent enough to read as fine.
+/// Like `run_test_git`, but returns stdout. Both helpers prevent the developer’s
+/// Git config from affecting the tests.
 fn run_test_git_stdout(git: &Path, args: &[&str]) -> String {
     let output = writ_core::process_spawn::output(
         apply_clean_git_config(&mut Command::new(git))
@@ -227,8 +223,8 @@ async fn get_session_json_gets_session_endpoint_with_bearer_token() {
     );
 }
 
-/// The guest refuses to proceed against a broker whose contract version differs
-/// from its own, and says what to do about it.
+/// The guest should tell the user how to fix a version mismatch before starting
+/// work.
 #[tokio::test]
 async fn a_contract_version_mismatch_is_refused_with_both_versions_and_the_remedy() {
     let stale = VM_HTTP_CONTRACT_VERSION + 1;
@@ -267,9 +263,8 @@ async fn a_matching_contract_version_is_accepted() {
     verify_broker_contract(&config).await.unwrap();
 }
 
-/// An older guest reading a *newer* broker's response must still recover the
-/// version and report the mismatch, rather than failing to parse and reporting
-/// nothing useful — so unknown fields are tolerated by construction.
+/// A newer broker can add fields to the response. An older guest must still be
+/// able to read the version and explain the mismatch.
 #[tokio::test]
 async fn unknown_session_fields_do_not_hide_the_version() {
     let stale = VM_HTTP_CONTRACT_VERSION + 7;
@@ -395,18 +390,15 @@ async fn upload_agent_run_outcome_posts_stream_metadata_and_retained_bytes() {
     assert!(!request.contains("Hello from Claude"), "{request}");
 }
 
-/// A truncated stream is the case where the capture's two pairs disagree, so it
-/// is the case that pins which one goes where on the wire: `byte_len` /
-/// `sha256_hex` report the whole stream the guest saw, while `retained_*`
-/// describe only the bytes actually being sent. The broker trusts the second
-/// pair (it can check it against the payload) and treats the first as a claim.
+/// If the guest keeps only part of a stream, the full stream and the upload have
+/// different lengths and hashes. Check that each field describes the right bytes.
 #[tokio::test]
 async fn upload_agent_run_outcome_reports_the_whole_stream_and_sends_only_what_it_kept() {
     let dir = tempfile::tempdir().unwrap();
     let run_id: AgentRunId = "00000000-0000-0000-0000-000000000503".parse().unwrap();
     let stdout_path = dir.path().join("stdout.log");
     let stderr_path = dir.path().join("stderr.log");
-    // The child emitted "abcdef"; only "abc" survived the capture cap.
+    // The child wrote "abcdef". The capture limit allowed only "abc".
     fs::write(&stdout_path, b"abc").unwrap();
     fs::write(&stderr_path, b"").unwrap();
     let outcome = AgentRunCapture {
@@ -436,7 +428,7 @@ async fn upload_agent_run_outcome_reports_the_whole_stream_and_sends_only_what_i
     upload_agent_run_outcome(&config, &outcome).await.unwrap();
 
     let request = captured.lock().unwrap().clone();
-    // The whole stream's length and hash.
+    // The guest reports what it read from the child.
     assert!(request.contains(r#""byte_len":6"#), "{request}");
     assert!(
         request.contains(&format!(
@@ -446,7 +438,7 @@ async fn upload_agent_run_outcome_reports_the_whole_stream_and_sends_only_what_i
         "{request}"
     );
     assert!(request.contains(r#""truncated":true"#), "{request}");
-    // ...and only the bytes that survived, with a hash of exactly those.
+    // The broker can verify the hash of what the guest uploaded.
     assert!(request.contains(r#""retained_base64":"YWJj""#), "{request}");
     assert!(
         request.contains(&format!(
@@ -727,8 +719,7 @@ async fn provision_best_effort_skips_when_warm_is_none() {
 
     provision_flake_inputs_best_effort(&config, &command).await;
 
-    // No warm step will run, so nothing is provisioned and the broker is
-    // never contacted.
+    // Without a Nix step there is no reason to contact the broker.
     assert!(captured.lock().unwrap().is_empty());
 }
 
@@ -766,7 +757,7 @@ async fn post_flake_provision_classifies_a_structured_refusal() {
         .unwrap_err();
 
     match err {
-        FlakeProvisionDegrade::Status { code, message } => {
+        FlakeProvisionError::Status { code, message } => {
             assert_eq!(code, 422);
             assert_eq!(
                 message.as_deref(),
@@ -788,7 +779,7 @@ async fn post_flake_provision_tolerates_a_plain_text_disabled_endpoint() {
         .unwrap_err();
 
     match err {
-        FlakeProvisionDegrade::Status { code, message } => {
+        FlakeProvisionError::Status { code, message } => {
             assert_eq!(code, 404);
             assert_eq!(message, None);
         }
@@ -917,8 +908,7 @@ async fn workspace_init_from_broker_posts_main_ref_and_does_not_leak_token_to_gi
     assert!(git_log.contains("broker_token=unset"), "{git_log}");
 }
 
-/// A fake `nix` that logs each invocation's argv (one line per call) and
-/// succeeds, so warm tests can pin the exact argument envelope.
+/// A stand-in for Nix that records one line per invocation and always succeeds.
 fn write_fake_nix(dir: &Path) -> PathBuf {
     let path = dir.join("fake-nix");
     let log = dir.join("nix.log");
@@ -968,14 +958,12 @@ fn devshell_warm_pins_both_steps_to_the_prewarm_substituter() {
     let calls: Vec<&str> = nix_log.lines().collect();
     assert_eq!(calls.len(), 2, "{nix_log}");
     let override_prefix = format!("--option substituters {TEST_PREWARM_URL} ");
-    // The strict guarantee covers the *whole* warm: eval input fetches
-    // (flake metadata) and closure realisation alike.
+    // Both the metadata lookup and the shell must use the dedicated cache.
     assert!(calls[0].starts_with(&override_prefix), "{nix_log}");
     assert!(calls[0].contains("flake metadata"), "{nix_log}");
     assert!(calls[1].starts_with(&override_prefix), "{nix_log}");
-    // Strict realisation is `print-dev-env`, never `nix develop`: develop
-    // additionally resolves nixpkgs#bashInteractive, which is outside the
-    // pre-warmed closure and unservable by the strict substituter.
+    // `nix develop` would also request an interactive shell that the dedicated
+    // cache cannot supply.
     assert!(calls[1].contains("print-dev-env"), "{nix_log}");
     assert!(!calls[1].contains(" develop "), "{nix_log}");
 }
@@ -994,16 +982,15 @@ fn devshell_warm_without_prewarm_url_keeps_session_default_substituters() {
         !nix_log.contains("substituters"),
         "no pre-warm URL means no substituter override: {nix_log}"
     );
-    // The non-strict warm keeps `nix develop --command true` byte-for-byte
-    // (the shell substitutes through the upstream-capable proxy as before).
+    // The default proxy can fetch an interactive shell for `nix develop`.
     assert!(calls[1].contains("develop"), "{nix_log}");
     assert!(!calls[1].contains("print-dev-env"), "{nix_log}");
 }
 
 #[test]
 fn sources_warm_stays_on_the_session_default_substituters() {
-    // Strictness is the devShell warm's contract; a sources-only warm keeps
-    // the proxied default even when the daemon advertised the pre-warm URL.
+    // When we ask for sources alone, Nix uses the default proxy even if the
+    // daemon offers a dedicated cache.
     let dir = tempfile::tempdir().unwrap();
     let command = warm_command(
         dir.path(),
@@ -1149,8 +1136,7 @@ fn write_fake_git_push(
     let bundle_payload = dir.join("bundle_payload");
     fs::write(&bundle_payload, bundle_bytes).unwrap();
     let list_heads_payload = dir.join("bundle_list_heads");
-    // Newline-terminate so single-line outputs match the standard `git
-    // bundle list-heads` format.
+    // Like `git bundle list-heads`, end even a single line with a newline.
     let list_heads_text = if bundle_list_heads.is_empty() {
         String::new()
     } else {
@@ -1561,8 +1547,7 @@ fn temp_bundle_path_uses_a_private_parent_directory() {
 
 #[test]
 fn temp_bundle_path_is_absolute_even_under_relative_temp_root() {
-    // The reserve() postcondition: the bundle path is absolute, so handing
-    // it to `git -C <workdir>` does not resolve it under <workdir>.
+    // A relative path would change meaning when Git changes directory with `-C`.
     let bundle = TempBundlePath::reserve().unwrap();
     assert!(
         bundle.path().is_absolute(),
@@ -1594,9 +1579,8 @@ fn configure_push_git_env_strips_every_repo_selection_var() {
     use std::ffi::OsStr;
 
     let mut command = Command::new("git");
-    // Pre-set every repo-selection var so we can verify the helper
-    // overrides each one with an env_remove (recorded by get_envs() as
-    // `(name, None)`).
+    // Set every variable first. After the helper removes one, `get_envs()` should
+    // report it as `(name, None)`.
     for var in GIT_REPO_SELECTION_ENV {
         command.env(var, "/tmp/should-be-cleared");
     }
@@ -1611,8 +1595,7 @@ fn configure_push_git_env_strips_every_repo_selection_var() {
             "{var} should be marked for removal"
         );
     }
-    // GIT_TERMINAL_PROMPT is set positively; it is not a repo-selection
-    // override, so it's not listed in GIT_REPO_SELECTION_ENV.
+    // Check GIT_TERMINAL_PROMPT separately. We set it to zero.
     assert_eq!(
         registered.get(OsStr::new("GIT_TERMINAL_PROMPT")),
         Some(&Some(OsStr::new("0")))
@@ -1621,10 +1604,8 @@ fn configure_push_git_env_strips_every_repo_selection_var() {
 
 #[tokio::test]
 async fn push_to_broker_rejects_bundle_advertising_a_different_head() {
-    // Simulates a TOCTOU race: rev-parse returns new_head, but bundle
-    // list-heads (i.e. what `git bundle create` actually packed) advertises
-    // a different oid for the branch ref. The push must be rejected before
-    // posting to the broker.
+    // Simulate a branch moving after `rev-parse`. The bundle lists a different
+    // commit, so the client must stop before uploading it.
     let dir = tempfile::tempdir().unwrap();
     let new_head = fake_oid('b');
     let drifted_head = fake_oid('d');
@@ -1775,20 +1756,12 @@ proptest! {
     }
 }
 
-/// **Every request the guest originates declares its contract version.**
+/// Every request from the guest should carry its bearer token and protocol
+/// version. Exercise each route and inspect the headers on the captured requests.
 ///
-/// The broker will refuse a request on one of its own routes that does not
-/// (issue #342), so a call site that forgets the header does not merely lose a
-/// check — it stops working. Both halves are asserted here, and neither is worth
-/// much alone:
-///
-/// - every captured request carries the header *and* the bearer token, so a new
-///   entry point that hand-rolls its `reqwest` call is caught; and
-/// - the set of targets actually driven equals
-///   [`WRIT_VM_ORIGINATED_TARGETS`], so an entry point that exists but is never
-///   driven here cannot hide. The host side pins that same list against the
-///   routes it requires the header on, which is what keeps the guest's idea of
-///   what it originates and the broker's idea of what it demands from drifting.
+/// Compare the routes we exercised with `WRIT_VM_ORIGINATED_TARGETS` so we notice
+/// if this test skips one. The host checks the same list against the routes where
+/// it requires a version header.
 #[tokio::test]
 async fn every_broker_request_the_guest_originates_declares_its_contract_version() {
     let dir = tempfile::tempdir().unwrap();
@@ -1797,8 +1770,8 @@ async fn every_broker_request_the_guest_originates_declares_its_contract_version
 
     let mut observed: BTreeSet<(String, String)> = BTreeSet::new();
 
-    // `GET /v1/session` — the handshake. Exempt from the broker's check (it is
-    // how a mismatch is diagnosed), but still ours, so it still declares.
+    // Even the session request carries a version. The broker accepts it without a
+    // version too, so older guests can diagnose a mismatch.
     observed.insert(
         capture_originated_request(
             http_response("200 OK", "application/json", session_body().as_bytes()),
@@ -1872,8 +1845,7 @@ async fn every_broker_request_the_guest_originates_declares_its_contract_version
         );
     }
 
-    // `POST /v1/nix/flake/provision`, driven through the best-effort wrapper
-    // that the workspace init actually uses.
+    // Request the flake inputs through the same helper as workspace setup.
     {
         let repo_dir = dir.path().join("provision-repo");
         commit_one_file(&real_git, &repo_dir);
@@ -1950,9 +1922,8 @@ fn session_body() -> String {
     )
 }
 
-/// Drives one client entry point against the capturing stub, asserts the request
-/// it put on the wire declares both credentials, and returns its
-/// `(method, target)` for the totality check above.
+/// Run one client operation against the test server, check the token and version
+/// headers and return the method and route for the coverage check.
 async fn capture_originated_request<F, Fut>(response: String, drive: F) -> (String, String)
 where
     F: FnOnce(VmClientConfig) -> Fut,

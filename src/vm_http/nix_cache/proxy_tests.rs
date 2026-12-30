@@ -1,8 +1,6 @@
-//! Example/edge-case tests for the upstream-proxy path: metadata and narinfo
-//! forwarding, NAR buffering + verification, the admission rejections (size,
-//! conflict, unverifiable hash, unsafe/duplicate URL, store-path mismatch,
-//! untrusted signature), and the audited failure/denial responses. These drive
-//! a `wiremock` upstream end-to-end through the authenticated dispatcher.
+//! Ask the broker for metadata and archives from a mock upstream cache. Check
+//! that it refuses untrusted metadata and corrupt downloads and records the
+//! results in the audit log.
 
 use std::io::Write as _;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};

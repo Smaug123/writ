@@ -1,38 +1,31 @@
-//! The `container run` capability arguments the initializer is launched with.
+//! Choose the Linux capabilities the initializer needs at startup.
 //!
-//! Apple `container` starts the guest's PID 1 with a Linux capability set
-//! chosen on the command line. The locked profile drops everything and adds
-//! back exactly the capabilities the handoff needs, for exactly as long as it
-//! needs them. Two things are fixed here rather than assembled at the call
-//! site: the set itself, derived from [`TemporaryCapability::ALL`] so the
-//! argument list and the design's list cannot drift apart, and a parser that
-//! accepts the rendered profile and nothing else, so a flag that grows, moves,
-//! or is respelled is a test failure rather than a quietly wider capability
-//! set.
+//! Apple’s `container` command takes a list of flags.
+//! [`locked_capability_argv_profile`] drops all capabilities and adds back just
+//! the five in [`TemporaryCapability::ALL`].
+//! [`parse_locked_capability_argv_profile`] checks the exact sequence, including
+//! the spelling and order of the flags.
 
-/// A capability PID 1 holds between launch and the handoff.
-///
-/// Every variant is consumed by a step of the handoff and gone by the time
-/// the workload runs. `CAP_NET_RAW`, `CAP_SYS_ADMIN`, `CAP_BPF`, and
-/// `CAP_SYS_PTRACE` are never granted, which is why they are not variants.
+/// A capability PID 1 needs during setup and gives up before starting the
+/// workload. The initializer never receives `CAP_NET_RAW`, `CAP_SYS_ADMIN`,
+/// `CAP_BPF` or `CAP_SYS_PTRACE`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub enum TemporaryCapability {
-    /// To take ownership of the fixed runtime, home, workspace, and Nix
-    /// directories for the locked identity.
+    /// Give the workload ownership of its runtime directory, home, workspace and
+    /// Nix store.
     Chown,
-    /// To clear supplementary groups and change GID.
+    /// Clear supplementary groups and change the group ID.
     Setgid,
-    /// To change UID.
+    /// Change the user ID.
     Setuid,
-    /// To drop the bounding set. Consumed *before* the identity change, which
-    /// discards it.
+    /// Drop the capability bounding set before changing the user ID.
     Setpcap,
-    /// To write the IPv6 sysctls.
+    /// Write the IPv6 settings under `/proc/sys/net`.
     NetAdmin,
 }
 
 impl TemporaryCapability {
-    /// Every temporary capability, in the order the argv profile names them.
+    /// All temporary capabilities in command-line order.
     pub const ALL: [Self; 5] = [
         Self::Chown,
         Self::Setgid,
@@ -41,7 +34,7 @@ impl TemporaryCapability {
         Self::NetAdmin,
     ];
 
-    /// The spelling `container run --cap-add` expects.
+    /// The name to pass to `--cap-add`, for example `CHOWN`.
     pub fn container_name(self) -> &'static str {
         match self {
             Self::Chown => "CHOWN",
@@ -53,9 +46,7 @@ impl TemporaryCapability {
     }
 }
 
-/// The rendered profile, spelled out so a reader can see it without running
-/// anything. [`locked_capability_argv_profile`] derives the same list from
-/// [`TemporaryCapability::ALL`]; a test holds the two equal.
+/// The exact arguments [`parse_locked_capability_argv_profile`] accepts.
 pub const LOCKED_CAPABILITY_ARGV_PROFILE: [&str; 12] = [
     "--cap-drop",
     "ALL",
@@ -71,8 +62,8 @@ pub const LOCKED_CAPABILITY_ARGV_PROFILE: [&str; 12] = [
     "NET_ADMIN",
 ];
 
-/// The capability arguments, in order, for the locked profile's
-/// `container run`.
+/// Build the capability flags to pass to `container` when launching a locked
+/// guest.
 pub fn locked_capability_argv_profile() -> Vec<String> {
     let mut argv = vec!["--cap-drop".to_string(), "ALL".to_string()];
     for capability in TemporaryCapability::ALL {
@@ -82,18 +73,15 @@ pub fn locked_capability_argv_profile() -> Vec<String> {
     argv
 }
 
-/// Proof that an argument slice is exactly the locked profile.
-///
-/// Constructible only through [`parse_locked_capability_argv_profile`].
+/// Proof that [`parse_locked_capability_argv_profile`] found an exact match.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct LockedCapabilityArgvProfile(());
 
 /// Where an argument slice first departs from the locked profile.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum LockedCapabilityArgvParseError {
-    /// The slice differs at `position`: `expected` is what the profile has
-    /// there (`None` past its end), `found` is what the slice has (`None`
-    /// past its end).
+    /// The first mismatch, counting from zero. `None` means the corresponding
+    /// argument list ended before this position.
     #[error(
         "agent VM capability argv is not the locked-v1 profile: at position {position} \
          expected {expected:?}, found {found:?}"
@@ -105,11 +93,9 @@ pub enum LockedCapabilityArgvParseError {
     },
 }
 
-/// Accept an argument slice iff it equals the locked profile exactly.
-///
-/// Order, spelling, duplicates, omissions, additions, and `--flag=value`
-/// alternatives are all rejected; the error names the first position that
-/// differs.
+/// Check just the capability arguments and report the first difference from
+/// [`LOCKED_CAPABILITY_ARGV_PROFILE`]. Even `--cap-drop=ALL` fails because the
+/// profile requires `--cap-drop` and `ALL` as separate arguments.
 pub fn parse_locked_capability_argv_profile(
     argv: &[String],
 ) -> Result<LockedCapabilityArgvProfile, LockedCapabilityArgvParseError> {
@@ -135,8 +121,8 @@ mod tests {
     use proptest::prelude::*;
     use std::cell::Cell;
 
-    /// The spelled-out constant and the derived list are the same list, so
-    /// the design's capability set has one definition.
+    /// Check that the arguments derived from the capability list match the fixed
+    /// sequence accepted by the parser.
     #[test]
     fn the_constant_and_the_derived_profile_agree() {
         let derived = locked_capability_argv_profile();
@@ -144,7 +130,6 @@ mod tests {
         assert!(parse_locked_capability_argv_profile(&derived).is_ok());
     }
 
-    /// The forbidden capabilities are not in the profile, by name.
     #[test]
     fn never_granted_capabilities_are_absent() {
         for forbidden in ["NET_RAW", "SYS_ADMIN", "BPF", "SYS_PTRACE"] {
@@ -159,12 +144,11 @@ mod tests {
     #[derive(Clone, Debug)]
     enum Mutation {
         Remove(usize),
-        /// Swap two positions whose values differ, so the result is a
-        /// different list.
+        /// Swap two arguments with different values.
         Swap(usize, usize),
         Duplicate(usize),
         Insert(usize, String),
-        /// Replace a position with a value different from what is there.
+        /// Replace one argument with a different value.
         Replace(usize, String),
     }
 
@@ -179,9 +163,8 @@ mod tests {
             }
         }
 
-        /// Apply to the profile. Every variant is constructed so the result
-        /// differs from the profile; the property asserts that as a sanity
-        /// check on the generator rather than filtering.
+        /// Change the profile. The test checks that every edit really does change
+        /// the argument list.
         fn apply(&self, profile: &[String]) -> Vec<String> {
             let mut out = profile.to_vec();
             match self {
@@ -197,8 +180,8 @@ mod tests {
         }
     }
 
-    /// Plausible-looking foreign tokens: other capability names, flag
-    /// spellings, and arbitrary short strings.
+    /// Generate other capability names, alternative flag spellings and short
+    /// strings.
     fn arb_token() -> impl Strategy<Value = String> {
         prop_oneof![
             Just("NET_RAW".to_string()),
@@ -215,8 +198,7 @@ mod tests {
     fn arb_mutation() -> impl Strategy<Value = Mutation> {
         let n = LOCKED_CAPABILITY_ARGV_PROFILE.len();
         let profile = LOCKED_CAPABILITY_ARGV_PROFILE;
-        // Position pairs with different contents, enumerated rather than
-        // filtered.
+        // Swapping equal arguments would leave the list unchanged.
         let distinct_pairs: Vec<(usize, usize)> = (0..n)
             .flat_map(|i| (0..n).map(move |j| (i, j)))
             .filter(|(i, j)| i < j && profile[*i] != profile[*j])
@@ -227,9 +209,7 @@ mod tests {
             (0..n).prop_map(Mutation::Duplicate),
             (0..=n, arb_token()).prop_map(|(i, s)| Mutation::Insert(i, s)),
             (0..n, arb_token()).prop_flat_map(move |(i, s)| {
-                // A replacement equal to the existing token is not a
-                // mutation; construct one that differs by appending a byte in
-                // that case rather than discarding the case.
+                // If the replacement matches, append a byte to make it different.
                 let s = if s == profile[i] { format!("{s}_") } else { s };
                 Just(Mutation::Replace(i, s))
             }),
@@ -239,8 +219,8 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(2000))]
 
-        /// Any single edit to the profile is refused, and the refusal points
-        /// at a position no later than the edit.
+        /// Every edit must fail at the first mismatch. Inserting a duplicate can
+        /// move the mismatch one position past the edit.
         #[test]
         fn any_single_edit_is_refused(mutation in arb_mutation()) {
             let profile = locked_capability_argv_profile();
@@ -250,10 +230,8 @@ mod tests {
             let err = parse_locked_capability_argv_profile(&mutated)
                 .expect_err("a mutated profile must not parse");
             let LockedCapabilityArgvParseError::Mismatch { position, .. } = err;
-            // A removal, swap, or replacement changes what sits at the edited
-            // position itself. A duplicate, or an insert of the token already
-            // there, leaves that position looking right and first differs one
-            // later, so the bound is one looser for those.
+            // For example, after inserting a second ALL, the first ALL still
+            // matches. The second one displaces --cap-add.
             let latest = match &mutation {
                 Mutation::Remove(i) | Mutation::Swap(i, _) | Mutation::Replace(i, _) => *i,
                 Mutation::Duplicate(i) | Mutation::Insert(i, _) => *i + 1,
@@ -266,10 +244,9 @@ mod tests {
         }
     }
 
-    /// The mutation generator must reach every kind of edit, or the property
-    /// above is only testing some of them. Measured on the generator
-    /// directly: five kinds drawn uniformly over 2000 cases, and fewer than
-    /// 200 of any one kind has probability far below 1e-11.
+    /// Check that the property above exercises all five kinds of edit. In 2,000
+    /// uniform draws the chance of seeing fewer than 200 examples of any kind is
+    /// below 1e-11.
     #[test]
     fn the_mutation_generator_reaches_every_kind() {
         let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig::with_cases(2000));

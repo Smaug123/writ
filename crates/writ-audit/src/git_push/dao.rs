@@ -1,23 +1,11 @@
-//! The git-push audit DAO: the `AuditLog` methods that read and write the
-//! git-push request/outcome/resolution/approve-attempt rows.
-//!
-//! This is one inherent `impl AuditLog` block, split out of `git_push.rs` to
-//! keep that module's record types, row-mapping helpers, and the DAO methods
-//! legible separately. The `AuditLog` struct itself lives in the crate root;
-//! the record types, row structs, and `*_from_row` helpers stay in the parent
-//! `git_push` module and are reached via `super`. Behaviour is unchanged.
+//! Read and write the original push, the operator's decision and the attempts to
+//! update the branch on GitHub.
 
 use super::*;
 use rusqlite::Connection;
 
-/// Turn the `git_push_resolution` INSERT's SQLite errors into typed audit
-/// errors.
-///
-/// The `git_push_resolution_refuses_active_approve` trigger is the
-/// schema-level backstop for the blocking predicate, and it reports
-/// itself as a constraint violation carrying only prose. Recognising that
-/// prose has to happen somewhere; doing it here means it happens *once*,
-/// beside the schema, and every caller downstream matches a variant.
+/// Translate a refusal from the active-approval trigger into a specific error the
+/// reject handler can recognise.
 fn classify_resolution_insert(err: rusqlite::Error) -> AuditError {
     if let rusqlite::Error::SqliteFailure(code, _) = &err
         && matches!(code.code, rusqlite::ErrorCode::ConstraintViolation)
@@ -30,10 +18,8 @@ fn classify_resolution_insert(err: rusqlite::Error) -> AuditError {
     AuditError::Sqlite(err)
 }
 
-/// The `(state, outcome)` clause matching attempts that stand in the way
-/// of a resolution, generated from
-/// [`AttemptPosition::blocks_resolution`] so the query cannot drift from
-/// the predicate the rest of the crate uses.
+/// Build a SQL condition for the attempts that
+/// [`AttemptPosition::blocks_resolution`] would select.
 fn blocking_positions_sql(
     state_col: &str,
     outcome_col: &str,
@@ -46,8 +32,7 @@ fn blocking_positions_sql(
     position_predicate_sql(&positions, state_col, outcome_col, first_param)
 }
 
-/// The same, for the attempts boot reconcile must look at
-/// ([`AttemptPosition::is_in_flight`]).
+/// Build a SQL condition for unfinished attempts to inspect at startup.
 fn in_flight_positions_sql(
     state_col: &str,
     outcome_col: &str,
@@ -60,14 +45,8 @@ fn in_flight_positions_sql(
     position_predicate_sql(&positions, state_col, outcome_col, first_param)
 }
 
-/// Read one attempt back as the machine sees it — the parsed row state
-/// *and* the v7 ledger mint — inside a transaction.
-///
-/// Every write path starts here: the machine ([`approve_attempt::apply`])
-/// judges a transition against the position the attempt is *actually* in,
-/// which includes whether it has already minted (two schema triggers
-/// judge writes against the ledger row). Reading inside the caller's
-/// transaction is what makes the read-decide-write sequence atomic.
+/// Read the attempt, its token ledger entry and the push ID in the same transaction
+/// that will update the attempt.
 fn load_attempt(
     tx: &rusqlite::Transaction<'_>,
     attempt_id: ApproveAttemptId,
@@ -98,17 +77,7 @@ fn load_attempt(
     ))
 }
 
-/// Persist a state the machine produced, writing *every* mutable column
-/// from it.
-///
-/// The columns are derived from the state rather than from the transition
-/// that produced it, so a write cannot disagree with what
-/// [`approve_attempt::apply`] decided — there is no second place where a
-/// step chooses which columns to set. The schema's forward-only,
-/// mint-immutability, and ledger-agreement triggers still judge the
-/// result; a refusal here means the Rust machine and the schema have
-/// diverged, which the `transition_agrees_with_the_schema` test exists to
-/// prevent.
+/// Write all mutable columns from the state returned by [`approve_attempt::apply`].
 fn write_attempt_state(
     tx: &rusqlite::Transaction<'_>,
     attempt_id: ApproveAttemptId,
@@ -171,10 +140,7 @@ fn write_attempt_state(
     Ok(())
 }
 
-/// The v7 ledger mint recorded against an attempt, if any. Resolve reads
-/// it inside its own transaction so it copies the same value the
-/// eligibility check saw; boot reconcile reads it on the bare
-/// connection.
+/// Return the token recorded in the ledger for this attempt, if any.
 fn read_attempt_ledger_mint(
     conn: &rusqlite::Connection,
     attempt_id: ApproveAttemptId,
@@ -211,15 +177,8 @@ fn read_attempt_ledger_mint(
     }))
 }
 
-/// Apply a transition to the attempt's current position and persist the
-/// resulting row state, all inside `tx`. Returns what was written.
-///
-/// Only the attempt *row* is written here. The mint ledger is append-only
-/// and carries its own `recorded_at`, so the one transition that changes
-/// it ([`ApproveAttemptTransition::RecordMint`]) is driven by
-/// [`AuditLog::record_attempt_mint`], which writes that row itself; the
-/// guard below makes a ledger change through this path a loud error
-/// rather than a silently dropped write.
+/// Check the step and save the new state of the attempt in one transaction. Use
+/// [`AuditLog::record_attempt_mint`] for changes to the token ledger.
 fn transition_attempt(
     tx: &rusqlite::Transaction<'_>,
     attempt_id: ApproveAttemptId,
@@ -227,6 +186,8 @@ fn transition_attempt(
 ) -> Result<GitPushApproveAttemptState, AuditError> {
     let (current, _) = load_attempt(tx, attempt_id)?;
     let next = approve_attempt::apply(&current, transition)?;
+    // A ledger entry has its own timestamp. This writer only updates the attempt,
+    // so accepting a ledger change here would lose it.
     if next.ledger_mint != current.ledger_mint {
         return Err(AuditError::Invariant(
             "approve attempt: ledger writes must go through record_attempt_mint",
@@ -236,11 +197,7 @@ fn transition_attempt(
     Ok(next.state)
 }
 
-/// Insert one git-push request row into this connection/transaction. Assumes
-/// `check_session_open` ran. The base pair carries no field validation of its
-/// own (the request fields are already parsed newtypes — `GitCloneRepo`,
-/// `GitBranchName`, `GitObjectId`, `CorrelationId`), so there is nothing to
-/// hoist into a separate pre-tx `validate` step.
+/// Store the parsed request after the caller checks the session.
 fn insert_git_push_request_row(
     conn: &Connection,
     r: &GitPushRequestRecord,
@@ -270,9 +227,7 @@ fn insert_git_push_request_row(
     Ok(())
 }
 
-/// Validate and insert one git-push outcome row into this connection/transaction.
-/// The message/status checks are the outcome's only validation, so — as with the
-/// request — there is no separate pre-tx `validate` step.
+/// Check the message and GitHub status before writing the staging result.
 fn insert_git_push_outcome_row(
     conn: &Connection,
     r: &GitPushOutcomeRecord<'_>,
@@ -308,18 +263,10 @@ fn insert_git_push_outcome_row(
     Ok(())
 }
 
-/// Marker selecting the git-push *base* `(request, outcome)` pair for the generic
-/// [`EffectAuditTable`](crate::effect_table::EffectAuditTable) guard. Zero-sized;
-/// named only as a type argument. Scope is the base staging pair **only** — the
-/// approval / reconciliation / mint ledger tables in this DAO are a different
-/// shape and are deliberately out of scope (see the plan's §7).
-///
-/// `pub` so the VM-HTTP `broker_effect` driver (in the `writ` crate) can drive
-/// the git-push VM-stage handler through this guard. It also implements
-/// [`AbandonableEffect`](crate::effect_table::AbandonableEffect): a staging-IO
-/// failure has no truthful [`GitPushOutcomeResult`] to record, so the handler
-/// deliberately leaves the request row dangling for the boot sweep — the one
-/// effect that legitimately abandons its guard.
+/// Record a VM's push request and how staging ended. If an I/O error leaves the
+/// staging result unknown, [`abandon`](crate::RecordedRequest::abandon) the request
+/// for investigation at startup. The broker records later attempts to approve the
+/// push separately.
 pub struct GitPushAuditTable;
 
 impl crate::effect_table::sealed::Sealed for GitPushAuditTable {}
@@ -352,8 +299,8 @@ impl crate::effect_table::EffectAuditTable for GitPushAuditTable {
 }
 
 impl AuditLog {
-    /// Persist a parsed VM Git push request before any credential mint,
-    /// remote fetch, or external push is attempted.
+    /// Record a VM's push request in an open session before issuing a credential,
+    /// fetching from a remote or pushing.
     pub fn record_git_push_request(&self, r: &GitPushRequestRecord) -> Result<(), AuditError> {
         self.with_conn_mut(|c| {
             let tx = c.transaction()?;
@@ -364,23 +311,19 @@ impl AuditLog {
         })
     }
 
-    /// Append the terminal broker-visible result for a VM Git push request.
-    /// This is permitted after session close because the request was accepted
-    /// while the session was open. After the v5 schema, the only results
-    /// the schema admits are `denied`, `validation_failed`, and `staged`;
-    /// the post-promote terminal states are recorded against
-    /// `git_push_approve_attempt` instead.
+    /// Record the result of staging, even if the originating session has since
+    /// closed. Use [`Self::start_approve_attempt`] for an operator's later attempt
+    /// to update the branch.
     pub fn record_git_push_outcome(&self, r: &GitPushOutcomeRecord<'_>) -> Result<(), AuditError> {
         self.with_conn_mut(|c| insert_git_push_outcome_row(c, r))
     }
 
-    /// Persist an operator decision on a staged push. The schema's
-    /// `BEFORE INSERT` trigger requires `git_push_outcome.result = 'staged'`
-    /// for this request id, and the table's primary key prevents a
-    /// second decision being recorded — both constraints surface as
-    /// `AuditError::Sqlite`. The caller is responsible for empty-string
-    /// rejection so callers see a clean `Invariant` message instead of
-    /// a raw SQL CHECK violation.
+    /// Record the operator's decision on a staged push. Supply a nonempty operator
+    /// name and reason. The log accepts only one decision per push and refuses a
+    /// decision while an approval is in progress or needs reconciliation.
+    ///
+    /// To record a successful approval and its decision together, use
+    /// [`Self::complete_attempt_succeeded`].
     pub fn record_git_push_resolution(
         &self,
         r: &GitPushResolutionRecord<'_>,
@@ -443,10 +386,8 @@ impl AuditLog {
         })
     }
 
-    /// Fetch the joined audit view for one VM Git push by request id, or
-    /// `None` if no request row has been recorded. Promote tooling uses
-    /// this to attach session and outcome context to a staged push that
-    /// the operator looked up by id.
+    /// Look up a push by request ID, including its staging result and any operator
+    /// decision. Returns `None` if there is no such request.
     pub fn get_git_push(
         &self,
         push_request_id: RequestId,
@@ -465,8 +406,8 @@ impl AuditLog {
         })
     }
 
-    /// Every staged push in one session, ordered by arrival so callers
-    /// can read the staged-push timeline.
+    /// List all push requests for this session in arrival order. This includes
+    /// requests that failed validation, were denied or have no result yet.
     pub fn list_git_pushes_for_session(
         &self,
         id: SessionId,
@@ -487,13 +428,10 @@ impl AuditLog {
         })
     }
 
-    /// Insert a fresh `Started` approve attempt against a staged push.
-    /// Required preconditions: the request row exists and has a
-    /// `Staged` outcome row (the v3 trigger
-    /// `git_push_resolution_requires_staged` reaches the same shape from
-    /// the resolution side; this DAO mirrors that for attempts so an
-    /// attempt cannot land for a push the audit log never observed
-    /// staged).
+    /// Start an approval for a staged push. Supply a fresh attempt ID and a
+    /// nonempty operator name. The broker refuses if the push already has a
+    /// decision, another approval is running or the result of a previous update is
+    /// still unknown.
     pub fn start_approve_attempt(
         &self,
         attempt_id: ApproveAttemptId,
@@ -521,12 +459,8 @@ impl AuditLog {
                     "approve attempt requires staged outcome",
                 ));
             }
-            // A resolution row (approved *or* rejected) already exists
-            // for this push. Permitting a new attempt would let the
-            // approve path advance GitHub against a push the audit log
-            // has already declared terminal: the `complete_attempt_*`
-            // joint TX would later fail the resolution PK INSERT, but
-            // by then `update_ref` may already have run. Refuse here.
+            // Check here because waiting for the final decision to fail could let
+            // us change a branch after an operator rejected the push.
             let resolution: Option<i64> = tx
                 .query_row(
                     "SELECT 1 FROM git_push_resolution
@@ -540,21 +474,9 @@ impl AuditLog {
                     "approve attempt refused: push already has a resolution",
                 ));
             }
-            // Another attempt is still running (`started`/`uncertain`)
-            // or a prior attempt is quarantined as `post_patch_failure`.
-            // A second attempt would race the first's PATCH (in-flight)
-            // or contradict the quarantine (post-patch failure leaves
-            // GitHub's state uncertain until manual reconciliation).
-            // Only a clean slate, or a history of `pre_patch_failure`
-            // resolutions, is retryable.
-            //
-            // The NOT EXISTS clause excludes attempts that have been
-            // cleared by a v6 reconciliation row (a successful manual
-            // reconciliation supersedes its predecessor's quarantine).
-            // Without this filter, an operator who reconciled a
-            // `PostPatchFailure` to "did not apply" could never retry
-            // the push — the predecessor would forever block fresh
-            // starts.
+            // Avoid racing an active PATCH or repeating an update GitHub may have
+            // applied. Ignore attempts superseded by reconciliation so the operator
+            // can retry after confirming that GitHub left the branch unchanged.
             let (blocking_clause, blocking_params) =
                 blocking_positions_sql("a.state", "a.outcome", 2);
             let blocker: Option<i64> = tx
@@ -603,24 +525,12 @@ impl AuditLog {
         })
     }
 
-    /// Record the mint an approve attempt just burned in the
-    /// append-only `git_push_approve_attempt_mint` ledger. Called
-    /// immediately after the installation token is issued, *before*
-    /// the prepare phase (staging fetch, unbundle, plan, object
-    /// uploads) starts: that phase is long, network-bound, and runs
-    /// with the attempt row still `Started` (mint columns NULL), so
-    /// without this row a crash mid-prepare would permanently lose the
-    /// identity of a credential that was really issued — and used, for
-    /// the uploads — against GitHub. Boot reconcile reads the ledger
-    /// back via [`AuditLog::attempt_recorded_mint`] and copies the
-    /// mint onto the row it resolves.
+    /// Record which installation token GitHub issued for this attempt. Call this
+    /// immediately after receiving it, before preparing or uploading Git objects.
+    /// If the broker crashes during that work, startup recovery can still identify
+    /// the token.
     ///
-    /// Refused unless the attempt exists and is still `Started` (the
-    /// schema trigger enforces the same shape): once the attempt is
-    /// `Uncertain` or `Resolved` the mint is carried inline on the
-    /// attempt row and a late ledger write could only rewrite history.
-    /// At most one ledger row per attempt (it is a primary key): an
-    /// attempt mints at most once.
+    /// An attempt must be in `Started` and can record only one token.
     pub fn record_attempt_mint(
         &self,
         attempt_id: ApproveAttemptId,
@@ -658,10 +568,9 @@ impl AuditLog {
         })
     }
 
-    /// Read back the mint recorded against an attempt by
-    /// [`AuditLog::record_attempt_mint`], if any. Boot reconcile uses
-    /// this to resolve a crashed `Started` attempt *with* the burned
-    /// credential's identity instead of dropping it.
+    /// Look up the token saved by [`Self::record_attempt_mint`]. This can identify
+    /// the credential used by an interrupted attempt even while its state is
+    /// `Started`.
     pub fn attempt_recorded_mint(
         &self,
         attempt_id: ApproveAttemptId,
@@ -669,16 +578,10 @@ impl AuditLog {
         self.with_conn(|c| read_attempt_ledger_mint(c, attempt_id))
     }
 
-    /// Transition a `Started` attempt to `Uncertain`, persisting the
-    /// captured mint context. Called immediately before issuing the
-    /// GitHub `update_ref` PATCH: once this commit lands the broker
-    /// owes the audit log a `Resolved` row, and reject must be refused
-    /// in the interim.
-    ///
-    /// Returns the [`UncertainAttempt`] witness. The promote layer
-    /// demands one to issue its PATCH, so "the durable record that a
-    /// PATCH may exist precedes the PATCH" is a fact the type system
-    /// checks rather than a comment someone has to keep honouring.
+    /// Mark a `Started` attempt as `Uncertain` immediately before sending the
+    /// branch update to GitHub. Pass the returned [`UncertainAttempt`] to the code
+    /// that sends the PATCH. Once this succeeds, the broker must refuse rejection
+    /// until the result is known.
     pub fn mark_attempt_uncertain(
         &self,
         attempt_id: ApproveAttemptId,
@@ -696,13 +599,9 @@ impl AuditLog {
         })
     }
 
-    /// Atomically complete an `Uncertain` attempt as `Succeeded` *and*
-    /// write the matching `git_push_resolution(decision='approved')`
-    /// row. This is the load-bearing transactional commit of the
-    /// approve workflow: the audit log either records the full
-    /// approval (attempt resolved + resolution row) or neither side
-    /// commits. The resolution row's mint columns are derived from the
-    /// attempt's stored mint to guarantee they agree.
+    /// Record that GitHub confirmed the branch update. This finishes an `Uncertain`
+    /// attempt and approves the push in one transaction. Both records identify the
+    /// token used for the update.
     pub fn complete_attempt_succeeded(
         &self,
         attempt_id: ApproveAttemptId,
@@ -775,24 +674,12 @@ impl AuditLog {
         })
     }
 
-    /// Complete a `Started` or `Uncertain` attempt as
-    /// `PrePatchFailure`. The schema's forward-only trigger allows this
-    /// transition from either non-terminal state; the DAO does the
-    /// matching state check before issuing the UPDATE so an attempt
-    /// that has already resolved produces a readable invariant error
-    /// instead of a silent no-op.
+    /// Record a failure before sending the branch update to GitHub. The attempt
+    /// must be `Started` or `Uncertain`. The result keeps the token details already
+    /// recorded on the attempt or in the ledger.
     ///
-    /// Mint handling: an `Uncertain` row keeps the mint context
-    /// recorded by [`AuditLog::mark_attempt_uncertain`]; a `Started`
-    /// row with a v7 mint-ledger row (see
-    /// [`AuditLog::record_attempt_mint`]) has that mint copied onto
-    /// the resolved row automatically, so a recorded credential's
-    /// identity follows the attempt whichever resolve path runs; a
-    /// `Started` row with no ledger row resolves mint-NULL. If the
-    /// caller holds a mint that is *not* in the ledger (the ledger
-    /// write itself failed), use
-    /// [`AuditLog::complete_attempt_pre_patch_failure_capturing_mint`]
-    /// instead.
+    /// If a token was issued but the ledger write failed, use
+    /// [`Self::complete_attempt_pre_patch_failure_capturing_mint`].
     pub fn complete_attempt_pre_patch_failure(
         &self,
         attempt_id: ApproveAttemptId,
@@ -809,17 +696,13 @@ impl AuditLog {
         )
     }
 
-    /// Complete a `Started` attempt as `PrePatchFailure` while
-    /// capturing the mint context the caller already minted. This is
-    /// the path for the "mint succeeded, prepare/plan/walker failed
-    /// before TX2" case in the approve flow: GitHub was never PATCHed
-    /// (so the resolution is provably retryable, hence
-    /// `pre_patch_failure`), but the broker burned a real credential
-    /// that the audit log must record. Refused from any state other
-    /// than `Started`: an `Uncertain` row already carries its mint via
-    /// [`AuditLog::mark_attempt_uncertain`], and the column-level
-    /// immutability trigger would block writing a different one — use
-    /// [`AuditLog::complete_attempt_pre_patch_failure`] in that case.
+    /// Finish a `Started` attempt that failed after issuing a token but before
+    /// updating GitHub. Supply the token details when the ledger may be missing
+    /// them. If the token is already in the ledger, the supplied details must
+    /// match.
+    ///
+    /// For an `Uncertain` attempt use [`Self::complete_attempt_pre_patch_failure`]
+    /// if the PATCH was never sent.
     pub fn complete_attempt_pre_patch_failure_capturing_mint(
         &self,
         attempt_id: ApproveAttemptId,
@@ -838,9 +721,9 @@ impl AuditLog {
         )
     }
 
-    /// Complete an `Uncertain` attempt as `PostPatchFailure`. Only
-    /// admitted from `uncertain` — `started` cannot reach this state
-    /// because no PATCH could have been issued yet.
+    /// Finish an `Uncertain` attempt when the broker sent the branch update but
+    /// cannot tell whether GitHub applied it. The push needs operator review before
+    /// it can be rejected or retried.
     pub fn complete_attempt_post_patch_failure(
         &self,
         attempt_id: ApproveAttemptId,
@@ -857,17 +740,10 @@ impl AuditLog {
         )
     }
 
-    /// Record that boot reconcile observed an `Uncertain` attempt at
-    /// daemon startup. The marker is the "this row has survived a
-    /// daemon restart" claim that the reconciliation DAO requires
-    /// before admitting an `Uncertain` predecessor — see comment on
-    /// the `git_push_approve_attempt_boot_observed` table in
-    /// migration 0004.
-    ///
-    /// Idempotent: a second call against the same `attempt_id` is a
-    /// no-op (preserving the original `observed_at`), matching the
-    /// boot reconcile contract that re-observing a still-Uncertain row
-    /// across successive boots must not error.
+    /// Record that an `Uncertain` attempt was still open at startup. This tells the
+    /// operator that the previous broker is no longer working on it, so manual
+    /// reconciliation can proceed. Repeated calls preserve the first observation
+    /// time.
     pub fn mark_attempt_boot_observed(
         &self,
         attempt_id: ApproveAttemptId,
@@ -884,21 +760,13 @@ impl AuditLog {
         })
     }
 
-    /// Record a manual reconciliation attempt against a quarantined
-    /// predecessor (state `Uncertain` or `Resolved(PostPatchFailure)`),
-    /// declaring that the operator has confirmed the PATCH did land on
-    /// GitHub. Writes a born-terminal `Resolved(Succeeded)` attempt row
-    /// pointing back at the predecessor via `supersedes_attempt_id`,
-    /// and — in the same transaction — the matching
-    /// `git_push_resolution(decision='approved')` row carrying the
-    /// predecessor's captured mint context. The mint is copied verbatim
-    /// (rather than re-captured at reconciliation time) because the
-    /// audit log's promise is "this approval used credential X"; only
-    /// the predecessor knows which credential was issued to GitHub.
+    /// Record that an operator checked GitHub and confirmed the update took effect.
+    /// Supply a new attempt ID and the ID identified by
+    /// [`Self::classify_reconciliation_target`].
     ///
-    /// The DAO refuses to write if the predecessor is not in an
-    /// eligible state or has already been superseded; the schema
-    /// triggers enforce the same invariant as defence in depth.
+    /// The new attempt supersedes the earlier one and approves the push in the same
+    /// transaction. Both records identify the original token. The call fails if the
+    /// earlier attempt is ineligible or has already been superseded.
     pub fn record_reconciliation_attempt_applied(
         &self,
         attempt_id: ApproveAttemptId,
@@ -972,20 +840,13 @@ impl AuditLog {
         })
     }
 
-    /// Record a manual reconciliation attempt declaring that the
-    /// operator has confirmed the PATCH did *not* land on GitHub. Writes
-    /// a born-terminal `Resolved(PrePatchFailure)` attempt row that
-    /// supersedes the predecessor; once this commits, the push is once
-    /// again rejectable (a follow-up Reject would write the
-    /// `decision='rejected'` row). The reconciliation row carries the
-    /// predecessor's mint context — even though no PATCH landed, the
-    /// audit log records the credential that *was* issued to GitHub —
-    /// and the schema CHECK admits mint on a `pre_patch_failure` row.
+    /// Record that an operator checked GitHub and confirmed the update had no
+    /// effect. A new attempt supersedes the earlier one and retains its token
+    /// details. The staged push remains undecided, so the operator can retry or
+    /// reject it.
     ///
-    /// No `git_push_resolution` row is written here. Reconciliation as
-    /// "not applied" leaves the push in the same state as if the
-    /// original approve had hit a pre-PATCH failure; the operator drives
-    /// the eventual reject/retry through the existing handlers.
+    /// Use [`Self::classify_reconciliation_target`] to find the attempt to
+    /// supersede.
     pub fn record_reconciliation_attempt_not_applied(
         &self,
         attempt_id: ApproveAttemptId,
@@ -1041,12 +902,7 @@ impl AuditLog {
         })
     }
 
-    /// Shared body of the failure-resolve entry points: check the detail
-    /// is non-empty, then hand the transition to the machine.
-    ///
-    /// The mint a resolve records is derived by the machine from the
-    /// attempt's position — an `Uncertain` row's own mint, or a `Started`
-    /// row's ledger mint — so no entry point has to remember to carry it.
+    /// Require an explanation of the failure and record it with the new state.
     fn resolve_attempt_failure(
         &self,
         attempt_id: ApproveAttemptId,
@@ -1072,10 +928,8 @@ impl AuditLog {
         })
     }
 
-    /// Return every approve-attempt row for one staged push, ordered
-    /// by `started_at` ascending (then by attempt_id as a stable
-    /// tiebreaker for the rare same-millisecond case). The reject
-    /// handler and boot reconcile both consume this view.
+    /// List every attempt to approve this push, oldest first. Ties are ordered by
+    /// attempt ID. This includes attempts superseded by reconciliation.
     pub fn approve_attempts_for_push(
         &self,
         push_request_id: RequestId,
@@ -1100,11 +954,9 @@ impl AuditLog {
         })
     }
 
-    /// First attempt (oldest by `started_at`) whose state prevents
-    /// reject from succeeding. Returns `None` when reject is allowed
-    /// (no attempts, only `PrePatchFailure` attempts, or every
-    /// blocker has been cleared by a v6 reconciliation row that
-    /// supersedes it).
+    /// Find the oldest approval that prevents rejection, ignoring attempts
+    /// superseded by reconciliation. Returns `None` if no approval blocks
+    /// rejection.
     pub fn reject_blocker_for_push(
         &self,
         push_request_id: RequestId,
@@ -1134,12 +986,7 @@ impl AuditLog {
         }))
     }
 
-    /// Set of `attempt_id`s for a push that have been superseded by a
-    /// v6 reconciliation row. Helper for `reject_blocker_for_push` so
-    /// the in-Rust classification logic stays alongside the row-walk;
-    /// pushing the filter into the underlying SQL would force
-    /// `approve_attempts_for_push` (which is also the audit-history
-    /// view) to decide whether to hide superseded rows or not.
+    /// Find the attempts for this push that an operator has already reconciled.
     fn superseded_attempt_ids_for_push(
         &self,
         push_request_id: RequestId,
@@ -1166,18 +1013,10 @@ impl AuditLog {
         })
     }
 
-    /// Classify the staged push for the manual reconciliation handler.
-    /// Picks the oldest non-superseded eligible predecessor (`Uncertain`
-    /// with a boot-observed marker, or `Resolved(PostPatchFailure)`).
-    /// Returns a typed [`ReconciliationTarget`] so the broker reply can
-    /// distinguish "go ahead" from the four distinct "nothing to do"
-    /// shapes without parsing prose.
-    ///
-    /// Composes the existing reads ([`Self::approve_attempts_for_push`],
-    /// supersession-set lookup, boot-observed-set lookup) rather than
-    /// pushing the classification down into one SQL query: each
-    /// sub-read is already tested in isolation, and the classification
-    /// is a small Rust match the schema is too coarse to express.
+    /// Find the oldest attempt an operator can reconcile, skipping attempts that
+    /// have already been superseded. If none qualifies, explain whether an approval
+    /// may still be running, no one tried to approve the push or every relevant
+    /// outcome is known.
     pub fn classify_reconciliation_target(
         &self,
         push_request_id: RequestId,
@@ -1222,14 +1061,7 @@ impl AuditLog {
         Ok(ReconciliationTarget::NothingToReconcile)
     }
 
-    /// `attempt_id`s for one push that boot reconcile has observed as
-    /// `Uncertain` survivors of a daemon restart — the live broker
-    /// never writes these markers, so any row in the set is provably
-    /// out from under the live worker. The reconciliation DAO requires
-    /// a marker before admitting an `Uncertain` predecessor, and
-    /// `classify_reconciliation_target` consults the same set so the
-    /// `AttemptInFlight` reply means "wait for boot reconcile" rather
-    /// than "wait forever."
+    /// Find attempts for this push that the broker observed at startup.
     fn boot_observed_attempt_ids_for_push(
         &self,
         push_request_id: RequestId,
@@ -1257,19 +1089,12 @@ impl AuditLog {
         })
     }
 
-    /// Every approve-attempt row currently in a non-terminal state
-    /// (`Started` or `Uncertain`), ordered by `started_at` ascending
-    /// (then by `attempt_id` as a stable tiebreaker for the rare
-    /// same-millisecond case). Consumed by boot reconcile to drive
-    /// `Started` attempts to `Resolved(PrePatchFailure)` and to flag
-    /// `Uncertain` attempts for operator review; the schema's
-    /// forward-only triggers guarantee no `Resolved` row appears in
-    /// the result set.
+    /// List unfinished approvals for startup recovery, oldest first, breaking ties
+    /// by attempt ID. Skip attempts that an operator has already reconciled.
     ///
-    /// The NOT EXISTS clause excludes attempts a reconciliation row has
-    /// already cleared: an `Uncertain` predecessor superseded by a
-    /// successful manual reconciliation is not something boot reconcile
-    /// needs to act on.
+    /// A `Started` attempt stopped before sending the update. For an `Uncertain`
+    /// attempt, record that it survived a restart with
+    /// [`Self::mark_attempt_boot_observed`] so an operator can investigate.
     pub fn list_blocking_approve_attempts(
         &self,
     ) -> Result<Vec<GitPushApproveAttemptEntry>, AuditError> {

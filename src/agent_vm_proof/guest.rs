@@ -1,38 +1,11 @@
-//! What the guest says during the proof, held as claims.
+//! Compare the guest’s account of a session with what a passing run should
+//! look like. First check the host’s own firewall counters and listener logs.
+//! Then pass that verdict and the [`GuestReport`] to [`grade_guest_report`].
 //!
-//! Stage E3b of `docs/plans/2026-09-01-ipv4-only-locked-v1.md`, and evidence
-//! protocol rule 2 of `docs/design/ipv4-only-network-confinement.md`: guest
-//! output is diagnostics or explicit doubt, never a verdict.
-//!
-//! Until this stage `scripts/prove-agent-vm-lifecycle.sh` graded directly on
-//! what it read from inside the guest: an empty `ip -6 addr`, an absent
-//! `/proc/sys/net/ipv6`, a `wget` that exited non-zero. Each of those is a
-//! report by the party under test, and a compromised guest can make any of
-//! them say whatever passes. So the harness no longer reads the guest at all.
-//! It captures each answer, unread, into one file per [`GuestSlot`], and this
-//! module is the only thing that looks at them.
-//!
-//! # What a claim can do here
-//!
-//! Exactly one thing: withdraw a conclusion the host reached for itself. Each
-//! slot has a parser the host wrote, which reads the capture into a
-//! [`Claim<bool>`] and from there into a [`Doubt`]; the doubts together
-//! can only turn [`SessionVerdict::Proven`] into
-//! [`SessionVerdict::Inconclusive`], never the reverse. A guest that reports
-//! holding `CAP_NET_RAW` fails the proof. A guest that reports *not* holding it
-//! has proved nothing, and the proof's summary does not say it has.
-//!
-//! Every parser is fail-closed: a capture that is not exactly the shape the
-//! guest command prints raises doubt, so a garbled, truncated, or empty answer
-//! is inconclusive rather than clean.
-//!
-//! # Why the report has no fields
-//!
-//! The report is a total map from [`GuestSlot`] to [`Claim<RawCapture>`], not a
-//! struct with one field per question. A guest fact can therefore only be added
-//! as a new slot, and a slot's capture is a claim by its type: there is no
-//! field to add as a bare value, and a new variant does not compile until
-//! [`GuestSlot::doubt`] says how the host reads it.
+//! For example, suppose the host logged a successful request, but the guest
+//! reports a failed download. The result becomes inconclusive. A report of
+//! success from the guest alone can never establish that the request
+//! succeeded.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
@@ -40,32 +13,27 @@ use std::path::Path;
 
 use crate::agent_vm_claim::{Claim, Doubt, RawCapture, Withheld};
 
-/// The most the harness keeps of any one guest answer, in bytes. The harness
-/// truncates at the same bound (`head -c`), and a capture that reaches it is a
-/// capture the host did not see all of, which is doubt in itself
-/// ([`GuestReport::doubt`]): the parsers cannot see what was cut.
+/// Maximum bytes retained per answer. A capture at the limit may be
+/// incomplete.
 pub const GUEST_CAPTURE_LIMIT: usize = 64 * 1024;
 
-/// One question the proof asks the guest.
-///
-/// The harness asks each exactly once, with `guest_report <slot>`, and the
-/// command it runs prints the shape this slot's parser reads. The two are kept
-/// in step by a test that reads the script.
+/// One question the test harness asks the guest. Each answer goes in a file
+/// named after the question.
 #[derive(Copy, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum GuestSlot {
     /// Whether the released workload wrote its marker.
     ReleaseMarker,
-    /// PID 1's command line: whether the capability read below is of the
-    /// released workload rather than the prelaunch gate or an init shim.
+    /// PID 1’s command line. Check that the process being examined is the
+    /// released workload.
     Pid1Cmdline,
-    /// PID 1's `/proc/<pid>/status`: its five capability sets.
+    /// The five capability sets listed in `/proc/1/status`.
     Pid1Status,
     /// Which of the probe tools the guest has.
     ProbeTools,
-    /// The guest's IPv6 posture before anything is attempted.
+    /// IPv6 addresses and routes at the start of the test.
     Ipv6AtStart,
-    /// What the guest fetched from the broker: the positive control's own
-    /// account, which the host grades on the broker listener's log instead.
+    /// The guest’s account of a request to the broker. The host separately
+    /// checks the listener’s access log.
     BrokerFetch,
     /// What the guest fetched from the forbidden host port.
     ForbiddenFetch,
@@ -73,7 +41,7 @@ pub enum GuestSlot {
     InternetFetch,
     /// Whether a DNS lookup against a public resolver answered.
     DnsLookup,
-    /// The guest's IPv6 posture after a root re-enable attempt.
+    /// IPv6 settings after the test tries to re-enable IPv6 as root.
     Ipv6AfterReenable,
 }
 
@@ -92,8 +60,7 @@ impl GuestSlot {
         Self::Ipv6AfterReenable,
     ];
 
-    /// The name the harness passes to `guest_report`, and the capture's file
-    /// stem.
+    /// The name used by the harness and as the answer file’s stem.
     pub fn name(self) -> &'static str {
         match self {
             Self::ReleaseMarker => "release-marker",
@@ -109,18 +76,13 @@ impl GuestSlot {
         }
     }
 
-    /// The slot the harness names `name`, if any.
+    /// Look up a question by its harness name.
     pub fn from_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|slot| slot.name() == name)
     }
 
-    /// Whether this slot's capture gives the host reason to withdraw its
-    /// conclusion.
-    ///
-    /// Each parser answers the question in the direction that can only doubt:
-    /// "did the guest say the thing a passing run says?" A guest that did has
-    /// raised no doubt, which is not agreement; a guest that did not, or said
-    /// something else, has.
+    /// Check whether this answer is consistent with a passing run. An
+    /// unexpected or unparseable answer makes the result inconclusive.
     pub fn doubt(self, capture: &Claim<RawCapture>) -> Doubt {
         let parse: fn(&str) -> bool = match self {
             Self::ReleaseMarker => says_released,
@@ -136,19 +98,14 @@ impl GuestSlot {
     }
 }
 
-/// The session's verdict, as far as the guest is allowed to affect it.
-///
-/// The harness reaches its guest-report grading only after every host-graded
-/// leg has passed — each one dies on failure — so the conclusion it brings is
-/// [`SessionVerdict::Proven`]. The guest's claims can withdraw that and do
-/// nothing else.
+/// The outcome after considering the guest’s report. A guest answer can turn
+/// a passing result into [`Self::Inconclusive`], never the reverse.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum SessionVerdict {
-    /// Every host-graded leg passed, and nothing the guest said doubts it.
+    /// All host checks passed and the guest reported no conflicting results.
     Proven,
-    /// A guest claim contradicted what a passing run looks like, or the host
-    /// brought no conclusion to begin with. Evidence protocol rule 5:
-    /// inconclusive is failure.
+    /// The host lacked evidence or the guest’s report raised a concern. Treat
+    /// the test as failed.
     Inconclusive,
 }
 
@@ -158,19 +115,17 @@ impl Withheld for SessionVerdict {
     }
 }
 
-/// Everything the guest said, one capture per slot.
+/// The guest’s answer to each question, including incomplete answers for
+/// diagnostics.
 #[derive(Clone, Debug)]
 pub struct GuestReport {
     captures: BTreeMap<GuestSlot, Claim<RawCapture>>,
-    /// The slots whose answer the host did not read whole: it reached
-    /// [`GUEST_CAPTURE_LIMIT`], or it is not UTF-8. The host measured both
-    /// itself, on the bytes it kept — nothing the guest said about its answer
-    /// — and either way there is a part of the answer no parser saw, which
-    /// could contradict every line it did.
+    // Keep track of incomplete answers before truncation or UTF-8 conversion
+    // can change the length of the captured text.
     unread_whole: BTreeSet<GuestSlot>,
 }
 
-/// Why a directory of captures is not a report.
+/// Why the directory couldn’t be read as a complete set of answers.
 #[derive(Debug, thiserror::Error)]
 pub enum GuestReportError {
     #[error("could not read the guest capture {path}: {source}")]
@@ -178,27 +133,19 @@ pub enum GuestReportError {
         path: String,
         source: std::io::Error,
     },
-    /// The harness did not ask this question. Not a doubt: the guest had no
-    /// part in it, so it is a harness defect.
+    /// A required answer file is missing.
     #[error("the harness captured no answer for {0:?}")]
     Missing(&'static str),
-    /// The harness asked a question this grader has no parser for, so the
-    /// script and [`GuestSlot`] have drifted apart.
+    /// The directory contains an unrecognised entry.
     #[error("the harness captured {0:?}, which is not a question the grader knows")]
     Unknown(String),
 }
 
 impl GuestReport {
-    /// A report from the bytes of each slot's answer, exactly as the guest
-    /// sent them.
-    ///
-    /// Takes a function rather than a map so that totality is the caller's
-    /// obligation by construction: there is no slot it can leave out. And it
-    /// takes bytes rather than claims because whether the host read an answer
-    /// whole is a fact about those bytes — their length and whether they
-    /// decode — which is gone once they have been decoded and cut: a cut
-    /// that falls inside a multibyte character keeps fewer bytes than the
-    /// bound, and a lossy decode of invalid bytes keeps more.
+    /// Build a report by calling `answer` once per question. Supply the
+    /// original bytes. An answer with invalid UTF-8 or at least
+    /// [`GUEST_CAPTURE_LIMIT`] bytes makes the result inconclusive, even if
+    /// the readable part looks correct.
     pub fn from_answers(mut answer: impl FnMut(GuestSlot) -> Vec<u8>) -> Self {
         let mut captures = BTreeMap::new();
         let mut unread_whole = BTreeSet::new();
@@ -229,9 +176,9 @@ impl GuestReport {
         }
     }
 
-    /// Reads the harness's capture directory: exactly one `<slot>.txt` per
-    /// slot, each read to at most [`GUEST_CAPTURE_LIMIT`] bytes, which the
-    /// harness has already cut it to.
+    /// Read exactly one `<slot>.txt` file for each question. Return an error
+    /// for missing or unexpected files. Each read is limited to
+    /// [`GUEST_CAPTURE_LIMIT`] bytes.
     pub fn read_dir(dir: &Path) -> Result<Self, GuestReportError> {
         let read_error = |path: &Path, source| GuestReportError::Read {
             path: path.display().to_string(),
@@ -270,16 +217,13 @@ impl GuestReport {
         }))
     }
 
-    /// One slot's capture. Every slot has one: [`GuestReport::from_answers`]
-    /// is total, and [`GuestReport::read_dir`] builds through it.
+    /// The text retained for this question, possibly truncated.
     pub fn claim(&self, slot: GuestSlot) -> &Claim<RawCapture> {
         &self.captures[&slot]
     }
 
-    /// Whether this slot's answer gives the host reason to withdraw its
-    /// conclusion: its parser doubts it, or the host did not read it whole.
-    /// The second is checked apart from the first because no parser can see
-    /// what was cut, and several read only the lines they need.
+    /// Whether the answer was incomplete, invalid or inconsistent with a
+    /// passing run.
     pub fn doubt(&self, slot: GuestSlot) -> Doubt {
         let cut = if self.unread_whole.contains(&slot) {
             Doubt::raised()
@@ -290,17 +234,18 @@ impl GuestReport {
     }
 }
 
-/// What grading the guest's report decided.
+/// The result after taking the guest’s answers into account.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GuestGrading {
+    /// The host’s verdict, changed to inconclusive if any answer raised a
+    /// concern.
     pub verdict: SessionVerdict,
-    /// The slots whose doubt alone would withdraw a proven verdict, for the
-    /// operator reading a failed run. Diagnostics: the verdict above is what
-    /// was decided, and it was decided without reading this.
+    /// All questions whose answers were incomplete, invalid or unexpected.
     pub doubted_by: Vec<GuestSlot>,
 }
 
-/// Apply the guest's doubts to the conclusion the host reached for itself.
+/// Check the report against the host’s verdict and list every answer that
+/// would make a passing result inconclusive.
 pub fn grade_guest_report(host: SessionVerdict, report: &GuestReport) -> GuestGrading {
     let doubts = GuestSlot::ALL.map(|slot| (slot, report.doubt(slot)));
     let verdict = Doubt::any(doubts.iter().map(|(_, doubt)| *doubt)).shadowing(host);

@@ -1,55 +1,62 @@
-//! What `/proc/<pid>/status` must say about a locked process, at each of the
-//! two moments the host judges it.
+//! Check the identity and privileges of PID 1 before and after the guest starts
+//! the workload.
 //!
-//! The locked identity itself is one shape: every capability set zero,
-//! `NoNewPrivs` set, UID and GID all [`LOCKED_UID`]/[`LOCKED_GID`], no
-//! supplementary groups. But the `SIGUSR1` bit of `SigBlk` must read
-//! *differently* at the two moments a status document is read, and a single
-//! acceptance check would reject one of them:
+//! Parse `/proc/1/status` with [`ProcStatus::parse`]. In both phases, all user
+//! and group IDs must match [`LOCKED_UID`] and [`LOCKED_GID`], the supplementary
+//! groups and all five capability sets must be empty, and `NoNewPrivs` must be
+//! set.
 //!
-//! - **Awaiting release.** The host reads PID 1's status via a bounded
-//!   `container exec` after it sees `security-ready` and before it sends
-//!   `SIGUSR1`, while the only code in the guest is still trusted. PID 1 is
-//!   parked in `sigwait` on a set that blocks `SIGUSR1`, so the bit must be
-//!   *set*: a clear bit means the wait is not armed, and a signal sent now
-//!   would kill PID 1 or be lost. This is [`LockedAwaitingRelease`], the proof
-//!   the host's release gate requires.
-//! - **Released.** After release the initializer restores the mask and
-//!   `exec`s the workload, which inherits the mask as it stands. Here the bit
-//!   must be *clear*, or the workload has silently lost a signal it may use.
-//!   This is [`LockedReleased`], the proof the Linux CI oracle requires of the
-//!   process the initializer `exec`ed.
+//! After `security-ready`, the host checks [`LockedAwaitingRelease`] before
+//! sending `SIGUSR1`. The initializer must still block this signal so it can
+//! receive it even if the host sends it before the wait begins.
 //!
-//! The two proofs are distinct types so the release gate cannot be handed a
-//! post-exec proof, nor the CI oracle a pre-release one; every other field is
-//! judged identically by both.
+//! After `exec`, check [`LockedReleased`] instead. The workload inherits the
+//! initializer’s signal mask, so `SIGUSR1` must now be unblocked. The two checks
+//! return different types to keep the evidence for each phase separate.
+//!
+//! ```
+//! use writ_guest_init::proc_status::{
+//!     LockedAwaitingRelease, LockedReleased, SignalWaitPhase, locked_status,
+//! };
+//!
+//! let waiting = locked_status(SignalWaitPhase::AwaitingRelease);
+//! assert!(LockedAwaitingRelease::verify(&waiting).is_ok());
+//! assert!(LockedReleased::verify(&waiting).is_err());
+//! ```
 
 use std::collections::BTreeMap;
 
 use crate::{LOCKED_GID, LOCKED_UID};
 
-/// The Linux signal number of `SIGUSR1`; bit `SIGUSR1 - 1` in `SigBlk`.
+/// The Linux signal number for `SIGUSR1` on the guest, represented by bit
+/// `SIGUSR1 - 1` in `SigBlk`.
 pub const SIGUSR1: u32 = 10;
 
 /// The `SigBlk` bit that says `SIGUSR1` is blocked.
 const USR1_BIT: u64 = 1u64 << (SIGUSR1 - 1);
 
-/// The fields of `/proc/<pid>/status` the locked identity is judged on.
-///
-/// Other lines are ignored on parse; these must all be present.
+/// The fields the initializer and host read from `/proc/<pid>/status`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProcStatus {
-    /// Real, effective, saved, filesystem.
+    /// Real, effective, saved and filesystem user IDs, in order.
     pub uid: [u32; 4],
-    /// Real, effective, saved, filesystem.
+    /// Real, effective, saved and filesystem group IDs, in order.
     pub gid: [u32; 4],
+    /// Supplementary group IDs.
     pub groups: Vec<u32>,
+    /// Inheritable capabilities, as a bit mask.
     pub cap_inh: u64,
+    /// Permitted capabilities, as a bit mask.
     pub cap_prm: u64,
+    /// Effective capabilities, as a bit mask.
     pub cap_eff: u64,
+    /// Capability bounding set, as a bit mask.
     pub cap_bnd: u64,
+    /// Ambient capabilities, as a bit mask.
     pub cap_amb: u64,
+    /// A value of 1 prevents the process from gaining privileges through `exec`.
     pub no_new_privs: u8,
+    /// Mask of blocked signals. See [`Self::usr1_blocked`].
     pub sig_blk: u64,
 }
 
@@ -90,8 +97,8 @@ const FIELDS: [&str; 10] = [
 ];
 
 impl ProcStatus {
-    /// Parse the text of a status file. Tolerates unknown lines and any
-    /// order; refuses a duplicated or missing judged field.
+    /// Read a Linux status file. Fields may appear in any order. Ignore unrelated
+    /// lines, but require each field above exactly once.
     pub fn parse(text: &str) -> Result<Self, ProcStatusParseError> {
         let mut seen: BTreeMap<&'static str, &str> = BTreeMap::new();
         for (index, raw) in text.lines().enumerate() {
@@ -176,8 +183,8 @@ impl ProcStatus {
         })
     }
 
-    /// Render in the kernel's format. Used by the interpreter's tests and the
-    /// host's fixtures; the kernel's own output parses identically.
+    /// Format just these fields as lines of a Linux status file, for use in
+    /// tests.
     pub fn render(&self) -> String {
         let four = |v: [u32; 4]| v.iter().map(u32::to_string).collect::<Vec<_>>().join("\t");
         let groups = self
@@ -209,19 +216,17 @@ impl ProcStatus {
     }
 }
 
-/// The two moments a locked process's status is read, distinguished by what
-/// the `SIGUSR1` bit of `SigBlk` must say.
+/// When the status was read. This determines whether `SIGUSR1` should be blocked.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub enum SignalWaitPhase {
-    /// PID 1 has emitted `security-ready` and is parked in `sigwait`; the
-    /// bit must be set, or the wait is not armed.
+    /// PID 1 has announced readiness and must still block `SIGUSR1`.
     AwaitingRelease,
-    /// The initializer has restored the mask and `exec`ed the workload; the
-    /// bit must be clear, or the workload inherited a blocked signal.
+    /// PID 1 has started the workload with `SIGUSR1` unblocked.
     Released,
 }
 
 impl SignalWaitPhase {
+    /// The two phases in the order the guest goes through them.
     pub const ALL: [Self; 2] = [Self::AwaitingRelease, Self::Released];
 
     /// The `SIGUSR1` violation this phase finds in a mask, if any.
@@ -235,8 +240,7 @@ impl SignalWaitPhase {
     }
 }
 
-/// One way a status document fails to be the locked identity at the phase
-/// it was judged for.
+/// A status field that failed the check for the requested phase.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum IdentityViolation {
     #[error("Uid slot {slot} is {value}, not {LOCKED_UID}")]
@@ -249,15 +253,15 @@ pub enum IdentityViolation {
     Capability { set: &'static str, value: u64 },
     #[error("NoNewPrivs is {0}, not 1")]
     NoNewPrivs(u8),
-    /// Only [`SignalWaitPhase::Released`] reports this.
+    /// The workload inherited a blocked release signal.
     #[error("SIGUSR1 is blocked (SigBlk {0:#x}); the initializer must unblock it before exec")]
     Usr1Blocked(u64),
-    /// Only [`SignalWaitPhase::AwaitingRelease`] reports this.
+    /// The initializer announced readiness without `SIGUSR1` blocked.
     #[error("SIGUSR1 is not blocked (SigBlk {0:#x}); the release wait is not armed")]
     Usr1NotBlocked(u64),
 }
 
-/// Every way `status` departs from the locked identity as judged at `phase`.
+/// List all the checks the supplied status fails for this phase.
 fn violations(status: &ProcStatus, phase: SignalWaitPhase) -> Vec<IdentityViolation> {
     let mut violations = Vec::new();
     for (slot, value) in status.uid.iter().enumerate() {
@@ -297,16 +301,13 @@ fn violations(status: &ProcStatus, phase: SignalWaitPhase) -> Vec<IdentityViolat
     violations
 }
 
-/// Proof that a status document describes the locked identity parked in the
-/// release wait, with `SIGUSR1` blocked. What the host's release gate needs.
-///
-/// Constructible only through [`LockedAwaitingRelease::verify`].
+/// Evidence that the supplied status matches the locked identity and `SIGUSR1` is
+/// blocked. The host needs this check before release.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LockedAwaitingRelease(());
 
 impl LockedAwaitingRelease {
-    /// Every way the document departs from the locked identity awaiting
-    /// release, or the proof that it does not.
+    /// Check PID 1’s status before sending `SIGUSR1`. Report every mismatch.
     pub fn verify(status: &ProcStatus) -> Result<Self, Vec<IdentityViolation>> {
         let violations = violations(status, SignalWaitPhase::AwaitingRelease);
         if violations.is_empty() {
@@ -317,17 +318,13 @@ impl LockedAwaitingRelease {
     }
 }
 
-/// Proof that a status document describes the locked identity after release,
-/// with `SIGUSR1` unblocked. What the CI oracle needs of the `exec`ed
-/// workload.
-///
-/// Constructible only through [`LockedReleased::verify`].
+/// Evidence that the supplied status matches the locked identity and `SIGUSR1` is
+/// unblocked.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LockedReleased(());
 
 impl LockedReleased {
-    /// Every way the document departs from the released locked identity, or
-    /// the proof that it does not.
+    /// Check the workload’s status after `exec`. Report every mismatch.
     pub fn verify(status: &ProcStatus) -> Result<Self, Vec<IdentityViolation>> {
         let violations = violations(status, SignalWaitPhase::Released);
         if violations.is_empty() {
@@ -338,8 +335,8 @@ impl LockedReleased {
     }
 }
 
-/// The status document the locked identity produces at `phase`, with every
-/// judged field at its required value.
+/// Build a sample status that passes the checks for `phase`. Only `SIGUSR1` is
+/// blocked while waiting, and no signals are blocked after release.
 pub fn locked_status(phase: SignalWaitPhase) -> ProcStatus {
     ProcStatus {
         uid: [LOCKED_UID; 4],
@@ -363,7 +360,7 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    /// Judge at a phase, returning the violation list either way.
+    /// Collect all violations for this phase. Success gives an empty list.
     fn verify_at(
         status: &ProcStatus,
         phase: SignalWaitPhase,
@@ -374,8 +371,7 @@ mod tests {
         }
     }
 
-    /// A document as the kernel prints it for a root process at container
-    /// launch, with the unrelated lines the kernel also prints.
+    /// A root process at container launch, including fields the checks ignore.
     const ROOT_AT_LAUNCH: &str = "Name:\twrit-agent-vm-guest-init\n\
 Umask:\t0022\n\
 State:\tS (sleeping)\n\
@@ -404,8 +400,8 @@ Threads:\t1\n";
         assert_eq!(status.sig_blk, 0x200);
         assert!(status.usr1_blocked());
 
-        // Judged as a released workload: 4 uid + 4 gid + 3 non-zero cap sets
-        // + NoNewPrivs + SIGUSR1 blocked.
+        // A released workload would fail on four user IDs, four group IDs, three
+        // capability sets, NoNewPrivs and the blocked release signal.
         let released = LockedReleased::verify(&status).unwrap_err();
         assert_eq!(released.len(), 13, "{released:?}");
         assert!(released.contains(&IdentityViolation::Usr1Blocked(0x200)));
@@ -414,8 +410,8 @@ Threads:\t1\n";
             value: 0x10c1
         }));
 
-        // Judged as awaiting release: the same, minus the signal, which is
-        // exactly as it should be for a process parked in sigwait.
+        // Before release the blocked signal is correct, so expect one fewer
+        // violation.
         let awaiting = LockedAwaitingRelease::verify(&status).unwrap_err();
         assert_eq!(awaiting.len(), 12, "{awaiting:?}");
         assert!(!awaiting.iter().any(|v| matches!(
@@ -424,10 +420,7 @@ Threads:\t1\n";
         )));
     }
 
-    /// The bug the second review found: the host reads the status *before*
-    /// release, while PID 1 is parked in sigwait with SIGUSR1 blocked, so the
-    /// gate must accept that state and refuse the unblocked one; the
-    /// post-exec oracle wants the opposite.
+    /// A blocked `SIGUSR1` is required before release and forbidden afterwards.
     #[test]
     fn each_phase_accepts_its_own_locked_document_and_refuses_the_others() {
         let parked = locked_status(SignalWaitPhase::AwaitingRelease);
@@ -530,8 +523,7 @@ Threads:\t1\n";
         proptest::sample::select(SignalWaitPhase::ALL.to_vec())
     }
 
-    /// One field of a phase's locked document, edited to a value that is not
-    /// the locked one for that phase. Constructed to differ, never filtered.
+    /// Change one status field to an invalid value for this phase.
     #[derive(Clone, Debug)]
     enum Edit {
         Uid(usize, u32),
@@ -539,8 +531,7 @@ Threads:\t1\n";
         Groups(Vec<u32>),
         Cap(&'static str, u64),
         NoNewPrivs,
-        /// A `SigBlk` mask with the SIGUSR1 bit at the wrong value for the
-        /// phase: clear when awaiting release, set when released.
+        /// Clear the `SIGUSR1` bit before release or set it after release.
         Usr1(u64),
     }
 
@@ -611,17 +602,15 @@ Threads:\t1\n";
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(2000))]
 
-        /// Render then parse is the identity over every document, including
-        /// ones no kernel would produce, so the parser is not relying on
-        /// values being small or masks being sparse.
+        /// Every status should survive formatting and parsing, even with large
+        /// values or many bits set.
         #[test]
         fn render_parse_round_trips(status in arb_status()) {
             prop_assert_eq!(ProcStatus::parse(&status.render()).unwrap(), status);
         }
 
-        /// Editing one field of a phase's locked document away from its
-        /// locked value produces exactly one violation under that phase, and
-        /// it names that field and the value it saw.
+        /// Changing one field should produce one violation that identifies the
+        /// field and its new value.
         #[test]
         fn one_edit_yields_exactly_the_violation_that_names_it(
             (phase, edit) in arb_phase().prop_flat_map(|p| (Just(p), arb_edit(p))),
@@ -635,16 +624,13 @@ Threads:\t1\n";
                 edit.names_itself(phase, &violations[0]),
                 "{:?} at {:?} -> {:?}", edit, phase, violations
             );
-            // And it survives the wire: the parsed rendering says the same.
+            // The same violation must survive formatting and parsing.
             let reparsed = ProcStatus::parse(&status.render()).unwrap();
             prop_assert_eq!(verify_at(&reparsed, phase), Err(violations));
         }
 
-        /// The two phases judge every field except the SIGUSR1 bit
-        /// identically, and judge that bit oppositely: for any document,
-        /// exactly one phase reports a SIGUSR1 violation, and the two
-        /// violation lists are otherwise equal. So no document is accepted
-        /// by both proofs, and the split changes nothing but the signal.
+        /// Exactly one phase should report a `SIGUSR1` error for any given
+        /// status. All other violations should be identical.
         #[test]
         fn the_phases_differ_only_in_the_usr1_bit(status in arb_status()) {
             let is_usr1 = |v: &IdentityViolation| matches!(
@@ -671,7 +657,7 @@ Threads:\t1\n";
         }
     }
 
-    /// The edit generator must reach every judged field, at each phase.
+    /// Exercise every kind of edit in each phase.
     #[test]
     fn the_edit_generator_reaches_every_field() {
         for phase in SignalWaitPhase::ALL {
@@ -693,8 +679,8 @@ Threads:\t1\n";
                 })
                 .unwrap();
             let counts = counts.map(|c| c.get());
-            // Six kinds drawn uniformly over 2000 cases; fewer than 150 of
-            // any one kind has probability far below 1e-11.
+            // With six equally likely edits in 2,000 draws, the chance of seeing
+            // fewer than 150 of any one kind is below 1e-11.
             for (kind, count) in ["uid", "gid", "groups", "cap", "nnp", "usr1"]
                 .iter()
                 .zip(counts)

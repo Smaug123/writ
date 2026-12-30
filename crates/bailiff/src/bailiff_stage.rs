@@ -1,45 +1,17 @@
-//! The phase vocabulary the three agent-run workflows are composed
-//! from: gate, compose, run.
+//! Shared steps for running a planner, reviewer or implementer through writ.
 //!
-//! # Why phases rather than one interpreter
+//! Start with [`open_plan_stage`] to lock the plan and check the action is
+//! allowed. Keep the guard until the result is recorded. For review and
+//! implementation, [`compose_with_plan_body`] adds the verified plan to the
+//! agent’s instructions.
 //!
-//! Only one of the four failure groups is universal:
+//! Bailiff opens and closes sessions for planners and reviewers with
+//! [`run_under_owned_session`]. Implementers need a VM checkout, so
+//! [`run_under_broker_session`] asks writ to manage the session. Both
+//! functions verify the result before recording it.
 //!
-//! | Failure group | Submit | Review | Implement |
-//! |---|---|---|---|
-//! | lock / read state / illegal transition | ✓ | ✓ | ✓ |
-//! | read submission note, verify envelope, compose | — | ✓ | ✓ |
-//! | open session, session-id cross-check, close | ✓ | ✓ | — |
-//! | run agent, write note, write-task join | ✓ | ✓ | ✓ |
-//!
-//! A single union error would therefore make three illegal states
-//! representable at once: a submit failure naming a planner envelope
-//! it never read, an implement failure naming a session bailiff never
-//! opened, and — since the implement path has no session id until
-//! `RunAgent` returns — a `RunAgent` variant whose `session_id` widens
-//! to `Option<SessionId>` for one arm's benefit.
-//!
-//! So the data is a *phase vocabulary*, and each stage is the
-//! composition of its phases. Every error type here is total for its
-//! callers: each caller produces every variant, so each caller's map
-//! into its own enum is a total match with no unreachable arm.
-//!
-//! # Session ownership is a DU promoted to the type level
-//!
-//! Submit and review open their own writ session, bind `RunAgent` to
-//! it, and close it on every exit path after the open. Implement is
-//! VM-dispatched: writd's VM arm mints its own audit session and
-//! closes it before `RunAgent` returns, so bailiff must send no
-//! `session_id` and must not close.
-//!
-//! That is two functions ([`run_under_owned_session`] and
-//! [`run_under_broker_session`]), not one function over a
-//! `SessionOwnership` tag. The close-session path is then not
-//! *reachable* from the broker-managed stage rather than merely
-//! unreached, and the caller is routed by the data it holds: only the
-//! implement stage has an [`AgentVmWorkspaceBootstrap`] to put in a
-//! [`BrokerSession`], which is the same field writd's dispatch keys
-//! on.
+//! Recording the operator’s decision needs the same plan lock, but runs no
+//! agent.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -66,42 +38,28 @@ use writ::run_verify::AllowedSigners;
 use writ::vm_git::{AgentVmWorkspaceBootstrap, GitObjectId};
 use writ::writ_client::{RunAgentCompleted, RunAgentRequest, WritClient, WritClientError};
 
-/// The stages of the plan workflow that run an agent.
-///
-/// Deliberately not [`PlanStage`], which has a fourth variant:
-/// `Decide` records a human verdict and runs no agent, so "compose a
-/// prompt for the decide stage" and "write the decide stage's agent
-/// envelope" are states this type makes unrepresentable.
-///
-/// Both static axes — the precondition the transition relation gates on,
-/// and the framing the plan body is spliced under — are *derived from*
-/// this one value rather than stored beside it, so they cannot
-/// disagree with the stage or with each other.
+/// A stage that runs an agent. The operator’s decision is the only
+/// [`PlanStage`] without an agent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AgentStage {
-    /// The planner run. Produces the plan body every later stage reads.
+    /// Draft a plan.
     Submit,
-    /// The reviewer run. Reads the plan body as a *proposal*.
+    /// Assess the proposal before the operator decides.
     Review,
-    /// The implementer run. Reads the plan body as an *approved*
-    /// artefact, and is the only stage whose session the broker owns.
+    /// Carry out the accepted plan.
     Implement,
 }
 
 impl AgentStage {
-    /// Every agent-run stage, for exhaustive tests. Kept adjacent to
-    /// the variants so the two cannot drift.
+    /// All three stages that run agents.
     pub const ALL: [AgentStage; 3] = [
         AgentStage::Submit,
         AgentStage::Review,
         AgentStage::Implement,
     ];
 
-    /// The transition [`allows`] must permit before this stage runs.
-    ///
-    /// The mapping is the identity on the three shared names; it
-    /// exists so a caller of this module never writes a `PlanStage`
-    /// literal next to an `AgentStage` and gets the pair wrong.
+    /// The action to check with [`open_plan_stage`] before running this
+    /// agent.
     pub const fn precondition(self) -> PlanStage {
         match self {
             AgentStage::Submit => PlanStage::Submit,
@@ -110,13 +68,9 @@ impl AgentStage {
         }
     }
 
-    /// The slot this stage writes to on a plan with no prior notes.
-    ///
-    /// Total, unlike the general stage⇒slot direction: `Implement`
-    /// owns a family of slots, and this names its first. Callers that
-    /// may be extending an existing plan must ask
-    /// [`crate::bailiff_plan_read::read_implement_attempts`] instead —
-    /// this is for the first run and for tests that sweep the stages.
+    /// Where to record the first run of this stage. For subsequent
+    /// implementation attempts, use the next free number from
+    /// [`read_implement_attempts`](crate::bailiff_plan_read::read_implement_attempts).
     pub const fn first_slot(self) -> StageNoteSlot {
         match self {
             AgentStage::Submit => StageNoteSlot::Submission,
@@ -126,52 +80,30 @@ impl AgentStage {
     }
 }
 
-/// The agent-run stages that *consume* the plan body a submit
-/// produced, and the framing each puts on it.
-///
-/// `Submit` is absent by construction, which is the point: it produces
-/// the body, so "splice the plan body into the planner's own prompt"
-/// is not expressible, and [`compose_with_plan_body`] can take this
-/// type instead of an [`AgentStage`] plus an `expect`.
-///
-/// The framing is *derived* here rather than living in a second enum
-/// beside this one. The two would be bijective, and a bijective pair
-/// of enums is a pair that can disagree. The distinction they encode
-/// is load-bearing: a reviewer prompt framed as an approved plan would
-/// be a lie about an undecided one.
+/// Which agent will receive the submitted plan as part of its prompt. The
+/// heading tells the agent whether to assess the plan or carry it out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PlanBodyStage {
-    /// The reviewer. Its feedback is an input to the verdict, so the
-    /// plan it reads is still a *proposal*.
+    /// Show the reviewer a proposed plan.
     Review,
-    /// The implementer. It acts on a plan that carries an accepted
-    /// verdict.
+    /// Show the implementer an approved plan.
     Implement,
 }
 
-/// Which note slot a run writes to.
-///
-/// A refinement of [`AgentStage`], not a duplicate of it: submit and
-/// review each own exactly one slot on a plan, while implement owns
-/// one *per attempt*, because fan-out is N implementer runs under one
-/// plan. Carrying the attempt here rather than on
-/// [`AgentStage`] is what keeps "the third submission" unrepresentable
-/// — `AgentStage` still answers the gate and the prompt, which have no
-/// attempt.
+/// Which note to write for a run. Submission and review each have one slot
+/// per plan. Each implementation attempt has its own slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StageNoteSlot {
-    /// The plan's one submission note.
+    /// The planner’s submission.
     Submission,
-    /// The plan's one review note.
+    /// The review of that submission.
     Review,
-    /// One implementer attempt's note.
+    /// One numbered attempt to implement the plan.
     Implement(ImplementAttempt),
 }
 
 impl StageNoteSlot {
-    /// Which agent produced the run this slot records. The projection
-    /// back to [`AgentStage`]; the inverse is not a function, because
-    /// `Implement` maps to a family.
+    /// The agent stage that writes to this slot.
     pub const fn stage(self) -> AgentStage {
         match self {
             StageNoteSlot::Submission => AgentStage::Submit,
@@ -180,14 +112,7 @@ impl StageNoteSlot {
         }
     }
 
-    /// The deterministic seed blob this slot's note attaches at, under
-    /// [`crate::bailiff_plan_note::plan_notes_ref`]`(plan_id)`.
-    ///
-    /// The seed families are disjoint by construction, which is what
-    /// lets all of a plan's notes coexist under one ref. Routing every
-    /// slot through this projection is what lets `write_stage_note` be
-    /// one function, with the seed and the note body chosen in one
-    /// place.
+    /// Bytes to hash as a Git blob to find this slot’s note for `plan_id`.
     pub fn seed(self, plan_id: PlanId) -> Vec<u8> {
         match self {
             StageNoteSlot::Submission => plan_submission_seed_blob_bytes(plan_id),
@@ -197,9 +122,8 @@ impl StageNoteSlot {
     }
 }
 
-/// Names the stage in operator-facing text — the noun
-/// `WriteStageNoteError` puts in "already recorded for plan …".
-/// Matches the wire words `PlanState` / `PlanStage` use.
+// Use the name of the note in error messages. For example, a duplicate submit
+// command finds an existing submission.
 impl std::fmt::Display for AgentStage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let word = match self {
@@ -212,13 +136,11 @@ impl std::fmt::Display for AgentStage {
 }
 
 impl PlanBodyStage {
-    /// Both body-consuming stages, for exhaustive tests.
+    /// Both stages that read a plan.
     pub const ALL: [PlanBodyStage; 2] = [PlanBodyStage::Review, PlanBodyStage::Implement];
 
-    /// The separator spliced between the operator's instructions and
-    /// the plan body. The RPC trace fixtures record composed prompts
-    /// verbatim, so any drift here fails `review_happy` /
-    /// `implement_happy` with a diff.
+    /// The Markdown heading and surrounding whitespace inserted between the
+    /// agent’s instructions and the plan.
     pub const fn separator(self) -> &'static str {
         match self {
             PlanBodyStage::Review => "\n\n---\n\n# Proposed plan\n\n",
@@ -226,7 +148,7 @@ impl PlanBodyStage {
         }
     }
 
-    /// The [`AgentStage`] this refines.
+    /// The corresponding stage for running the agent.
     pub const fn stage(self) -> AgentStage {
         match self {
             PlanBodyStage::Review => AgentStage::Review,
@@ -235,12 +157,10 @@ impl PlanBodyStage {
     }
 }
 
-/// Splice `body` after `head` under `stage`'s framing.
-///
-/// Takes raw `&str` rather than a structured plan-body type because
-/// the body has already been extracted from the signed planner
-/// envelope as bytes — re-wrapping it just to unwrap it again for
-/// signing would be churn.
+/// Append `body` to the instructions in `head` under the heading for `stage`.
+/// Validate the combined prompt, including the heading, against writ’s
+/// limits. To fetch and verify the plan first, use
+/// [`compose_with_plan_body`].
 pub fn splice_plan_body(
     head: &str,
     stage: PlanBodyStage,
@@ -254,22 +174,12 @@ pub fn splice_plan_body(
     AgentPrompt::try_new(combined)
 }
 
-// ---------------------------------------------------------------
-// Phase 1 — take the plan's lock, then gate.
-// ---------------------------------------------------------------
-
-/// Take `plan_id`'s lock and refuse unless the relation allows `stage`
-/// from the plan's current state.
+/// Lock the plan and check that `stage` can run in its current state. Keep
+/// the returned guard through the note write. For implementation, also check
+/// that another attempt is available before starting the agent.
 ///
-/// The returned [`PlanGuard`] must be held for the rest of the
-/// workflow: the read here is a *gate* only because the lock spans it
-/// and the eventual note write. Two workflows on one plan would
-/// otherwise both pass this and both proceed, and no later note-write
-/// rejection can undo a `WorkspaceWrite` agent run.
-///
-/// Takes a [`PlanStage`], not an [`AgentStage`], because `decide` runs
-/// this phase too: it is the one mutating verb with no agent run, and
-/// it must not be the exception.
+/// This function contacts no agents. If a command has to wait for another run
+/// to finish, it checks the plan’s state after that wait.
 pub async fn open_plan_stage(
     bailiff_repo: Arc<NotesRepo>,
     plan_id: PlanId,
@@ -288,27 +198,19 @@ pub async fn open_plan_stage(
     Ok(guard)
 }
 
-/// Why a stage could not be opened. All four variants are reachable
-/// from every caller, so each caller's map into its own error enum is
-/// a total match.
+/// Why bailiff stopped before starting a stage.
 #[derive(Debug, Error)]
 pub enum OpenPlanStageError {
-    /// The plan's lock could not be taken — a filesystem problem, not
-    /// contention; [`PlanGuard::acquire`] waits out contention.
+    /// Bailiff couldn’t take the plan lock.
     #[error("locking plan: {0}")]
     PlanLock(#[source] PlanGuardError),
-    /// The `spawn_blocking` task owning the state read panicked or was
-    /// cancelled. A tokio-runtime condition, not a contract violation.
+    /// The task reading the plan state panicked or was cancelled.
     #[error("plan-state read task failed: {0}")]
     ReadTaskFailed(#[source] JoinError),
-    /// Reading the notes that determine the plan's state failed.
-    /// Distinct from [`Self::IllegalTransition`], where the state read
-    /// fine and forbids the stage.
+    /// Bailiff couldn’t read the notes that determine the plan’s state.
     #[error("reading the plan's state failed: {0}")]
     ReadPlanState(#[source] SummarizePlanError),
-    /// The state was read and the relation forbids this stage. The
-    /// wrapped [`IllegalTransition`] renders the operator's next step
-    /// from the relation itself.
+    /// The requested action can’t run in the current state.
     #[error("plan {plan_id}: {source}")]
     IllegalTransition {
         plan_id: PlanId,
@@ -317,23 +219,13 @@ pub enum OpenPlanStageError {
     },
 }
 
-// ---------------------------------------------------------------
-// Phase 2 — read the plan body out of the signed planner envelope
-// and splice it into the stage's prompt.
-// ---------------------------------------------------------------
-
-/// Read the submission note, fetch and verify the planner envelope it
-/// points at, decode the planner's stdout as the plan body, and splice
-/// it after `head` under `stage`'s framing.
+/// Append the verified planner output to `head` for a reviewer or
+/// implementer. Pass the guard returned by [`open_plan_stage`] for this plan
+/// and stage. An empty, truncated or unreadable plan can’t be used in a
+/// prompt.
 ///
-/// Runs under the caller's held `guard`, so it observes the same plan
-/// state [`open_plan_stage`] gated on. Pre-RPC by construction: no
-/// writ session exists yet, so a missing or unverifiable submission
-/// never burns an audit row.
-///
-/// The `expect` on the submission note is discharged by the gate:
-/// every state from which `Review` or `Implement` is legal has a
-/// submission, and the lock is what makes that still true here.
+/// Call this before starting a session so a bad submission won’t start an
+/// agent run.
 pub async fn compose_with_plan_body(
     guard: &mut PlanGuard,
     writ_repo_path: &Path,
@@ -348,6 +240,8 @@ pub async fn compose_with_plan_body(
     let allowed_signers = allowed_signers.clone();
     let body = guard
         .run_blocking(move |repo| -> Result<String, ComposePlanPromptError> {
+            // Both review and implementation require a submission. The plan
+            // lock keeps it in place after the state check.
             let plan_note = read_plan_note(repo, plan_id)
                 .map_err(ComposePlanPromptError::ReadPlanNote)?
                 .expect("gate passed, so a submission note exists");
@@ -366,115 +260,76 @@ pub async fn compose_with_plan_body(
     splice_plan_body(head.as_str(), stage, &body).map_err(ComposePlanPromptError::ComposePrompt)
 }
 
-/// Why a plan-body prompt could not be composed. All four variants are
-/// reachable from both callers (review and implement).
+/// Why bailiff couldn’t prepare instructions for a reviewer or implementer.
 #[derive(Debug, Error)]
 pub enum ComposePlanPromptError {
-    /// The `spawn_blocking` task owning the read chain panicked or was
-    /// cancelled. A tokio-runtime condition, not a contract violation.
+    /// The task reading the plan panicked or was cancelled.
     #[error("plan-body read task failed: {0}")]
     ReadTaskFailed(#[source] JoinError),
-    /// Reading the submission note failed. The gate has already passed
-    /// by the time this runs, so this is "bailiff's repo broke between
-    /// two reads", not "the plan is in the wrong state".
+    /// Bailiff couldn’t read the local submission.
     #[error("reading the plan submission note failed: {0}")]
     ReadPlanNote(#[source] ReadPlanError),
-    /// The fetch / verify / decode chain that extracts the plan body
-    /// from the planner envelope failed.
+    /// Bailiff couldn’t retrieve a complete, verified plan from writ.
     #[error("reading the planner envelope failed: {0}")]
     ReadPlanEnvelope(#[source] ReadPlanBodyError),
-    /// The composed prompt exceeded
-    /// [`writ::agent_run::MAX_AGENT_PROMPT_BYTES`]. Either the
-    /// operator's instructions are large, the plan body is large, or
-    /// both; the recourse is to narrow one side.
+    /// The combined prompt failed validation, for example because adding the
+    /// plan took it over the size limit.
     #[error("composing the prompt failed: {0}")]
     ComposePrompt(#[source] AgentPromptError),
 }
 
-// ---------------------------------------------------------------
-// Phase 3 — run the agent and attach the stage's note.
-// ---------------------------------------------------------------
-
-/// What a stage sends writ on `RunAgent`, minus the session binding —
-/// which is what the two runner functions differ on.
+/// What writ needs to run an agent in either kind of session.
 #[derive(Debug)]
 pub struct StageRunInputs {
-    /// The fully composed prompt. [`AgentPrompt`] already carries the
-    /// byte-cap proof, so the runner never sees an oversize prompt.
+    /// The complete prompt, including the plan when the agent needs it.
     pub prompt: AgentPrompt,
-    /// Capabilities granted to the run. A `Vec` because the wire shape
-    /// is; today each stage sends exactly one.
+    /// The permissions requested for this run.
     pub capabilities: Vec<CapabilitySet>,
-    /// Opaque tag writ stores verbatim in its audit row and bailiff
-    /// stores on the note. Never policy-interpreted.
-    ///
-    /// Held as a parsed [`RunPurpose`] so a purpose writ would refuse is
-    /// rejected at bailiff's own CLI boundary, before a session is opened
-    /// and an audit row spent. The note takes the same value as a
-    /// `String`: a note's `purpose` is a historical record that may
-    /// predate the type, so the note reader must stay able to read
-    /// whatever an older bailiff wrote.
+    /// A label for the run in both writ’s audit log and bailiff’s note.
     pub purpose: RunPurpose,
-    /// Notes ref writ writes the signed envelope to, and the same ref
-    /// the note write later fetches from.
+    /// Where writ stores the signed result and bailiff will look for it.
     pub writ_output_ref: NotesRef,
 }
 
-/// A writ session bailiff opens, binds, and closes itself.
+/// Settings for a session that bailiff opens and closes.
 #[derive(Clone, Debug)]
 pub struct OwnedSession {
-    /// Human-readable label on writ's audit session row.
-    /// Informational only.
+    /// An optional label for finding the session in writ’s audit log.
     pub label: Option<String>,
-    /// Coarse agent identity, used by writ for GitHub-App selection on
-    /// credential mints. Optional because a `WorkspaceRead`-only
-    /// capability set does not need one.
+    /// The agent identity writ uses to select a GitHub App when issuing
+    /// credentials.
     pub agent_kind: Option<AgentKind>,
-    /// Model identifier stored alongside `agent_kind`.
+    /// The model name to record for this session.
     pub agent_model: Option<String>,
 }
 
-/// A writ session **the broker** mints and closes, on the VM dispatch
-/// path.
-///
-/// The presence of a workspace bootstrap is what routes the run into
-/// writd's VM arm, and that arm rejects a request that carries a
-/// bootstrap without an agent kind or model — so both are required
-/// here rather than optional, and the illegal combination is not
-/// constructible.
+/// Settings for a VM run. The broker opens and closes the session and
+/// requires both the agent identity and the model name.
 #[derive(Clone, Debug)]
 pub struct BrokerSession {
-    /// The per-run VM checkout the agent runs in. Its `repo` must
-    /// match the repo of the run's `WorkspaceWrite` capability, or the
-    /// push is denied at policy time.
+    /// The checkout to prepare in the VM. For pushes, its repository must
+    /// match the one covered by `WorkspaceWrite`.
     pub workspace: AgentVmWorkspaceBootstrap,
-    /// Coarse agent identity. Required: see the type docs.
+    /// Which agent to run.
     pub agent_kind: AgentKind,
-    /// Model identifier. Required: see the type docs.
+    /// The model name to record on the session.
     pub agent_model: String,
 }
 
-/// What a completed stage produced.
+/// A completed agent run with a verified result and a saved note.
 #[derive(Clone, Debug)]
 pub struct StageRun {
-    /// Bailiff-side OID the stage's note is attached at.
+    /// The object the note is attached to in bailiff’s repository.
     pub note_oid: GitObjectId,
-    /// Writ's session id for this run. For an owned session it is the
-    /// id bailiff opened; for a broker session it is the id writ
-    /// stamped into the signed metadata.
+    /// The session writ used for this run.
     pub session_id: SessionId,
-    /// What writ returned: the envelope OID, signed metadata, and
+    /// The output object ID in writ’s repository, signed metadata and
     /// signature.
     pub run: RunAgentCompleted,
 }
 
-/// The wire request for a run bound to a session bailiff owns.
-///
-/// Separate from the runner so the field-level binding is testable
-/// without a broker. `workspace` / `agent_kind` / `agent_model` are
-/// `None`: identity was fixed at `OpenSession`, and a workspace
-/// bootstrap here would route the run into the VM arm, which rejects a
-/// caller-supplied session id.
+/// Build a request for a session bailiff already opened. The session
+/// identifies the agent and model.
 pub fn owned_run_agent_request(inputs: StageRunInputs, session_id: SessionId) -> RunAgentRequest {
     RunAgentRequest {
         prompt: inputs.prompt,
@@ -488,14 +343,8 @@ pub fn owned_run_agent_request(inputs: StageRunInputs, session_id: SessionId) ->
     }
 }
 
-/// The wire request for a VM-dispatched run whose session the broker
-/// mints.
-///
-/// `session_id` is `None`: `run_agent_in_vm` rejects a caller-supplied
-/// id alongside a workspace bootstrap with "VM mode mints its own
-/// audit session". Because that field is hard-coded rather than
-/// threaded from an input, the illegal pairing is unreachable rather
-/// than merely unused.
+/// Build a request for a new VM session. Writ assigns the session ID and
+/// returns it with the signed result.
 pub fn broker_run_agent_request(inputs: StageRunInputs, session: BrokerSession) -> RunAgentRequest {
     RunAgentRequest {
         prompt: inputs.prompt,
@@ -509,19 +358,12 @@ pub fn broker_run_agent_request(inputs: StageRunInputs, session: BrokerSession) 
     }
 }
 
-/// Run the agent under a session bailiff owns, then attach the stage's
-/// note — closing the session on every exit path after the open.
+/// Open a writ session, run the agent, verify and record the result, then
+/// close the session. Pass the guard for the plan specified by `note`.
 ///
-/// `write_note` is the stage's note writer, applied under the held
-/// guard. It is a closure rather than a DU over the three
-/// `write_*_note` helpers because those return three distinct error
-/// types: a DU would force a three-arm union of which each caller can
-/// reach exactly one, which is the unreachable-variant shape this
-/// module exists to avoid. Every call site builds the closure on the
-/// line above the call, so control flow stays local.
-///
-/// All six [`OwnedSessionRunError`] variants are reachable from both
-/// callers.
+/// If running the agent or writing the note fails, bailiff tries to close the
+/// session and reports the original failure. If only closing fails, the note
+/// has already been saved.
 pub async fn run_under_owned_session(
     client: &WritClient,
     guard: &mut PlanGuard,
@@ -529,7 +371,8 @@ pub async fn run_under_owned_session(
     note: StageNoteTarget,
     inputs: StageRunInputs,
 ) -> Result<StageRun, OwnedSessionRunError> {
-    // The same `purpose` and output ref go to writ and onto the note.
+    // Keep the label and ref for the note write after the request consumes
+    // the inputs.
     let purpose = inputs.purpose.to_string();
     let writ_output_ref = inputs.writ_output_ref.clone();
 
@@ -538,7 +381,8 @@ pub async fn run_under_owned_session(
         .await
         .map_err(OwnedSessionRunError::OpenSession)?;
 
-    // From here on, every early return must close the session.
+    // On each error path, try to close the session without masking the
+    // original failure.
     let completed = match client
         .run_agent(owned_run_agent_request(inputs, session_id))
         .await
@@ -550,11 +394,8 @@ pub async fn run_under_owned_session(
         }
     };
 
-    // Cross-check the broker honoured the session binding we asked
-    // for: the signed metadata must stamp the same session id we
-    // opened. A mismatch means the broker minted its own and the
-    // envelope cannot be correlated with our audit row — refuse to
-    // persist the note.
+    // The result must belong to the session we opened. A valid signature for
+    // another session wouldn’t establish that.
     if completed.signed_metadata.session_id != session_id {
         let returned_session_id = completed.signed_metadata.session_id;
         let _ = client.close_session(session_id).await;
@@ -593,58 +434,47 @@ pub async fn run_under_owned_session(
     })
 }
 
-/// Why a run under a bailiff-owned session failed.
-///
-/// Every variant after [`Self::OpenSession`] carries the [`SessionId`]
-/// bailiff minted, and by the time it is returned the close has been
-/// *attempted*. [`Self::CloseSession`] is the one variant where the
-/// close itself failed, so the session may still be open.
+/// Why a run failed in a session managed by bailiff. Once a session is open,
+/// each error identifies it so you can find the run in writ’s audit log.
 #[derive(Debug, Error)]
 pub enum OwnedSessionRunError {
-    /// The initial `OpenSession` RPC failed. Nothing to clean up.
+    /// Writ couldn’t open a session.
     #[error("opening writ session failed: {0}")]
     OpenSession(#[source] WritClientError),
-    /// The `RunAgent` RPC failed; the session was closed first so
-    /// writ's audit log shows the workflow ending cleanly.
+    /// The request to run the agent failed.
     #[error("RunAgent RPC failed (session {session_id}): {source}")]
     RunAgent {
         session_id: SessionId,
         #[source]
         source: WritClientError,
     },
-    /// The broker stamped a different session id into the signed
-    /// metadata than the one bailiff bound. The envelope cannot be
-    /// correlated to our audit row, so no note is written.
+    /// The broker returned a result for a different session.
     #[error(
         "broker returned signed metadata bound to session {returned_session_id}, \
          expected {session_id}"
     )]
     SessionIdMismatch {
-        /// The id bailiff opened and passed in `RunAgent`.
+        /// The session bailiff opened.
         session_id: SessionId,
-        /// The id the broker actually stamped.
+        /// The session in the signed metadata.
         returned_session_id: SessionId,
     },
-    /// The stage's note write failed. Writ already ran the agent and
-    /// signed the envelope, so an operator can re-attempt the note
-    /// write against the same envelope without re-running the agent.
+    /// The agent ran, but bailiff couldn’t verify or record the result.
     #[error("writing the bailiff-side note failed (session {session_id}): {source}")]
     WriteNote {
         session_id: SessionId,
         #[source]
         source: WriteStageNoteError,
     },
-    /// The `spawn_blocking` task owning the note write panicked or was
-    /// cancelled. A tokio-runtime condition, not a contract violation.
+    /// The task writing the note panicked or was cancelled. Check the plan’s
+    /// history before trying again.
     #[error("note write task failed (session {session_id}): {source}")]
     WriteTaskFailed {
         session_id: SessionId,
         #[source]
         source: JoinError,
     },
-    /// The note was written but the closing `CloseSession` failed. The
-    /// workflow's persistent state is already in place; this is a
-    /// session-row cleanup failure.
+    /// The note was saved, but closing the session failed.
     #[error("closing writ session {session_id} failed: {source}")]
     CloseSession {
         session_id: SessionId,
@@ -653,18 +483,9 @@ pub enum OwnedSessionRunError {
     },
 }
 
-/// Run the agent under a session the **broker** owns, then attach the
-/// stage's note.
-///
-/// No open, no close, and no caller-supplied session id: writd's VM
-/// dispatch arm mints its own audit session and `agent_vm.stop_session`
-/// closes it before `RunAgent` returns. The session id therefore
-/// arrives *in* the signed metadata rather than being chosen by
-/// bailiff, which is why there is no cross-check to make here — there
-/// is nothing to compare against.
-///
-/// All three [`BrokerSessionRunError`] variants are reachable from its
-/// one caller.
+/// Ask writ to run the agent in a new VM session, then verify and record its
+/// result. Pass the guard for the plan specified by `note`. Writ manages the
+/// session and supplies its ID with the signed result.
 pub async fn run_under_broker_session(
     client: &WritClient,
     guard: &mut PlanGuard,
@@ -698,30 +519,23 @@ pub async fn run_under_broker_session(
     })
 }
 
-/// Why a run under a broker-owned session failed.
-///
-/// There is no `OpenSession`, `SessionIdMismatch`, or `CloseSession`
-/// variant, because there is no code path here that could produce one.
-/// The broker-side session is already closed by the time any variant
-/// returns.
+/// Why a VM run failed. Writ supplies a session ID only once it returns a
+/// result.
 #[derive(Debug, Error)]
 pub enum BrokerSessionRunError {
-    /// The `RunAgent` RPC failed. No session id is available — the VM
-    /// arm mints its own and closes it before returning — and no
-    /// caller-side cleanup is needed.
+    /// The request failed before writ returned a result.
     #[error("RunAgent RPC failed: {0}")]
     RunAgent(#[source] WritClientError),
-    /// The stage's note write failed. Writ already ran the agent and
-    /// signed the envelope, so an operator can re-attempt the note
-    /// write against the same envelope without re-running the agent.
+    /// The agent ran, but Bailiff couldn’t verify or record the result.
+    /// Writ may still have pushes from this session awaiting approval.
     #[error("writing the bailiff-side note failed (session {session_id}): {source}")]
     WriteNote {
         session_id: SessionId,
         #[source]
         source: WriteStageNoteError,
     },
-    /// The `spawn_blocking` task owning the note write panicked or was
-    /// cancelled. A tokio-runtime condition, not a contract violation.
+    /// The task writing the note panicked or was cancelled. Inspect the plan
+    /// before starting another attempt.
     #[error("note write task failed (session {session_id}): {source}")]
     WriteTaskFailed {
         session_id: SessionId,

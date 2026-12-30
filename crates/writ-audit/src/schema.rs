@@ -1,18 +1,9 @@
-//! Schema migrations for the audit log.
+//! Apply the audit log's schema migrations when the broker opens the database.
 //!
-//! The schema lives as a sequence of SQL migration files under
-//! `migrations/`. Each is embedded with `include_str!` and recorded in
-//! the [`MIGRATIONS`] list with its version number; the compile-time
-//! `const _:` block below this list verifies the constants stay in
-//! sync. Migrations are append-only — see [`Migration`] for the rules.
-//!
-//! At startup [`migrate`] walks pending migrations one at a time, each
-//! inside a `BEGIN IMMEDIATE` transaction (SQLite's natural analogue
-//! of an advisory lock — there is no `pg_advisory_lock` in SQLite, so
-//! the lock is the transaction itself), and stamps the applied version
-//! into the `schema_version` registry table. A process killed
-//! mid-migration rolls back; the next open resumes from the last
-//! committed version.
+//! Each migration runs in its own `BEGIN IMMEDIATE` transaction. This prevents
+//! competing writers from changing the schema while the transaction is active. A
+//! crash rolls back the unfinished migration, so the next open can resume from the
+//! last committed version.
 
 use std::time::SystemTime;
 
@@ -22,45 +13,31 @@ use rusqlite::params;
 
 use super::AuditError;
 
-/// One versioned schema change. Migrations are applied in order; each
-/// commit records its `version` in the `schema_version` registry
-/// table, so a partial run (process killed mid-migration) resumes
-/// cleanly at the next open.
+/// One change to the schema. To add a migration, put its SQL in
+/// `migrations/000N_<slug>.sql`, append a [`Migration`] with the next version and
+/// its `include_str!` to [`MIGRATIONS`], and increment [`SCHEMA_VERSION`].
 ///
-/// Rules for adding a new migration:
-///   1. Add `migrations/000N_<slug>.sql` (sequential `N`).
-///   2. Append `Migration { version: SCHEMA_VERSION + 1, name: "000N_<slug>",
-///      sql: include_str!("migrations/000N_<slug>.sql") }`.
-///   3. Bump [`SCHEMA_VERSION`].
-///   4. Never edit a migration that has shipped — write another one.
-///   5. Never renumber. Versions are append-only, like the audit log
-///      they manage.
+/// Keep published migrations and version numbers intact. Add a new migration to
+/// change an existing schema.
 pub(super) struct Migration {
     /// The schema version the DB is at *after* this migration commits.
     pub(super) version: i32,
-    /// Human-readable migration slug. Recorded verbatim in
-    /// `schema_version.name` so a `SELECT * FROM schema_version` reads
-    /// like a changelog rather than a stack of bare integers.
+    /// The name stored in `schema_version.name`. The broker checks it when
+    /// reopening the log.
     pub(super) name: &'static str,
     pub(super) sql: &'static str,
 }
 
-/// Highest schema version this binary knows how to read. An on-disk DB at
-/// a version higher than this is rejected with [`AuditError::SchemaTooNew`]
-/// rather than opened — we'd rather fail to start than silently drop data
-/// into a schema a newer broker wrote.
+/// Newest schema this broker understands. A later version causes
+/// [`AuditError::SchemaTooNew`].
 pub(super) const SCHEMA_VERSION: i32 = 11;
 
-/// The full migration history. Each entry documents exactly one state
-/// transition; the sequence of entries is the schema's lineage. Order
-/// must be strictly ascending and contiguous from 1 to [`SCHEMA_VERSION`].
+/// All migrations in order from version 1 through [`SCHEMA_VERSION`], with no gaps.
 pub(super) const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
-        // `_v2`: a DB that records the bare "0001_initial" name has the
-        // pre-squash on-disk shape (plan-era tables and columns), so
-        // `verify_schema_history` rejects it at version 1 instead of
-        // resuming forward over a base the later migrations do not fit.
+        // The unsuffixed name denotes a different initial schema. Reject that
+        // history before applying migrations that assume this layout.
         name: "0001_initial_v2",
         sql: include_str!("migrations/0001_initial_v2.sql"),
     },
@@ -146,28 +123,16 @@ const _: () = {
     }
 };
 
-/// Bring the audit DB up to [`SCHEMA_VERSION`], applying any pending
-/// migrations in order.
-///
-/// Each migration runs inside its own `BEGIN IMMEDIATE` transaction.
-/// SQLite has no `pg_advisory_lock`, but `BEGIN IMMEDIATE` acquires
-/// the database's RESERVED lock immediately — a second writer racing
-/// to migrate the same file gets `SQLITE_BUSY` and bails rather than
-/// silently interleaving with us. Re-reading the version inside each
-/// transaction means even if two migrators serialised on the lock,
-/// the second observes the new version and resumes from there rather
-/// than re-applying a migration the first already committed.
-///
-/// The lock is released between migrations: that's intentional, since
-/// the daemon owning this DB is singleton via Unix-socket bind so
-/// there is no contending writer in practice, and dropping the lock
-/// between steps keeps a long migration sequence from holding a
-/// global write lock for its entire duration.
+/// Apply pending migrations in order, stopping if the database and broker have
+/// incompatible migration histories.
 pub(super) fn migrate(conn: &mut Connection) -> Result<(), AuditError> {
     ensure_schema_version_table(conn)?;
     verify_schema_history(conn)?;
 
     loop {
+        // Acquire the write lock before reading the version. If another writer
+        // finished a migration between transactions, resume at the next one. Commit
+        // after each step to release the lock and allow recovery after a crash.
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = current_version(&tx)?;
 
@@ -192,8 +157,8 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<(), AuditError> {
     }
 }
 
-/// Run one migration's SQL inside `tx` and record it in
-/// `schema_version`, so the two land or fail together.
+/// Run a migration and record its version in the same transaction. If either step
+/// fails, the caller can roll both back.
 fn apply_migration(
     tx: &rusqlite::Transaction<'_>,
     migration: &Migration,
@@ -218,15 +183,9 @@ fn ensure_schema_version_table(conn: &Connection) -> Result<(), AuditError> {
     Ok(())
 }
 
-/// Every recorded `schema_version.name` must match the in-code migration
-/// at that version. A mismatch means the DB was written by a binary
-/// whose migration list has since been re-arranged (e.g. the slice-G
-/// schema squash that renumbered post-plan migrations from 0004→0002
-/// etc.). Trusting the version number alone would silently treat an
-/// old-shape DB as if the new migrations had already run, leaving the
-/// DB missing tables and columns the new code expects. The audit log's
-/// correctness-over-availability stance demands we refuse to open
-/// rather than limp along on a half-migrated database.
+/// Check the migration names as well as their version numbers. Two builds may use
+/// the same number for different changes. Trusting that number alone could skip the
+/// creation of tables the broker needs.
 fn verify_schema_history(conn: &Connection) -> Result<(), AuditError> {
     let mut stmt = conn.prepare("SELECT version, name FROM schema_version ORDER BY version")?;
     let rows = stmt.query_map([], |row| {
@@ -480,25 +439,19 @@ mod tests {
             "missing view: mint_outcome",
         );
 
-        // Not housekeeping: every insert into any of the three mint-outcome
-        // tables runs its exclusion trigger against `mint_outcome`, and
-        // `grant_log` is keyed by `jti`. Without this index that predicate
-        // full-scans an append-only table, making the n-th mint cost O(n).
+        // Each time the broker records a mint outcome, a trigger looks for
+        // other outcomes for that request. Without an index on the request
+        // ID, SQLite would scan every grant issued so far.
         assert!(
             names("index").contains("idx_grant_log_request"),
             "missing index: idx_grant_log_request",
         );
     }
 
-    /// Two grants for one request were storable before schema 11 — `grant_log`
-    /// is keyed by `jti`, and the old pairwise triggers only looked at the
-    /// *other* outcome table. One request carries one decision and admits one
-    /// mint, so the second row was always nonsense; the unique index makes that
-    /// statement about rows already on disk, not just future ones.
-    ///
-    /// No shipped writ can have written such a pair, so refusing to open is the
-    /// correct answer under correctness-over-availability — but it is a refusal,
-    /// so it is pinned here rather than left to be discovered in the field.
+    /// Each request can produce only one grant. Schema 10 allowed two grants for
+    /// the same request if their token IDs differed. Migration 11 must refuse to
+    /// create the unique index if it finds such a pair, leaving the database at
+    /// version 10.
     #[test]
     fn migration_11_refuses_a_database_with_two_grants_for_one_request() {
         let db = NamedTempFile::new().unwrap();
@@ -561,27 +514,19 @@ mod tests {
         assert_eq!(current, 10);
     }
 
-    /// A v1 DB that already carried a `decision = 'approved'` row
-    /// cannot be upgraded — the new schema needs mint context that
-    /// pre-upgrade rows lack. The v2 migration's defensive guard
-    /// refuses the upgrade so an operator deliberately resolves the
-    /// situation rather than discovering unreadable rows later. No
-    /// shipped broker actually writes legacy approved rows, but the
-    /// pre-v2 schema admitted them, so the guard is principled even
-    /// if rarely triggered.
+    /// Schema 1 allowed an approved push with no record of the credential used.
+    /// Migration 2 must refuse to upgrade a database with such a row because it
+    /// cannot recover the missing details.
     #[test]
     fn v2_migration_refuses_legacy_approved_resolution_row() {
         let db = NamedTempFile::new().unwrap();
-        // Build a v1 DB shape by hand: apply migration 1 directly
-        // and stop. `AuditLog::open` would otherwise run v2 first.
+        // Stop at version 1 so we can insert the row before migration 2 runs.
         {
             let mut conn = Connection::open(db.path()).unwrap();
             migrate_below(&mut conn, 2);
 
-            // Plant a legacy 'approved' row by walking the audit chain
-            // the v1 schema requires (session → request → staged
-            // outcome → resolution) without going through the DAO,
-            // which would reject the inconsistency at the type layer.
+            // The broker requires credential details for an approval. Use SQL
+            // to create a session, a staged push and the incomplete approval.
             let session_id = SessionId::new();
             conn.execute(
                 "INSERT INTO session (session_id, opened_at, agent_kind) \
@@ -639,14 +584,9 @@ mod tests {
         assert_eq!(current, 1);
     }
 
-    /// Migration 9 rebuilds `agent_run_outcome` to widen a CHECK, and a rebuild
-    /// is the migration shape that can silently lose data: it copies rows from
-    /// the old table to a new one and drops the original. So this plants a real
-    /// outcome row at v8 and checks every column of it comes back.
-    ///
-    /// It also checks the *new* status is accepted afterwards and the old CHECK
-    /// is really gone — otherwise the migration could "pass" by having rebuilt
-    /// the table with the same constraint it started with.
+    /// Migration 9 copies outcomes into a new table. Check that every field of an
+    /// existing outcome survives the copy and that the new table accepts
+    /// `timed_out`.
     #[test]
     fn migration_9_widens_the_status_check_without_losing_outcomes() {
         let db = NamedTempFile::new().unwrap();
@@ -712,8 +652,8 @@ mod tests {
         assert_eq!(row.outcome.stderr.sha256_hex.as_str(), "c".repeat(64));
         assert!(!row.outcome.stderr.truncated);
 
-        // The point of the rebuild: 'timed_out' is now storable, and the
-        // constraint still rejects everything else.
+        // A missing CHECK would accept both `timed_out` and `abandoned`.
+        // Only the first is a valid status.
         log.with_conn(|c| {
             c.execute(
                 "UPDATE agent_run_outcome SET status = 'timed_out' WHERE run_id = ?1",

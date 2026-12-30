@@ -1,13 +1,4 @@
-//! Shared fixtures for the `git_push` DAO test modules. Hoisted here so
-//! the per-concern `*_tests` modules and the inline `spec` module share
-//! one definition of the sample records, the staged-request setup, and
-//! the attempt-driving helpers instead of each re-declaring them.
-//!
-//! `super::*` re-exports the production items (`AuditLog`,
-//! `GitPushRequestRecord`, the id and `UnixMillis` newtypes, …); the
-//! explicit imports add the test-only `RepoRef` and re-export
-//! `sample_session` from the audit-wide fixtures so the per-concern
-//! modules pick it up through `use super::test_support::*`.
+//! Fixtures for testing push requests, approvals and resolutions.
 
 use super::*;
 pub(super) use crate::test_support::sample_session;
@@ -77,10 +68,8 @@ pub(super) fn open_with_staged_request(log: &AuditLog, push_request_id: RequestI
     s.session_id
 }
 
-/// Drive a fresh attempt to `Resolved(PostPatchFailure)` — the
-/// quintessential reconciliation predecessor. Returns the attempt id and
-/// the captured mint so the test body can drive the reconciliation path
-/// with the right copy-forward expectations.
+/// Set up an attempt whose GitHub result is unknown. Return the ID and token so a
+/// test can check what the reconciliation records.
 pub(super) fn drive_to_post_patch_failure(
     log: &AuditLog,
     push_request_id: RequestId,

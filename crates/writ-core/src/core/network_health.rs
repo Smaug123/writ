@@ -1,22 +1,20 @@
-//! Reachability state for a session's broker network path.
+//! Whether a VM can reach the broker.
 
 use serde::{Deserialize, Serialize};
 
-/// Whether a session's broker path is currently reachable, as observed from the
-/// host. Wire-facing: surfaced in `writ agent-vm list` and stored (as the
-/// from/to of a transition) in the audit log. The debounced tracker that
-/// *produces* it lives in the host `agent_vm_lifecycle::network_health` module;
-/// this crate owns only the data type, shared by the daemon, the CLI, the wire
-/// protocol, and the audit log.
+/// The host's assessment of the VM's connection to the broker. `writ agent-vm list`
+/// shows this status, and the audit log records changes to it.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NetworkHealth {
     Reachable,
     Unreachable,
+    /// The host has no assessment yet, or the record omitted the field.
     Unknown,
 }
 
 impl NetworkHealth {
+    /// Lowercase name stored in the audit log.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Reachable => "reachable",
@@ -25,8 +23,7 @@ impl NetworkHealth {
         }
     }
 
-    /// Serde default so a record (or wire message) that predates the field
-    /// deserialises as `Unknown` rather than failing.
+    /// Use `Unknown` when reading a message or record with no health field.
     pub fn unknown() -> Self {
         Self::Unknown
     }

@@ -1,43 +1,22 @@
-//! The byte-cap policy for a supervised child's captured output.
+//! Limit how much output the async and blocking supervisors retain. Stdout may
+//! contain structured data, so reject it in full when it exceeds the limit. For
+//! stderr keep the most recent diagnostics.
 //!
-//! This is the pure core of "how much of a child's output do we keep, and what
-//! do we do when it writes more than that". It is deliberately free of IO: it
-//! accepts chunks of bytes in whatever sizes a reader happens to deliver and
-//! answers with a decision, so the blocking and async supervisors can share one
-//! policy instead of each reimplementing the accounting against their own IO
-//! model. Two supervisors with two subtly different caps is the failure mode
-//! this module exists to prevent.
-//!
-//! The central correctness property is **chunk-boundary independence**: the
-//! result depends only on the concatenated bytes, never on how a reader split
-//! them. A tail cap computed per-chunk rather than over the stream is exactly the
-//! kind of bug that shows up only under a specific read size, so the property
-//! tests below check every policy against a whole-input reference
-//! implementation over arbitrary chunkings.
+//! The retained bytes must be the same whether the reader supplies them all at once
+//! or one byte at a time. The tests compare both policies with a reference that
+//! sees the whole input.
 
 /// What to do with a writer that exceeds its byte cap.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum CapturePolicy {
-    /// Reject the *whole* capture once the writer exceeds `cap`.
-    ///
-    /// For output a caller parses (one object id per `rev-list` line), a
-    /// truncated prefix is worse than nothing: it looks like a complete, shorter
-    /// answer. So [`CaptureBuffer::finish`] yields no bytes at all after an
-    /// overrun, and the caller is expected to fail the run.
+    /// Reject all output once it exceeds `cap`. For example, the first few lines of
+    /// `git rev-list` might look like a complete result. Check
+    /// [`CaptureBuffer::overran`] to distinguish rejection from empty output.
     RejectOverCap { cap: usize },
-    /// Retain a line-aligned tail of at most `cap` bytes and keep reading.
-    ///
-    /// For diagnostics, a verbose child must not be able to make the host buffer
-    /// unbounded bytes, but the informative part — a tool's fatal message — is
-    /// its *last* output, so the tail is what we keep.
-    ///
-    /// On truncation the retained tail's first line is a fragment of whatever
-    /// preceded the cap, so it is dropped: every retained line is complete. That
-    /// is a soundness property, not tidiness. A downstream secret redactor works
-    /// line by line, and a credential (a newline-free token) that straddled the
-    /// cap would otherwise survive as an unredactable partial fragment at the
-    /// front. When the whole tail is one unbroken line there is no complete line
-    /// to keep, so it is dropped entirely — safe over sorry.
+    /// Keep the last `cap` bytes and continue reading. If any bytes were lost,
+    /// discard everything through the first newline in the retained bytes. This
+    /// leaves no partial credential at the start for a line-by-line redactor to
+    /// miss. If there is no newline, return nothing.
     TailCap { cap: usize },
 }
 
@@ -46,10 +25,9 @@ pub(crate) enum CapturePolicy {
 pub(crate) struct CaptureBuffer {
     policy: CapturePolicy,
     buf: Vec<u8>,
-    /// `TailCap` only: bytes were dropped off the front, so the retained tail
-    /// begins mid-line and needs alignment at `finish`.
+    /// The start of the retained tail may be partway through a line.
     truncated: bool,
-    /// `RejectOverCap` only: the cap was exceeded, so the capture is void.
+    /// The output exceeded the rejection limit.
     overran: bool,
 }
 
@@ -63,13 +41,8 @@ impl CaptureBuffer {
         }
     }
 
-    /// Absorb the next `chunk` of output.
-    ///
-    /// Returns [`Absorb::Continue`] if the reader should keep going, or
-    /// [`Absorb::Stop`] once further bytes cannot change the outcome — under
-    /// `RejectOverCap` the capture is already void, so reading on would only
-    /// burn time against a hostile child. Memory stays bounded by
-    /// `cap` plus one chunk regardless of how much the child emits.
+    /// Add the next chunk. Return [`Absorb::Stop`] when the output is too large and
+    /// the entire capture must be rejected. Otherwise keep reading.
     pub(crate) fn push(&mut self, chunk: &[u8]) -> Absorb {
         if self.overran {
             return Absorb::Stop;
@@ -79,9 +52,8 @@ impl CaptureBuffer {
             CapturePolicy::RejectOverCap { cap } => {
                 if self.buf.len() > cap {
                     self.overran = true;
-                    // Release the buffer now: its contents can never be
-                    // surfaced, so holding cap-plus-a-chunk bytes until the
-                    // supervisor joins the drain is pure waste.
+                    // Discard rejected data now. The reader may finish before the
+                    // supervisor joins it.
                     self.buf = Vec::new();
                     return Absorb::Stop;
                 }
@@ -98,14 +70,14 @@ impl CaptureBuffer {
         }
     }
 
-    /// True once a `RejectOverCap` writer has exceeded its cap. Always false
-    /// under `TailCap`, which truncates rather than rejects.
+    /// Did the policy reject the output? Truncating the tail never counts as
+    /// rejection.
     pub(crate) fn overran(&self) -> bool {
         self.overran
     }
 
-    /// Yield the retained bytes: line-aligned under `TailCap`, and empty after a
-    /// `RejectOverCap` overrun so no caller can act on a partial prefix.
+    /// Take the retained bytes, dropping any initial fragment after truncation. A
+    /// rejected capture returns an empty vector.
     pub(crate) fn finish(mut self) -> Vec<u8> {
         if self.overran {
             return Vec::new();
@@ -249,9 +221,8 @@ mod tests {
         assert!(got.is_empty());
     }
 
-    /// The worked example from the previous inline implementation, kept so the
-    /// rewrite is pinned to the same observable behaviour: the last 8 bytes of
-    /// `aaaa\nbbbb\ncccc\n` are `bb\ncccc\n`, whose leading `bb` is a fragment.
+    /// Truncating a diagnostic discards the fragment before the first retained
+    /// newline.
     #[test]
     fn tail_cap_drops_the_partial_leading_line() {
         let (got, _) = drive(

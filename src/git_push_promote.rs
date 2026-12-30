@@ -1,34 +1,12 @@
-//! Compose a planned fast-forward push into the GitHub publish step.
+//! Publish a staged Git push in two steps.
 //!
-//! Takes the output of the planner ([`FastForwardPlan`]) and
-//! runs the two remaining steps of the staged-push pipeline against
-//! GitHub — as two functions, not one, split exactly where the
-//! consequences change:
+//! [`prepare_fast_forward_plan`] uploads the objects for the proposed commits.
+//! The branch still points to its previous commit unless another writer moved it.
+//! The broker can now record that the next step might update the branch.
 //!
-//! 1. [`prepare_fast_forward_plan`] walks the plan's topo-sorted
-//!    commits through [`replay_commits`], which uploads each commit's
-//!    full tree-and-blob closure via the GitHub Git Data REST API and
-//!    returns the final App-identity commit SHA. Nothing it does is
-//!    observable: uploaded objects sit unreferenced in GitHub's object
-//!    database until a ref points at one. Every failure is retryable.
-//! 2. [`commit_prepared_promotion`] issues `PATCH
-//!    /repos/.../git/refs/heads/<branch>` via
-//!    [`GitDataClient::update_ref`] so the branch on GitHub points at
-//!    the App-side SHA. This is the publish, and the one call in the
-//!    pipeline whose failure leaves the outcome genuinely unknown.
-//!
-//! Keeping them apart lets the broker record "a PATCH may exist" in its
-//! audit log in between — tightly bracketing the one step that can
-//! actually move a branch, rather than the whole pipeline. See
-//! [`crate::git_push_approve`].
-//!
-//! App-identity commit signing is plumbed straight through to the
-//! walker: when `signing_key` is `Some(&key)`, every commit
-//! [`replay_commits`] uploads is signed (the `signature` field of
-//! GitHub's `create_commit` carries the resulting SSHSIG); when it is
-//! `None`, commits go out unsigned. The orchestrator does not look at
-//! the key — it only owns the question of whether the post-walk lease
-//! still holds.
+//! [`commit_prepared_promotion`] checks the branch again and sends an update only
+//! if needed. An error during that update can leave the outcome unknown. See
+//! [`CommitError`] before deciding whether to retry.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -41,42 +19,11 @@ use crate::signing::WritSigningKey;
 use crate::vm_git::{GitBranchName, GitObjectId};
 use crate::vm_git_bundle::{GitCloneBaseUrl, GitCredentialBoundary};
 
-/// Default for [`PromoteRuntimeConfig::cat_file_timeout`].
-///
-/// Deliberately a constant rather than a deployment knob: it does not
-/// bound how much *work* the broker will tolerate, it asserts a
-/// property of a healthy machine. Every interaction it covers is a
-/// single exchange with an already-running local child over a pipe —
-/// hand it a SHA, read the object back; or close stdin and reap. On a
-/// working host these are milliseconds, and no legitimate repository
-/// makes them slow, because size is bounded separately by
-/// `STAGING_REPO_MAX_OBJECT_BYTES`. Thirty seconds is therefore not a
-/// budget but a wedge detector, and the same value
-/// [`crate::git_push_objects_cat_file`]'s own tests treat as "plenty".
+/// Default time limit for each object read and for closing the Git batch reader.
 pub const DEFAULT_CAT_FILE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Static configuration the broker needs to drive an approved staged
-/// push end-to-end: spin up a fresh bare staging repo, fetch the
-/// prerequisite commit from origin, ingest the bundle, then plan +
-/// walk onto GitHub and update the branch ref.
-///
-/// The values mirror the subset of
-/// [`crate::vm_http::VmHttpGitCloneConfig`] that promote also needs:
-/// `git_program` to run `git init --bare`/`git fetch`/`git bundle
-/// unbundle`; `clone_base_url` and `credential` to authenticate the
-/// prereq fetch against `https://github.com/<owner>/<name>.git`;
-/// `work_root` as the parent directory under which each promote
-/// allocates a fresh per-request staging repo; and `step_timeout` as
-/// the per-step ceiling each *one-shot* `git` invocation runs under.
-///
-/// `cat_file_timeout` is deliberately *not* `step_timeout`: see its
-/// accessor for why one duration cannot serve both roles.
-///
-/// Carried as `Option<Arc<Self>>` on
-/// [`crate::server::BrokerState`]. `None` means writd was booted
-/// without VM-HTTP support, so `approve_staged_push` returns a clean
-/// configuration error rather than a generic "broker confused"
-/// failure — same pattern the `RunAgent` triple already follows.
+/// Git executable, repository location, credentials and time limits used to
+/// publish an approved push.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PromoteRuntimeConfig {
     git_program: PathBuf,
@@ -87,6 +34,7 @@ pub struct PromoteRuntimeConfig {
     cat_file_timeout: Duration,
 }
 
+/// Why the settings for publishing a push were rejected.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum PromoteRuntimeConfigError {
     #[error("git_program path must not be empty")]
@@ -102,6 +50,9 @@ pub enum PromoteRuntimeConfigError {
 }
 
 impl PromoteRuntimeConfig {
+    /// Configure the Git commands for promotion. Supply a nonempty executable
+    /// path, an absolute working directory root and a nonzero timeout for each
+    /// command. The batch reader has a separate [`DEFAULT_CAT_FILE_TIMEOUT`].
     pub fn new(
         git_program: impl Into<PathBuf>,
         clone_base_url: GitCloneBaseUrl,
@@ -133,15 +84,7 @@ impl PromoteRuntimeConfig {
         })
     }
 
-    /// Override [`Self::cat_file_timeout`], which otherwise defaults to
-    /// [`DEFAULT_CAT_FILE_TIMEOUT`].
-    ///
-    /// Exists so a test can shrink the wedge detector to milliseconds
-    /// without also shrinking `step_timeout` — which would put the
-    /// deadline under test in a race with the real `git` subprocesses
-    /// the same pipeline runs. Production does not call it: the default
-    /// is the intended value, and there is nothing an operator could
-    /// usefully tune (see the constant's doc).
+    /// Change the time limit for one batch read or shutdown. Zero is invalid.
     pub fn with_cat_file_timeout(
         mut self,
         cat_file_timeout: Duration,
@@ -153,154 +96,80 @@ impl PromoteRuntimeConfig {
         Ok(self)
     }
 
+    /// The Git executable used on the host.
     pub fn git_program(&self) -> &Path {
         &self.git_program
     }
 
+    /// Base URL used to fetch the expected remote history.
     pub fn clone_base_url(&self) -> &GitCloneBaseUrl {
         &self.clone_base_url
     }
 
+    /// How Git obtains credentials for the fetch.
     pub fn credential(&self) -> &GitCredentialBoundary {
         &self.credential
     }
 
+    /// Absolute directory under which each approval attempt gets a temporary
+    /// repository.
     pub fn work_root(&self) -> &Path {
         &self.work_root
     }
 
-    /// Ceiling on one *one-shot* `git` subprocess: `init --bare`,
-    /// `fetch`, `bundle unbundle`, `cat-file -t`, `rev-list`. Each
-    /// spawns a process that does real work — a `fetch` pulls the
-    /// prerequisite commit over the network — so this is sized for the
-    /// slowest legitimate one, and in production comes from
-    /// `clone_timeout_secs` (default 300 s).
+    /// Time limit for one Git command, such as `fetch` or `rev-list`.
     pub fn step_timeout(&self) -> Duration {
         self.step_timeout
     }
 
-    /// Ceiling on one exchange with the long-lived `git cat-file
-    /// --batch` child: a single object read, and the final reap in
-    /// `close()`.
-    ///
-    /// Separate from [`Self::step_timeout`] because the two bound
-    /// different things and want opposite sizes. A step timeout covers
-    /// a whole subprocess including a network fetch, so it must be
-    /// generous; these are pipe round-trips to a child that is already
-    /// running against a *local* object DB, so a generous value is not
-    /// caution but a hole — under `step_timeout`'s production default a
-    /// wedged read would park an approve, holding the attempt row and
-    /// the operator's live approval, for five minutes per object.
-    ///
-    /// Reusing one duration also made the wedged-traversal test
-    /// unreliable: it had to set the shared value low enough to finish
-    /// quickly, which put the real `cat-file -t` subprocess in a race
-    /// with the deadline under test, and under parallel-test load the
-    /// subprocess sometimes lost.
+    /// Time limit for one request to `git cat-file --batch` or for closing the
+    /// reader. Each new object gets its own timeout.
     pub fn cat_file_timeout(&self) -> Duration {
         self.cat_file_timeout
     }
 }
 
-/// Outcome of running [`commit_prepared_promotion`].
-///
-/// Mirrors the two arms of [`FastForwardPlan`], reporting which path
-/// was taken so the caller can audit the promotion without re-parsing
-/// the plan.
+/// What GitHub confirmed after the final branch check.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ExecuteOutcome {
-    /// The plan was [`FastForwardPlan::AlreadyAtExpected`]: nothing
-    /// was uploaded and no ref update was issued. The branch on GitHub
-    /// was confirmed (by [`commit_prepared_promotion`]'s lease `GET`)
-    /// to still point at `tip`, so recording this outcome as approved
-    /// is a claim the broker verified rather than assumed.
+    /// The branch was already at `tip`. Writ checked it without uploading objects
+    /// or moving the branch.
     Noop { tip: GitObjectId },
-    /// The plan was [`FastForwardPlan::Replay`]: the walker uploaded
-    /// every commit in the plan (plus its tree and blob closure) and
-    /// the branch was updated to point at `new_app_tip` — the
-    /// App-identity SHA GitHub returned for the *last* commit in the
-    /// topo-sorted walk.
+    /// GitHub advanced the branch to the final commit recreated by the App.
     Advanced { new_app_tip: GitObjectId },
 }
 
-/// A promotion that has run every step that provably *cannot* have
-/// moved the branch on GitHub, and is now one `PATCH` away from
-/// publishing.
-///
-/// This is the seam the audit layer needs. Everything upstream of a
-/// `PreparedPromotion` — the lease checks and the walker's blob / tree
-/// / commit uploads — leaves the branch ref untouched: the uploads
-/// land in GitHub's object database as unreferenced objects that GC
-/// eventually reclaims, and nothing observes them until a ref points
-/// at one. So a broker that dies anywhere before this value exists
-/// dies in a state that is provably retryable, and the attempt row can
-/// stay in a cheaply-recoverable state until here.
-///
-/// Committing one (see [`commit_prepared_promotion`]) is the step past
-/// which the broker can no longer prove whether GitHub moved the
-/// branch, so the caller must record its intent to PATCH *before*
-/// calling it.
+/// What remains after [`prepare_fast_forward_plan`]. Only [`Self::RefUpdate`]
+/// requires a branch update. Both variants need a final check against GitHub.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PreparedPromotion {
-    /// The plan was [`FastForwardPlan::AlreadyAtExpected`]: the staged
-    /// tip equals the lease anchor, so no objects were uploaded and no
-    /// ref update is owed. Committing this issues a single
-    /// lease-verifying `GET` — and no mutation — because recording the
-    /// noop as approved asserts the branch is at `tip`, an assertion
-    /// that must be checked, not assumed. See [`commit_prepared_promotion`].
+    /// Check that GitHub still reports `tip` before recording approval.
     Noop { tip: GitObjectId },
-    /// Objects are uploaded and the lease was still intact as of the
-    /// post-walk recheck. The remaining steps are a final lease
-    /// re-verification against `expected_remote_head` and then `PATCH
-    /// /git/refs/heads/<branch>` to `new_app_tip` — both performed by
-    /// [`commit_prepared_promotion`], back to back, so the caller can
-    /// take as long as it needs between prepare and commit without
-    /// widening the publish race window.
+    /// The new objects are ready. Check for `expected_remote_head` again before
+    /// requesting an update to `new_app_tip`.
     RefUpdate {
         new_app_tip: GitObjectId,
         expected_remote_head: GitObjectId,
     },
 }
 
-/// The PATCH was issued and did not confirm.
-///
-/// A distinct type rather than an [`ExecuteError`] variant because it
-/// carries a *proof obligation*, not just a cause: a value of this type
-/// exists only where a `PATCH /git/refs/...` was issued and did not
-/// confirm, which means the branch on GitHub may or may not have moved.
-/// The caller owes the audit log a "the PATCH may have landed"
-/// resolution. Encoding that in its own type means the caller cannot
-/// get the classification wrong: [`CommitError`]'s other variants are
-/// all provably pre-PATCH, and only this one wraps a sent PATCH.
+/// GitHub did not confirm the attempted branch update. The caller must account
+/// for the possibility that the branch moved.
 #[derive(Debug, thiserror::Error)]
 #[error("ref update against GitHub failed: {0}")]
 pub struct UpdateRefError(#[source] pub GitDataError);
 
-/// How [`commit_prepared_promotion`] can fail.
-///
-/// The two `FinalLease*` variants fire *before* any ref-moving call —
-/// GitHub's branch is provably untouched by this attempt, so the
-/// caller resolves them exactly like a prepare-phase failure
-/// (retryable, no quarantine). They arise on both committed shapes:
-/// the RefUpdate arm checks the lease before its PATCH, and the Noop
-/// arm checks it before returning success (a noop records no mutation
-/// but still asserts the branch is at the staged tip). Only
-/// [`CommitError::UpdateRef`] wraps a sent PATCH; it is the sole
-/// variant that owes the audit log a "the PATCH may have landed"
-/// resolution, and it can only come from the RefUpdate arm.
+/// Failure during publication. A final lookup or comparison failure happens
+/// before a branch update is attempted. Only [`Self::UpdateRef`] leaves the
+/// result uncertain.
 #[derive(Debug, thiserror::Error)]
 pub enum CommitError {
     /// The last-second `GET /git/ref/heads/<branch>` failed. No ref
     /// update was issued.
     #[error("final branch head lookup before publish failed: {0}")]
     FinalLeaseLookup(GitDataError),
-    /// The last-second lease check found the branch no longer at the
-    /// anchor the receipt was authorised against — another actor moved
-    /// (or rewound) it since. No ref update was issued. For the
-    /// RefUpdate arm, publishing would have been a `force=false`
-    /// fast-forward onto a baseline the approval never covered; for the
-    /// Noop arm, recording the push as approved would have asserted a
-    /// branch state (`expected`) that no longer holds.
+    /// The branch changed since the push was staged. This attempt did not send an
+    /// update.
     #[error(
         "branch head on GitHub is {actual}, but the staged push was authorised against \
          expected_remote_head {expected} — branch moved after prepare; publish refused"
@@ -314,6 +183,8 @@ pub enum CommitError {
     UpdateRef(#[from] UpdateRefError),
 }
 
+/// A failure while preparing a push. Some objects may have been uploaded, but the
+/// branch has not been updated by this attempt.
 #[derive(Debug, thiserror::Error)]
 pub enum ExecuteError {
     /// `GET /git/ref/heads/<branch>` (the pre-walk lease check)
@@ -322,13 +193,8 @@ pub enum ExecuteError {
     /// retried once the GitHub-side cause is resolved.
     #[error("branch head lookup against GitHub failed: {0}")]
     LeaseLookup(GitDataError),
-    /// The branch's current tip on GitHub does not equal the
-    /// `expected_remote_head` the staged receipt was authorised
-    /// against. Another actor rewound or otherwise moved the branch
-    /// between when the planner read it and when promotion ran.
-    /// Refused without uploading anything: re-planning is required
-    /// because the bundle's history is no longer guaranteed to
-    /// fast-forward whatever the branch now points at.
+    /// The branch differs from the tip in the receipt. Check the new history
+    /// before trying again. No objects were uploaded.
     #[error(
         "branch head on GitHub is {actual}, but the staged push was authorised against \
          expected_remote_head {expected} — branch moved between staging and promotion"
@@ -345,27 +211,16 @@ pub enum ExecuteError {
     /// [`crate::git_push_walker::plan_fast_forward_via_rev_list`]).
     #[error("replay walk failed: {0}")]
     Replay(#[from] ReplayError),
-    /// The post-replay `GET /git/ref/heads/<branch>` (the second lease
-    /// check, immediately before the PATCH) failed. The walker did
-    /// upload commits — `uploaded_tip` is the App-identity SHA the
-    /// walker produced — but the ref was *not* updated, because we
-    /// could not re-verify that the branch still points at
-    /// `expected_remote_head`. The uploaded objects are unreferenced
-    /// on GitHub until either GC reclaims them or a retry re-points
-    /// the branch at them.
+    /// The objects were uploaded but the branch could not be checked again.
+    /// `uploaded_tip` identifies the last commit GitHub created.
     #[error("post-replay branch head lookup against GitHub failed: {source}")]
     LeaseRecheckFailed {
         uploaded_tip: GitObjectId,
         #[source]
         source: GitDataError,
     },
-    /// The post-replay lease check succeeded but the branch on GitHub
-    /// has moved away from `expected_remote_head` *during* the walker
-    /// upload window. The walker uploaded `uploaded_tip` (it is
-    /// present on GitHub as an unreferenced object) but the ref was
-    /// not updated, because publishing `uploaded_tip` would now be
-    /// a fast-forward from a tip the bailiff never approved. The
-    /// staged push must be re-planned against the new branch tip.
+    /// The branch moved during the upload. The uploaded objects remain on GitHub
+    /// without a branch update from this attempt.
     #[error(
         "branch head on GitHub moved during replay: now {actual}, expected {expected} — \
          walker uploaded {uploaded_tip} but the ref was not advanced"
@@ -377,91 +232,15 @@ pub enum ExecuteError {
     },
 }
 
-/// Walk the planner's commits onto GitHub, stopping one step short of
-/// re-pointing the branch.
+/// Prepare the commits in `plan` without changing the branch. For a replay, check
+/// the remote tip against `expected_remote_head` both before and after the
+/// upload. Include the supplied trailers and sign each new commit if
+/// `signing_key` is present.
 ///
-/// Every failure this can return is provably pre-PATCH: the branch ref
-/// on GitHub is untouched, whatever went wrong. That is what the type
-/// asserts — there is no PATCH-failure variant, because the PATCH is
-/// [`commit_prepared_promotion`]'s job and [`UpdateRefError`]'s to
-/// report. A caller can therefore run this whole phase *before*
-/// durably committing to "a PATCH may exist on GitHub".
-///
-/// Two return shapes, parallel to the two arms of [`FastForwardPlan`]:
-///
-/// * `AlreadyAtExpected { tip }` → returns [`PreparedPromotion::Noop`]
-///   immediately. No HTTP call is issued *here* — but the lease is
-///   still enforced later, by [`commit_prepared_promotion`], before
-///   the noop is recorded as approved (see below). The audit record
-///   should note the noop and the staged push's resolution.
-/// * `Replay { commits, seed }` → drives [`replay_commits`] with
-///   `commits`, `seed`, and `trailers`, and returns
-///   [`PreparedPromotion::RefUpdate`] carrying the final App-side SHA
-///   for [`commit_prepared_promotion`] to publish.
-///
-/// ## Lease enforcement
-///
-/// `expected_remote_head` is the App-side branch tip the staged
-/// receipt was authorised against — the planner's baseline. GitHub
-/// has no native compare-and-swap on refs: `update_ref(force=false)`
-/// only checks that the new tip is a fast-forward of the *current*
-/// branch tip, not that the current tip equals an expected previous
-/// tip. Without an explicit lease check, an actor that rewinds the
-/// branch (to *any* commit `expected_remote_head` is descended from,
-/// including ancestors of expected_remote_head itself) could
-/// silently turn an approved fast-forward into a publish onto a
-/// baseline the bailiff never saw.
-///
-/// The orchestrator therefore checks twice, and
-/// [`commit_prepared_promotion`] a third time:
-///
-/// 1. **Pre-walk** — `GET /git/ref/heads/<branch>` before any
-///    upload. If the head ≠ `expected_remote_head`, refuse with
-///    [`ExecuteError::ExpectedHeadMoved`]. Failing here costs no
-///    upload bandwidth.
-/// 2. **Post-walk** — a second `GET /git/ref/heads/<branch>` after
-///    the uploads. If the head ≠ `expected_remote_head` (someone
-///    raced us during the upload window), refuse with
-///    [`ExecuteError::ExpectedHeadMovedAfterReplay`]. The walker's
-///    uploaded objects remain on GitHub unreferenced — they don't
-///    publish anything because the ref never moves.
-/// 3. **Pre-PATCH** — [`commit_prepared_promotion`] re-verifies the
-///    lease immediately before the `PATCH`, refusing with
-///    [`CommitError::FinalLeaseMoved`] without sending it. The caller
-///    may take arbitrarily long between prepare and commit (reaping
-///    subprocesses, writing the `Uncertain` audit row); this check is
-///    what keeps that interval out of the publish race.
-///
-/// The residual race window is therefore a single GET→PATCH
-/// round-trip inside `commit_prepared_promotion`, regardless of caller
-/// behaviour. Closing even that requires server-side CAS, which the
-/// REST refs API does not offer; a race landing inside it surfaces as
-/// a 422 from `update_ref` (no longer a fast-forward) or, in the worst
-/// case where the branch has rewound to an ancestor of
-/// `expected_remote_head`, as a silent stale-baseline publish — the
-/// smallest TOCTOU window the GitHub REST API admits.
-///
-/// The `AlreadyAtExpected` arm skips the pre-walk and post-walk checks
-/// because it uploads nothing, but not the third: recording a noop as
-/// approved asserts the branch is at `tip`, which must be verified
-/// against GitHub, not assumed from the plan.
-///
-/// `trailers` is forwarded to the walker untouched.
-///
-/// `signing_key` is also forwarded to the walker untouched. When
-/// `Some(&key)`, every commit the walker creates is published with
-/// an App-identity SSHSIG signature; when `None`, commits go out
-/// unsigned. The orchestrator does not inspect the key — it is the
-/// walker that builds the canonical bytes and signs them. The
-/// AlreadyAtExpected arm uploads no commits, so the key is unused
-/// in that path.
-// One past clippy's argument-count threshold: each arg is a distinct
-// concern (transport, repo, branch, lease tip, object source, plan,
-// trailers, signing key) and the natural caller has them as separate
-// values, so bundling them into a struct adds boilerplate without
-// adding meaning. Revisit if a future slice (e.g. B1e wiring this
-// into the broker's HTTP handler) ends up packing them in a single
-// place anyway.
+/// If the staged and expected tips match, this step makes no requests.
+/// [`commit_prepared_promotion`] still checks the remote branch.
+// The caller already holds the repository, its expected tip, object source and
+// replay settings separately.
 #[allow(clippy::too_many_arguments)]
 pub async fn prepare_fast_forward_plan<S: GitObjectSource>(
     client: &GitDataClient,
@@ -476,6 +255,9 @@ pub async fn prepare_fast_forward_plan<S: GitObjectSource>(
     match plan {
         FastForwardPlan::AlreadyAtExpected { tip } => Ok(PreparedPromotion::Noop { tip }),
         FastForwardPlan::Replay { commits, seed } => {
+            // A fast-forward check alone would allow a push after someone rewound
+            // the branch to an older ancestor. Compare against the exact commit
+            // in the receipt.
             let actual_head = client
                 .get_branch_head(repo, branch)
                 .await
@@ -511,29 +293,13 @@ pub async fn prepare_fast_forward_plan<S: GitObjectSource>(
     }
 }
 
-/// The publish half of the pipeline, following
-/// [`prepare_fast_forward_plan`]: point the branch at the
-/// [`PreparedPromotion`].
+/// Check the branch against the expected tip and publish any prepared update. For
+/// an unchanged tip, confirm it with GitHub and return [`ExecuteOutcome::Noop`].
 ///
-/// Both arms re-verify the lease with one last
-/// `GET /git/ref/heads/<branch>` before doing anything else.
-/// [`PreparedPromotion::RefUpdate`] then issues exactly one
-/// `PATCH /git/refs/heads/<branch>`, the only GitHub call in the whole
-/// promote pipeline that can move the branch.
-/// [`PreparedPromotion::Noop`] issues no mutation but still checks the
-/// lease, since recording it as approved asserts the branch is at
-/// `tip`; both arms can therefore fail with the `FinalLease*`
-/// variants, and only the RefUpdate arm can fail past the PATCH.
-///
-/// The final GET is load-bearing: see "Lease enforcement" on
-/// [`prepare_fast_forward_plan`] for why `force=false` is not a
-/// compare-and-swap and why the recheck sits inside commit.
-///
-/// Failures split by proof: the `FinalLease*` variants of
-/// [`CommitError`] fire before any PATCH is sent (branch provably
-/// untouched — resolve like a prepare failure), and
-/// [`CommitError::UpdateRef`] wraps a sent PATCH whose outcome is
-/// unknown.
+/// GitHub checks for a fast-forward but the lookup and update are separate
+/// requests. A concurrent rewind to an older ancestor between them can still
+/// allow an update based on stale history. If the update itself fails, treat
+/// [`CommitError::UpdateRef`] as an unknown outcome.
 pub async fn commit_prepared_promotion(
     client: &GitDataClient,
     repo: &RepoRef,
@@ -780,14 +546,8 @@ mod tests {
         let _credential: &GitCredentialBoundary = cfg.credential();
     }
 
-    /// The `AlreadyAtExpected` arm uploads nothing and re-points
-    /// nothing — but it is *not* HTTP-free: committing a noop records
-    /// `new_app_tip = tip` as the branch's state, so it must confirm
-    /// the branch is still at `tip` (the planner guarantees `tip ==
-    /// expected_remote_head` here) before that record lands. The one
-    /// lease-check `GET` returns `tip`, so the noop succeeds; the
-    /// `expect(0)` on POST/PATCH pins that no upload or ref-update is
-    /// issued.
+    /// An unchanged branch needs no upload or update. Committing it still checks
+    /// the current tip.
     #[tokio::test]
     async fn execute_noop_verifies_lease_then_returns_noop() {
         let server = MockServer::start().await;
@@ -916,16 +676,8 @@ mod tests {
         );
     }
 
-    /// The noop is still a *claim*: committing it records
-    /// `new_app_tip = tip` as the branch's state, so it too must verify
-    /// the lease immediately before that record lands. If a rival moved
-    /// the branch away from `tip` (== the `expected_remote_head` the
-    /// noop was staged against) after the receipt was staged, recording
-    /// "approved at `tip`" would be a false branch-state claim. The
-    /// `GET` reveals the move and `commit` must refuse with
-    /// `FinalLeaseMoved` — the same provably-no-mutation refusal the
-    /// RefUpdate arm gives. `expect(0)` on PATCH is decorative here (a
-    /// noop never patches); the load-bearing assertion is the refusal.
+    /// The branch might move even if preparation found no work. Check it before
+    /// recording approval.
     #[tokio::test]
     async fn commit_noop_refuses_when_branch_moved_away_from_tip() {
         let server = MockServer::start().await;
@@ -1000,14 +752,8 @@ mod tests {
         );
     }
 
-    /// Replay arm happy path: lease-GET returns expected_remote_head
-    /// three times (pre-walk, post-walk, and commit's final pre-PATCH
-    /// recheck), walker uploads the commit chain, update_ref PATCHes
-    /// the branch to the final App-side tip. Asserts the full HTTP
-    /// shape: the lease GETs, the upload count (so a regression that
-    /// drops a commit shows up), and the PATCH body which is the only
-    /// signal that distinguishes "branch updated to the right SHA"
-    /// from "branch update silently sent the wrong SHA".
+    /// A successful replay checks the branch before upload, after upload and just
+    /// before the update.
     #[tokio::test]
     async fn execute_walks_replay_plan_then_calls_update_ref() {
         let server = MockServer::start().await;
@@ -1254,19 +1000,8 @@ mod tests {
         );
     }
 
-    /// Race during the upload window: the pre-walk GET returns
-    /// `expected_remote_head`, the walker uploads the commit chain
-    /// successfully, but the post-walk GET reveals the branch has
-    /// been moved out from under us. The orchestrator must refuse to
-    /// `PATCH` — without this second check, `update_ref(force=false)`
-    /// would still succeed if the new branch tip is an ancestor of
-    /// `expected_remote_head` (because `new_app_tip` would still
-    /// fast-forward from it), turning an approved push into a
-    /// publish onto a baseline the bailiff never saw.
-    ///
-    /// Asserted by sequencing two GET responses (first returns
-    /// `expected`, second returns a different SHA) and mounting a
-    /// strict-zero PATCH counter.
+    /// If the branch moves while the objects are uploading, the second lookup
+    /// must prevent publication.
     #[tokio::test]
     async fn execute_rechecks_lease_after_replay_and_refuses_if_branch_moved() {
         let server = MockServer::start().await;

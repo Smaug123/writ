@@ -1,40 +1,12 @@
-//! Verifier-side of the writ→bailiff signed-run handshake.
+//! Verify a signed record of an agent run offline.
 //!
-//! Writ produces a [`SignedRunEnvelope`] per agent run and writes it
-//! into its own bare repo as a Git note (slices B3–B4). Bailiff fetches
-//! the writ-owned notes refs as a Git remote and consumes the envelope
-//! from its own clone. **This module is the consumer side.**
+//! Load the keys you trust into [`AllowedSigners`] and pass a decoded note to
+//! [`verify_run_envelope`]. The verifier checks the captured output against the
+//! digest in the metadata, looks up the named key and checks the metadata
+//! signature under `writ.run-agent`.
 //!
-//! [`verify_run_envelope`] is the entire verifier surface: a pure
-//! function over an envelope and an [`AllowedSigners`] keyring that
-//! returns `Ok(())` iff every check passes, and a tagged
-//! [`VerifyError`] iff any one of them fails. The three checks are:
-//!
-//! 1. **Output binding.** `sha256(envelope.output)` must equal
-//!    `envelope.metadata.output_envelope_sha256`. The signature does
-//!    not directly cover the output bytes — it covers
-//!    `metadata.canonical_bytes()`, which includes the output digest.
-//!    Re-hashing here is what makes the signature transitively bind
-//!    the captured stdout/stderr.
-//! 2. **Signer recognition.** `envelope.metadata.signing_key_fingerprint`
-//!    must be in the allowed-signers map. An unknown fingerprint
-//!    rejects regardless of whether the signature is internally valid,
-//!    because writ's trust anchor is *which* key signed, not just
-//!    *whether* a key signed.
-//! 3. **Signature verification.** The resolved [`WritVerifyingKey`]
-//!    must verify the detached SSHSIG against
-//!    `envelope.metadata.canonical_bytes()` under the
-//!    `writ.run-agent` namespace.
-//!
-//! Failure is per-check tagged so a bailiff CLI can surface "the
-//! output was tampered with" distinctly from "we don't know that
-//! signer" — both are signature failures but the operator response
-//! differs.
-//!
-//! The verifier is intentionally one-shot: no streaming, no partial
-//! verification, no chain of trust beyond fingerprint→key. The Git
-//! allowed-signers convention is the source of truth for the keyring
-//! (see [`AllowedSigners::from_openssh_lines`]).
+//! To compare the note with the daemon's records as well, see
+//! [`crate::run_provenance`].
 
 use std::collections::BTreeMap;
 
@@ -43,36 +15,20 @@ use crate::core::{Sha256Hex, SshKeyFingerprint};
 use crate::run_envelope::SignedRunEnvelope;
 use crate::signing::{self, WritSigningKeyError, WritVerifyingKey};
 
-/// In-memory keyring of `fingerprint → public key` that
-/// [`verify_run_envelope`] consults to resolve a writ-produced
-/// signature.
-///
-/// The map is keyed by [`SshKeyFingerprint`] so a verifier can ingest
-/// keys in any order and still find the one a particular signature
-/// announces. Construction is total: invalid lines surface as
-/// [`AllowedSignersParseError`] at parse time, after which the map
-/// is by construction free of bad entries.
-///
-/// **Trust model.** A fingerprint that isn't here is not trusted, full
-/// stop. This is the same shape Git uses for commit-signature
-/// verification: the allowed-signers file enumerates the public keys
-/// you accept signatures from, and anything outside is rejected.
+/// Public keys you trust to sign run records, indexed by fingerprint.
 #[derive(Debug, Clone, Default)]
 pub struct AllowedSigners {
     by_fingerprint: BTreeMap<SshKeyFingerprint, WritVerifyingKey>,
 }
 
 impl AllowedSigners {
-    /// Build an empty keyring. Useful for negative tests; in
-    /// production every verifier starts from a non-empty parse.
+    /// Create a keyring that trusts no signers.
     pub fn empty() -> Self {
         Self::default()
     }
 
-    /// Build a keyring directly from a collection of public keys. The
-    /// fingerprint of each key keys the map; if two keys share a
-    /// fingerprint (an SHA-256 collision, structurally impossible in
-    /// practice but accepted for testability) the later one wins.
+    /// Build a keyring from public keys. For repeated fingerprints the last key
+    /// wins.
     pub fn from_keys(keys: impl IntoIterator<Item = WritVerifyingKey>) -> Self {
         let by_fingerprint = keys
             .into_iter()
@@ -81,30 +37,13 @@ impl AllowedSigners {
         Self { by_fingerprint }
     }
 
-    /// Parse a Git/OpenSSH allowed-signers file: one entry per line in
-    /// the form `principals [options] keytype base64-key [comment]`,
-    /// with blank lines and lines whose first non-whitespace character
-    /// is `#` skipped. The leading principals field is mandatory in
-    /// the allowed-signers format — `* ssh-ed25519 AAAA…` is the most
-    /// common shape — and options before the keytype (e.g.
-    /// `cert-authority`, `namespaces="…"`) are accepted but
-    /// **not interpreted**: v1's trust model is "fingerprint must be
-    /// in the file"; principal matching and namespace pinning are
-    /// orthogonal hardening that bailiff doesn't need yet.
+    /// Read one public key per line. Use a bare OpenSSH public key or an
+    /// allowed-signers entry with principals and optional key options. Empty lines
+    /// and lines starting with `#` after trimming whitespace are ignored.
     ///
-    /// Bare OpenSSH public-key lines (`ssh-ed25519 AAAA…`, with no
-    /// principals prefix) are also accepted so an operator can paste
-    /// an `id_ed25519.pub` straight in without first wrapping it.
-    ///
-    /// The parser walks token boundaries from the left and takes the
-    /// first suffix that `WritVerifyingKey::from_openssh` accepts.
-    /// This is robust to operator-named principals that happen to
-    /// share a prefix with a keytype, and to options whose values
-    /// contain whitespace inside quotes (`namespaces="a b"`): the
-    /// parse-attempt succeeds at the first byte offset that yields a
-    /// real OpenSSH key, regardless of how earlier tokens were split.
-    ///
-    /// Returns a tagged error naming the line that failed.
+    /// Every listed key is trusted by fingerprint. Principal names and key options
+    /// do not restrict that trust. An invalid key or repeated fingerprint returns
+    /// an error with the line number.
     pub fn from_openssh_lines(s: &str) -> Result<Self, AllowedSignersParseError> {
         let mut by_fingerprint: BTreeMap<SshKeyFingerprint, WritVerifyingKey> = BTreeMap::new();
         let mut first_line_of: BTreeMap<SshKeyFingerprint, usize> = BTreeMap::new();
@@ -139,9 +78,7 @@ impl AllowedSigners {
         self.by_fingerprint.get(fingerprint)
     }
 
-    /// Iterate over every fingerprint registered in the keyring. The
-    /// iteration order is stable and sorted because the backing store
-    /// is a [`BTreeMap`]; useful for diagnostics.
+    /// List the trusted fingerprints in sorted order.
     pub fn fingerprints(&self) -> impl Iterator<Item = &SshKeyFingerprint> {
         self.by_fingerprint.keys()
     }
@@ -158,27 +95,11 @@ impl AllowedSigners {
     }
 }
 
-/// Walk `line` from the left, repeatedly trying
-/// [`WritVerifyingKey::from_openssh`] on the suffix starting at each
-/// whitespace-delimited token boundary, and return the first key that
-/// parses. This is how the principals + options prefix of a Git
-/// allowed-signers entry is stripped without committing to the full
-/// grammar: instead of *parsing* the prefix, we *skip* tokens until
-/// the remainder is recognisable as an OpenSSH public key.
-///
-/// The trim-and-retry approach handles options whose values contain
-/// quoted whitespace (e.g. `namespaces="a b" ssh-ed25519 …`): even if
-/// our tokeniser over-splits on the embedded space, the trim eventually
-/// lands at the keytype byte offset, at which point the suffix parses.
-/// It also tolerates operator-named principals that happen to start
-/// with a keytype prefix, because we don't pattern-match on keytype
-/// names — we just ask `from_openssh` whether the suffix is valid.
-///
-/// If no suffix parses, the most recently captured parse error is
-/// returned. That preserves the underlying `ssh-key` error code for
-/// the caller without inventing a new tag for "this isn't a
-/// recognisable allowed-signers line either".
+/// Read the public key from one nonempty line. If no key parses, return the last
+/// parse error.
 fn parse_allowed_signers_line(line: &str) -> Result<WritVerifyingKey, WritSigningKeyError> {
+    // Options before the key may contain quoted spaces. Try the suffix at
+    // each word boundary so the OpenSSH parser decides where the key starts.
     let mut suffix = line;
     let mut last_error: Option<WritSigningKeyError> = None;
     loop {
@@ -199,9 +120,7 @@ fn parse_allowed_signers_line(line: &str) -> Result<WritVerifyingKey, WritSignin
     Err(last_error.expect("non-blank line should yield at least one parse error"))
 }
 
-/// Anything that can go wrong parsing an allowed-signers list. Each
-/// variant names the line so an operator can fix the source file
-/// without bisecting.
+/// An invalid entry or repeated fingerprint, with line numbers for locating it.
 #[derive(Debug, thiserror::Error)]
 pub enum AllowedSignersParseError {
     #[error("line {line_number}: not a valid OpenSSH public key: {source}")]
@@ -221,17 +140,10 @@ pub enum AllowedSignersParseError {
     },
 }
 
-/// Failure modes for [`verify_run_envelope`]. Each variant names a
-/// specific check; together they cover the three steps the verifier
-/// performs in order.
+/// The first check that failed while verifying a signed run record.
 #[derive(Debug, thiserror::Error)]
 pub enum VerifyError {
-    /// `sha256(envelope.output)` did not match
-    /// `envelope.metadata.output_envelope_sha256`. The signature
-    /// covers the metadata (which includes the digest), so a
-    /// mismatch here means the output bytes were swapped after writ
-    /// produced them. The signature would still verify in isolation;
-    /// we reject before getting there.
+    /// The output bytes do not match the digest in the metadata.
     #[error(
         "output digest mismatch: metadata claims {expected}, recomputed from envelope.output as \
          {actual}"
@@ -240,11 +152,7 @@ pub enum VerifyError {
         expected: Sha256Hex,
         actual: Sha256Hex,
     },
-    /// The fingerprint advertised in
-    /// `envelope.metadata.signing_key_fingerprint` is not in the
-    /// supplied [`AllowedSigners`]. The signature might be
-    /// cryptographically valid under a key we don't know — for the
-    /// verifier's purposes that's the same as invalid.
+    /// The note names a key that is missing from [`AllowedSigners`].
     #[error("signing key {fingerprint} is not in the allowed-signers list")]
     UnknownSigner { fingerprint: SshKeyFingerprint },
     /// The SSHSIG signature failed verification against the
@@ -254,20 +162,12 @@ pub enum VerifyError {
     SignatureInvalid(#[from] signing::VerifyError),
 }
 
-/// Check that an envelope's output bytes are the ones its metadata commits to.
+/// Check the output bytes against the digest in the metadata. This check requires
+/// no keys and does not verify the signature.
 ///
-/// The first of [`verify_run_envelope`]'s three checks, exposed on its own
-/// because it is the one check a caller can want *without* a keyring — and the
-/// one whose absence is silent. The signature covers the metadata, and the
-/// metadata covers the output only through this digest, so an envelope whose
-/// body was swapped after signing still has a perfectly valid signature over
-/// perfectly authentic metadata. Nothing about the note announces the swap
-/// except recomputing this.
-///
-/// That makes it the check to run before asking anyone *else* about a note:
-/// a question answered from the metadata alone — "does writ's audit log
-/// corroborate this?" — is answered correctly and means nothing, because the
-/// bytes the asker actually holds were never part of the question.
+/// Run this before sending just the metadata and signature to the daemon. For
+/// example, if someone replaced the output in your copy of a note, the daemon
+/// could still confirm the original metadata from its own files.
 pub fn check_output_digest(envelope: &SignedRunEnvelope) -> Result<(), VerifyError> {
     let actual = sha256_hex(&envelope.output);
     if actual != envelope.metadata.output_envelope_sha256 {
@@ -279,14 +179,9 @@ pub fn check_output_digest(envelope: &SignedRunEnvelope) -> Result<(), VerifyErr
     Ok(())
 }
 
-/// Verify a `SignedRunEnvelope` end-to-end.
-///
-/// Runs the three checks documented at the module level in the order
-/// they're listed there: output digest, signer recognition, signature.
-/// The function does not decode `envelope.output` as an
-/// [`crate::run_envelope::OutputEnvelope`] — that's an orthogonal
-/// concern. A caller that successfully verifies can then decode the
-/// output bytes with full confidence the metadata is authentic.
+/// Check the output digest, the signer's fingerprint and the signature, in that
+/// order. On success, use [`crate::run_envelope::OutputEnvelope::from_bytes`] to
+/// decode the verified bytes.
 pub fn verify_run_envelope(
     envelope: &SignedRunEnvelope,
     allowed: &AllowedSigners,

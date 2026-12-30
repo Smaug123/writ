@@ -1,6 +1,9 @@
 # Getting started
 
-End-to-end: from a fresh checkout to an agent that can `git push`.
+Set up a GitHub App and ask `writd` for your first token. You can skip
+the optional VM and proxy settings if you only need credentials on the
+host. After [writing the configuration](#4-write-configjson), go straight
+to [starting the daemon](#5-run-the-daemon).
 
 ## 1. Create a GitHub App
 
@@ -29,12 +32,15 @@ key PEM file.
 
 ## 2. Build and install
 
-The repo is a single Cargo crate that produces two binaries.
+For this walkthrough you need two programs from the `writ` package.
+The client (`writ`) sends requests to the daemon (`writd`). Build both
+from the root of the Cargo workspace.
 
 ```bash
-cargo build --release
-# binaries land in ./target/release/{writ,writd}
+cargo build --release -p writ --bin writ --bin writd
 ```
+
+Cargo puts the binaries in `target/release/`.
 
 On Linux, copy them onto your `$PATH` however you usually do
 (`install -m 0755 target/release/{writ,writd} ~/.local/bin/`).
@@ -59,14 +65,12 @@ There is also a Nix flake (`flake.nix`) if you prefer.
 
 ### 2a. macOS Application Firewall
 
-`writd` binds the broker and UI TCP listeners. macOS's Application Firewall
-filters incoming connections per binary. A blocked `writd` still completes the
-TCP handshake — the kernel ACKs the request — but the firewall detaches the
-socket before `accept()` returns it, so `accept()` yields a not-connected
-socket and the request never reaches the process. From an agent VM this looks
-like a broker that never answers; loopback is exempt, so local tools appear
-fine. (This symptom was long mistaken for an Apple `vmnet` defect; see
-[`docs/vmnet-accept-bug-and-broker-vm-plan.md`](../vmnet-accept-bug-and-broker-vm-plan.md).)
+If a VM can connect but never gets a reply from `writd`, check the
+macOS Application Firewall. It can block the connection after the TCP
+handshake, before the daemon receives the request. Local tools may
+still work because the firewall exempts loopback connections.
+See the [investigation](../vmnet-accept-bug-and-broker-vm-plan.md)
+for details.
 
 Allow `writd` once:
 
@@ -74,24 +78,19 @@ Allow `writd` once:
 scripts/allow-writd-firewall.sh   # needs sudo
 ```
 
-Because `writd` is installed at a stable path and signed with the identity from
-`create-writd-signing-identity.sh`, its firewall designated requirement does
-not change when you rebuild, so this allow **sticks across rebuilds**. Always
-run the daemon from the installed path (`~/.local/bin/writd`), not from
-`target/` or the Nix store — those are different paths, and identities, to the
-firewall. If you distribute `writ` to machines you do not administer, sign it
-with an Apple Developer ID and notarize it instead; the firewall then
-auto-allows it with no per-machine step.
+Start the daemon from `~/.local/bin/writd` after each rebuild. Installing
+at the same path and signing with the same identity lets the firewall
+recognise it. A build in `target/` or the Nix store has a different path.
+If you distribute Writ to machines you don’t administer, sign it with
+an Apple Developer ID and have Apple notarise it.
 
-The `scripts/prove-*.sh` harnesses do not use `writd` for this: they stand a
-`python3 -m http.server` up as a stand-in broker, so the binary the firewall
-judges is whichever interpreter `python3` resolves to — on a nix host, a store
-path that gets its own entry, blocked by default, and a fresh one on every
-version bump. Those harnesses now probe for this before they build anything or
-boot a VM, and print the exact `socketfilterfw --unblockapp` command for the
-interpreter they resolved. Note that `/usr/bin/python3` is not a way around it:
-that path is Apple's `xcode_select` shim, which execs whatever `python3`
-`PATH` yields.
+Some tests, such as `scripts/prove-agent-vm-lifecycle.sh`, use a
+Python server in place of the broker. In that case the firewall checks
+the Python interpreter.
+If the test reports a block, check the interpreter path in its diagnostic.
+After a Nix update, `python3` may point to a different executable.
+On macOS, `/usr/bin/python3` is a shim. Check which interpreter it
+launches before you change the firewall settings.
 
 ## 3. Store the private key
 
@@ -163,8 +162,9 @@ For the freedesktop Secret Service equivalent on Linux, see
 
 ## 4. Write `config.json`
 
-Default location is `$XDG_CONFIG_HOME/writ/config.json` (typically
-`~/.config/writ/config.json`).
+Save the following as `$XDG_CONFIG_HOME/writ/config.json`, usually
+`~/.config/writ/config.json`. Replace the example IDs, owner and repository
+with your own. Use the same key name you chose in step 3.
 
 ```json
 {
@@ -183,28 +183,22 @@ Default location is `$XDG_CONFIG_HOME/writ/config.json` (typically
 }
 ```
 
-`github_apps` is keyed by agent kind (`claude` or `codex`). At least one
-entry is required; sessions must be opened with `--agent claude` or
-`--agent codex` so the broker knows which App to mint with. If you run
-both Claude and Codex with separate GitHub Apps, list both keys; see
-[Configuration](configuration.md#github_apps).
+When you open a session with `--agent claude`, the broker uses
+`github_apps.claude`. To use a second App for Codex, add a
+[`github_apps.codex` entry](configuration.md#github_apps).
 
-`installation_owner` is the user or org that the installation belongs to.
-The broker rejects requests for repos owned by anybody else before
-talking to GitHub at all — that's how it stops a typo'd request like
-`openai/agent-infra` from quietly minting a token for your private fork.
+Set `installation_owner` to the GitHub user or organisation that
+installed the App. The broker checks that owner before asking GitHub
+for a token. See [why the owner matters](policy.md#the-installation-owner-check).
 
-`writable_repos` is the allowlist for *write* requests. Read requests are
-permitted on any repo the installation can see, since the GitHub App
-itself enforces the installation boundary.
+The App installation controls which repositories an agent can read.
+Add a repository to `writable_repos` to allow write requests as well.
 
 ### Optional: `agent_vm` block
 
-`writ agent` boots a per-session VM that the agent runs inside. To
-enable it, add an `agent_vm` block alongside the others. Both inner
-structs (`lifecycle` and `vm_http`) are `deny_unknown_fields`, so don't
-sneak in keys outside the documented schema — the daemon refuses to
-start.
+To run an agent in a VM, add `agent_vm` at the top level of
+`config.json`. The daemon checks the fields under `lifecycle` and
+`vm_http` at startup and rejects unknown names.
 
 ```json
 "agent_vm": {
@@ -244,51 +238,47 @@ start.
 }
 ```
 
-`ipv6_mode` selects the IPv6 profile, and `ipv4_only_no_guest_ipv6` is the value
-to use: it is the only one that starts a session on current Apple `container`.
-IPv6 is disabled inside the guest and — because a root workload can undo that —
-blocked on the agent's own bridge by a host PF rule the guest cannot reach. Once
-the VM is up, every rule of its session anchor is scoped to the agent's bridge
-and members: IPv4 passes only to the broker, every other IPv4 frame is blocked
-whatever source the guest gives it, and all IPv6 is blocked. The interface scope
-is what makes the containment real: a rule matched on the guest's source address
-would not survive the guest reassigning it.
+### Choose an IPv6 profile
 
-`dual_stack_required` is accepted but does not currently start a session. It
-requires the session network to report the IPv6 `/64` writ planned, and writ
-never asks `container` for an IPv6 subnet, so the start fails closed at network
-validation. This has been true since the profile was introduced and is not a
-regression; a session that cannot be confined does not run.
+Use `ipv4_only_no_guest_ipv6` for `ipv6_mode` with Apple’s `container`.
+Writ disables IPv6 inside the guest. A process running as root in the
+guest could turn it back on, so the host also blocks IPv6 on the VM’s
+bridge and its member interfaces. The host allows IPv4 connections to
+the broker and blocks other IPv4 traffic on those interfaces. Changing
+the guest’s source address leaves those rules in effect.
 
-`ipv4_only_locked_v1` is the successor to the ipv4-only profile, in which the
-guest cannot undo the deny at all: an initializer writes the sysctls and drops
-every capability before the agent's command starts. It is the one profile whose
-admission is a claim about your *host* rather than about what you asked for —
-writd reads the PF helper's protocol version and preflight report, the guest
-image's isolation-ABI label and resolved digest, the Apple `container` version
-and the macOS build, and starts a session only if that exact combination
-appears in the allowlist writ ships, each entry of which records the dated
-proof run behind it. That list is empty today, so the profile starts a session
-nowhere; a config naming it is refused with the fact that was missing, and your
-existing sessions are untouched.
+Two other profiles appear in the configuration schema.
 
-A `writd` older than this change rejects that spelling outright as an unknown
-value, which is what makes rolling back fail closed rather than silently
-running under some other profile.
+- `dual_stack_required` needs the network to report the IPv6 `/64` that
+  Writ planned for the session. Writ requests only an IPv4 subnet from
+  `container`, so network validation stops the VM from starting.
+- `ipv4_only_locked_v1` starts an initializer that disables IPv6 and
+  gives up its privileges before running the workload. To use this
+  profile, Writ requires a tested combination of macOS build, `container`
+  version, packet filter (PF) helper and guest image. It checks the
+  helper’s protocol and preflight report, the image’s isolation label
+  and digest, and the host versions against its list of tested platforms.
+  This version ships with an empty list, so the daemon refuses new
+  sessions with this profile. Existing sessions are unaffected.
 
+### Prepare the VM runtime
 
-Before that block does anything useful you need four things on disk:
+The example runs the agent in a VM and keeps the broker on the host.
+Leave [broker placement](configuration.md#broker-placement) at its
+default so the daemon can start new sessions.
 
-1. **`pf_helper`** — `writ-agent-vm-pf-helper` from `agent-infra`. The
-   daemon shells out to it via `sudo` to bring up PF anchors, so make
-   sure you have a sudoers entry (or are happy to type your password
-   each session). The helper loads each session's rules under a
-   bootstrap anchor that must already be in the main ruleset, and its
-   *position* matters: PF consults the main ruleset top to bottom, a
-   `quick` rule ends evaluation, and a filter anchor's rules run in place,
-   so anything the session anchor sits behind can pass a packet before
-   the session's rules are ever consulted. Put it in `/etc/pf.conf` after
-   the translation anchors and **before** `anchor "com.apple/*"`:
+1. **`pf_helper`** is the absolute path to `writ-agent-vm-pf-helper`.
+   Build it with `cargo build --release -p writ --bin writ-agent-vm-pf-helper`.
+   Install the helper in a directory where only root can replace it.
+   Check that the account running `writd` can run the installed helper
+   through `sudo`. The helper loads each session’s rules under
+   `writ/session/*` in the host’s PF ruleset.
+
+   PF reads the rules from top to bottom. An earlier `quick` rule could
+   allow a packet before PF reaches the session rules.
+   In `/etc/pf.conf`, put the session anchor after the translation
+   anchors and before `anchor "com.apple/*"`.
+
    ```pf
    scrub-anchor "com.apple/*"
    nat-anchor "com.apple/*"
@@ -298,38 +288,31 @@ Before that block does anything useful you need four things on disk:
    anchor "com.apple/*"
    load anchor "com.apple" from "/etc/pf.anchors/com.apple"
    ```
-   then `sudo pfctl -f /etc/pf.conf`. The helper checks this placement
-   every time it installs a session's rules and refuses to start the
-   session otherwise, naming the lines in the way; an anchor merely
-   *appended* to the file is refused, because `com.apple/*` holds
-   nested anchors whose contents a main-ruleset readback cannot see.
-   The helper also refuses if any loaded translation rule carries the
-   `pass` modifier (`rdr pass ...`, `nat pass ...`, `binat pass ...`), in
-   the main ruleset or in any anchor: PF translates before it filters,
-   and `pass` there sends matching packets past every filter rule,
-   including the session anchor. Such rules are common in local
-   port-forwarding recipes; drop the `pass` and add an ordinary filter
-   `pass` rule instead, then reload. You can ask for these three facts
-   without starting anything: `sudo writ-agent-vm-pf-helper preflight`
-   prints them as one JSON line and runs only `pfctl` status queries.
-   Every install also reads the session anchor back after loading it
-   and refuses the session unless the readback is exactly the intended
-   ruleset (and, for the post-start IPv6 deny, unless the agent's bridge
-   and members resolve to the same names after the load as before); the
-   error names the phase that failed and whether the anchor may have
-   been loaded.
+   After editing the file, reload it with `sudo pfctl -f /etc/pf.conf`.
+   The helper checks the order of the anchors on each install. It also
+   checks the main ruleset and every anchor for translation rules such
+   as `rdr pass`, `nat pass` or `binat pass`. The `pass` modifier lets
+   matching traffic skip the filter rules. If the helper reports one
+   of these rules, move the permission into a separate filter rule
+   and reload the configuration.
 
-   The helper also needs its **policy file**,
-   `/etc/writ/agent-vm-pf-policy.json`: the pools and broker-port range
-   it validates every session against. These used to be arguments, which
-   meant the daemon it is meant to bound was the one supplying the
-   bounds; now they come from a file only root can write. It must be a
-   regular file (not a symlink) owned by root, writable by neither group
-   nor world, in a directory that is likewise root-owned and not
-   writable by others, and it must name the same `ipv4_pool` and
-   `ipv6_pool` as the `lifecycle` block and the same
-   `broker_port_min`/`broker_port_max` as the `vm_http` block, or the
-   helper refuses every subnet and port the daemon asks for:
+   After loading a session’s rules, the helper reads them back and
+   checks that they match what it requested. When it installs rules
+   for the VM’s interfaces, it also checks that the bridge and its
+   members stayed the same throughout the install. On failure the
+   diagnostic identifies the step and says whether PF may already
+   have loaded the rules.
+
+   Give the helper its own policy file at
+   `/etc/writ/agent-vm-pf-policy.json`. The helper uses this file to
+   check the networks and ports requested by the daemon. Copy
+   `ipv4_pool` and `ipv6_pool` from `lifecycle`, and `broker_port_min`
+   and `broker_port_max` from `vm_http`.
+
+   Use a regular file, with no symlink. Both the file and its directory
+   must belong to root. Neither may allow group or other users to write.
+   For the example settings above, run the following commands.
+
    ```sh
    policy="$(mktemp)"
    cat > "$policy" <<'EOF'
@@ -345,21 +328,22 @@ Before that block does anything useful you need four things on disk:
    sudo install -o root -g wheel -m 0644 "$policy" /etc/writ/agent-vm-pf-policy.json
    rm "$policy"
    ```
-   The helper also refuses a file or directory carrying an access
-   control list (`ls -le` shows one as `0:` lines under the entry; `chmod
-   -N` removes it), because on macOS an ACL can grant write access the
-   mode bits do not show. `preflight` reports the loaded policy alongside
-   the PF facts, and refuses (exit 1, naming the reason) if the file does
-   not load. The helper and `writd` must be upgraded together: a `writd`
-   from before protocol v2 still passes the bounds as arguments, which
-   this helper rejects outright rather than ignoring.
-2. **`image`** — `writ-agent-vm-guest:latest` is just a tag. Apple's
-   `container` won't find it until you build the guest image (e.g.
-   `nix build .#agent-vm-guest-image-aarch64-linux`) and load the
-   resulting archive via `container image load --input <archive>`.
-3. **`askpass_program`** — there's no shipped binary; drop a small
-   script wherever the config points and `chmod +x` it. The two
-   prompts Git sends during HTTPS auth need to be answered like so:
+   The helper also rejects access control lists on the file or its
+   directory. Check both with `ls -le`. An ACL can grant write access
+   even when the mode bits say otherwise.
+
+   Run `sudo writ-agent-vm-pf-helper preflight` to check the policy file
+   and PF configuration without starting a VM. It prints a JSON report
+   or exits with an error if it cannot load the policy. Upgrade the
+   helper and `writd` together so they use the same protocol.
+2. **`image`** names the guest image. On macOS, run
+   `writ agent-vm build-image` from the workspace root to build the
+   image and load it into `container`. The example uses
+   `writ-agent-vm-guest:latest`.
+3. **`askpass_program`** points to an executable script that answers
+   Git’s HTTPS prompts. Save this script at the configured path and make
+   it executable with `chmod +x`.
+
    ```sh
    #!/usr/bin/env sh
    case "$1" in
@@ -368,45 +352,42 @@ Before that block does anything useful you need four things on disk:
      *) printf 'unexpected askpass prompt: %s\n' "$1" >&2; exit 1 ;;
    esac
    ```
-   The env var name must match `token_env` above.
-4. **`git_program`** — absolute path to the git binary you want the
-   broker to shell out to. Don't rely on `$PATH`.
+   The variable name `WRIT_GIT_TOKEN` must match `token_env`.
+4. **`git_program`** is the absolute path to the Git executable the
+   broker should use.
 
-`git_push_staging_root` is optional; if omitted it defaults to a
-subdirectory of `work_root`.
+If you omit `git_push_staging_root`, the broker stores pending pushes
+in a subdirectory of `work_root`.
 
-`agent_run_log_root` is a **top-level** key, not part of `agent_vm`. Every run
-— host-spawned or inside a VM — writes its `stdout.log` / `stderr.log`
-beneath it, and neither config section can own it: a daemon serving only
-host-spawned runs has no `agent_vm` block at all.
+### Choose where to save agent output
+
+Set `agent_run_log_root` at the top level of `config.json`. The daemon
+stores each run’s `stdout.log` and `stderr.log` under this directory
+whether the agent runs on the host or in a VM.
 
 ```json
 "agent_run_log_root": "/abs/path/to/writ/agent-run-logs"
 ```
 
-It is optional and defaults to `$XDG_DATA_HOME/writ/agent-runs` (falling back
-to `~/.local/share/writ/agent-runs`). The daemon creates it at boot and proves
-it writable, so a bad path is a startup error rather than a surprise mid-run.
-Paths recorded on audit rows are absolute, so moving this root leaves logs
-already written where they are.
+The default is `$XDG_DATA_HOME/writ/agent-runs` or, if `XDG_DATA_HOME`
+is unset, `~/.local/share/writ/agent-runs`. At startup the daemon creates
+the directory and checks that it can write there. Audit records store
+absolute paths, so changing this setting leaves existing logs in place.
 
-`flake_mirror_cache_dir` is optional but recommended: setting it turns on
-**flake-input provisioning**, so `writ agent … --warm devshell` works for a
-repo with public flake inputs even though the guest has no egress. The broker
-fetches the repo's committed, locked inputs on the host and serves them to the
-guest's Nix through the cache it already trusts; without this key, a no-egress
-`nix develop` cannot resolve `github:` inputs and warm fails. (v1 provisions
-public inputs only; a private or auth-requiring input is not provisioned.) See
-[configuration](configuration.md#agent_vm) for the related knobs and
-[the design doc](../design/apple-container-agent-vm.md) for the
-guarantee/envelope.
+### Prepare a development shell
+
+If you plan to use `--warm devshell`, set `flake_mirror_cache_dir`.
+A guest without internet access can't fetch inputs such as `github:`
+references itself. The broker reads the checked-in lock file, fetches
+supported public inputs and serves them to the guest through the Nix
+cache. Private inputs that require authentication won't work. See
+[VM configuration](configuration.md#agent_vm) for cache settings and limits.
 
 ### Optional: `claude_proxy` block
 
-`writ agent run --model …` only reaches Anthropic via a broker-side
-proxy. Without it, the run fails with a proxy-not-configured error
-rather than the actual upstream call. Add a `claude_proxy` block under
-`vm_http`:
+To run Claude in a VM, add `claude_proxy` under `agent_vm.vm_http`.
+The broker uses this proxy to contact Anthropic. Without it, a Claude
+run fails before it reaches Anthropic.
 
 ```json
 "claude_proxy": {
@@ -434,14 +415,13 @@ writd
 # writd: listening on /run/user/1000/writ/writd.sock
 ```
 
-Leave that running in a terminal pane (or under your supervisor of
-choice — `systemd --user`, `launchd`, `tmux`, whatever). Restarting is
-cheap; the daemon keeps no in-memory state that isn't also in the
-audit DB.
+Leave the daemon running and open a second terminal for the next step.
 
 ## 6. Make a request
 
-In another shell:
+Replace `smaug123/writ` with a repository your installation can access.
+This example opens a Claude session, requests a token and closes the
+session.
 
 ```bash
 SESSION=$(writ open-session --label "first run" --agent claude)
@@ -454,10 +434,11 @@ echo "got a token, length ${#TOKEN}"
 writ close-session "$SESSION"
 ```
 
-If the daemon's running and your config is good, you should see a
-session UUID, then a `ghs_…` token printed to stdout, then nothing.
+You should see a session ID followed by the length of the token.
+The token stays in the shell variable `TOKEN`. Closing the session
+prints nothing on success.
 
-A real agent recipe looks like:
+For example, an agent can use a token for a Git operation.
 
 ```bash
 SESSION=$(writ open-session --label "fixing bug 42" --agent claude --model claude-opus-4-7)
@@ -467,8 +448,8 @@ git -c "http.extraheader=Authorization: Bearer $TOKEN" \
 writ close-session "$SESSION"
 ```
 
-The token is good for ~1 hour; if you need another action, ask for
-another credential. Each request is one row in the audit log.
+A token normally lasts about an hour. Ask for a new credential for each
+action so the audit log records each request separately.
 
 ## 7. Check the audit log
 
@@ -477,7 +458,7 @@ sqlite3 "${XDG_DATA_HOME:-$HOME/.local/share}/writ/audit/audit.db" \
   'SELECT request_id, request_json, decision_json FROM request ORDER BY received_at DESC LIMIT 5;'
 ```
 
-See [Audit log](audit-log.md) for the full schema and useful queries.
+See [Audit log](audit-log.md) for examples of how to read these records.
 
 ## Troubleshooting
 

@@ -1,41 +1,20 @@
-//! The plan workflow's transition relation, in one place.
+//! Which command can run next for a given plan?
 //!
-//! Everything the workflow knows about legality lives here:
-//! [`NotePresence`] is the observation, [`PlanState`] the position,
-//! [`PlanStage`] the event, [`derive_state`] the parse, and [`allows`] the
-//! relation. Call sites ask; they do not re-derive.
+//! Use [`derive_state`] to find out how far the plan has progressed, then
+//! [`allows`] to check a proposed action. For example, a review alone doesn’t
+//! authorise an agent to implement a plan. The operator must accept it first.
 //!
-//! **Corruption is defined by the relation, not listed separately.**
-//! A note set is [`PlanState::Corrupt`] exactly when no legal sequence
-//! of stages from [`PlanState::Absent`] could have produced it. That
-//! makes the corruption detector and the gate two readings of one
-//! definition rather than two encodings that can drift, and it is what
-//! `reachable_presences_are_exactly_the_non_corrupt_states` checks by
-//! walking the relation with a reference implementation that never
-//! consults [`PlanState::presence`].
+//! ```rust
+//! use bailiff::bailiff_plan_state::{PlanStage, PlanState, allows};
 //!
-//! **The write-side `AlreadyRecorded` errors stay.** The relation makes
-//! `Decide` illegal from `Accepted`/`Rejected`, `Review` from
-//! `Reviewed`, and a repeated `Submit` from anything but `Absent`, but
-//! [`writ::notes_repo::NotesRepo::write_note_if_absent`] keeps refusing
-//! a second write at an occupied seed. That is the unkillable layer, in
-//! the same sense as the approve path's SQL triggers: the repo should
-//! refuse a contradiction even if every Rust caller above it is wrong.
+//! assert!(allows(PlanState::Reviewed, PlanStage::Implement).is_err());
+//! assert!(allows(PlanState::Accepted, PlanStage::Implement).is_ok());
+//! ```
 
 use crate::bailiff_decision::Decision;
 
-/// Declare an enum together with its exhaustive `ALL` list and its
-/// stable lowercase wire spelling, from one variant⇒literal table.
-///
-/// The list and the variants are generated from the same tokens, so
-/// `ALL` cannot fall behind a newly-added variant — which matters here
-/// because every property in this module quantifies over `ALL`, and an
-/// `ALL` missing a variant would silently weaken all of them at once.
-/// `crates/writ-audit/src/git_push/approve_attempt.rs` has a
-/// near-identical macro. The two are not shared: `bailiff` depends on `writ`, which
-/// depends on `writ-audit`, so exporting one across that chain would
-/// leak an audit-crate internal to a product-layer crate to save
-/// twenty lines.
+// Generate ALL alongside the enum so the tests and state checks visit every
+// variant, including any we add later.
 macro_rules! plan_enum {
     (
         $(#[$meta:meta])*
@@ -56,8 +35,7 @@ macro_rules! plan_enum {
         }
 
         impl $name {
-            /// Every variant, in declaration order. Generated from the
-            /// variant list itself, so it is exhaustive by construction.
+            /// All variants in declaration order.
             pub const ALL: &'static [Self] = &[ $( Self::$variant, )+ ];
 
             /// Stable lowercase spelling for CLI output and error text.
@@ -76,37 +54,25 @@ macro_rules! plan_enum {
     };
 }
 
-/// Which of the four per-plan notes exist, plus the decision's outcome
-/// when there is one. The whole observation the transition relation
-/// needs, and the only input [`derive_state`] takes.
-///
-/// This is the parse-don't-validate boundary: readers turn git state
-/// into a `NotePresence` once, and everything downstream reasons about
-/// the position rather than re-reading notes. `decision` is
-/// `Option<Decision>` rather than a `bool` because the outcome is what
-/// splits the workflow — `Accepted` and `Rejected` are different
-/// positions, not one position with a flag.
+/// The notes present for one plan and, if someone has decided on it, the
+/// outcome. [`derive_state`] needs only this information.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct NotePresence {
-    /// Whether the plan's ref exists at all.
-    ///
-    /// Distinguishes "this id has never been touched" from "a ref
-    /// exists but carries none of the four recognised notes" — an
-    /// empty notes commit left by manual repair, say. Both have an
-    /// empty note set, but only the first is [`PlanState::Absent`];
-    /// the second is an anomaly, and letting `submit` run against it
-    /// would write into a ref whose existing contents nobody has
-    /// explained. Without this field the two collapse.
+    /// Whether the plan has a Git ref. An existing ref without a submission
+    /// is a sign of corruption. An unused ID has no ref at all.
     pub ref_exists: bool,
+    /// Whether a planner has submitted a plan.
     pub submission: bool,
+    /// The operator’s verdict, if recorded.
     pub decision: Option<Decision>,
+    /// Whether a reviewer has reported back.
     pub review: bool,
+    /// Whether the plan has a first implementation attempt.
     pub implement: bool,
 }
 
 impl NotePresence {
-    /// Nothing recorded at all, not even a ref — the position a plan
-    /// id occupies before `submit`.
+    /// An unused plan ID, with no ref or notes.
     pub const NONE: Self = Self {
         ref_exists: false,
         submission: false,
@@ -117,69 +83,49 @@ impl NotePresence {
 }
 
 plan_enum! {
-    /// Where a plan stands, derived from its note set by [`derive_state`].
-    ///
-    /// The progression is `Absent` → `Submitted` → `Reviewed` →
-    /// (`Accepted` | `Rejected`) → `Implemented`, with `Rejected`
-    /// terminal and `Corrupt` off to the side.
-    ///
-    /// Review precedes the decision because reviewer feedback is an
-    /// *input* to it, not to execution, which is also why
-    /// `submit_implement` deliberately keeps the review note out of
-    /// the implementer's prompt.
+    /// How far a plan has progressed. After review, an operator can accept
+    /// the plan or reject it. Only accepted plans can be implemented.
     pub enum PlanState {
-        /// No notes at all. A plan id that has never been submitted;
-        /// the only position from which [`PlanStage::Submit`] is legal.
-        ///
-        /// Distinct from `Corrupt`, which the pre-slice-1 derivation
-        /// conflated with it: "nothing has happened yet" and "notes
-        /// exist in an impossible combination" call for opposite
-        /// operator responses.
+        /// This ID is available for a new plan.
         Absent => "absent",
-        /// A note set no legal stage sequence could have produced —
-        /// for example a decision without a submission, or an
-        /// implement note on a plan that was never reviewed. Reachable
-        /// only by manual repo surgery, and denies every stage.
+        /// The notes record an impossible history, such as a decision without
+        /// a submission. Bailiff refuses to run any stage.
         Corrupt => "corrupt",
-        /// Submission attached, awaiting review.
+        /// A planner has submitted a plan for review.
         Submitted => "submitted",
-        /// Submitted and reviewed; the reviewer's findings are
-        /// recorded and the plan is awaiting an operator verdict.
+        /// A reviewer has reported back. The operator can now decide.
         Reviewed => "reviewed",
-        /// Reviewed and accepted, awaiting implementation.
+        /// The operator accepted the plan. It’s ready for its first
+        /// implementation attempt.
         Accepted => "accepted",
-        /// Reviewed and rejected. Terminal: bailiff does no
-        /// auto-anything, so the operator submits a fresh plan.
+        /// The operator rejected the plan. To try again, submit a new plan.
         Rejected => "rejected",
-        /// Implemented. Terminal.
+        /// At least one implementer has run. Further attempts are allowed up
+        /// to the per-plan limit.
         Implemented => "implemented",
     }
 }
 
 plan_enum! {
-    /// The four workflow events, one per mutating verb.
+    /// An action that adds a note to a plan’s history.
     pub enum PlanStage {
+        /// Ask a planner to draft a plan.
         Submit => "submit",
+        /// Record the operator’s acceptance or rejection.
         Decide => "decide",
+        /// Ask a reviewer to assess the submitted plan.
         Review => "review",
+        /// Run an implementer on the accepted plan.
         Implement => "implement",
     }
 }
 
 impl PlanState {
-    /// The note set this state corresponds to, or `None` for
-    /// [`PlanState::Corrupt`] (which is *every* other note set, so it
-    /// has no single presence).
-    ///
-    /// Read as the inverse of [`derive_state`]. It is a second encoding of
-    /// the workflow's shape — [`PlanStage::legal_predecessors`] is the
-    /// first — and the two are bound by
-    /// `presence_agrees_with_the_transition_relation`, which walks the
-    /// relation and checks each move lands on the successor's presence.
-    /// Duplication that cannot silently diverge is a different animal
-    /// from duplication that can.
+    /// The notes you’d expect to find for a plan in this state. Returns
+    /// `None` for [`PlanState::Corrupt`] because many combinations of notes
+    /// can be inconsistent.
     pub const fn presence(self) -> Option<NotePresence> {
-        const fn p(
+        const fn submitted_plan(
             decision: Option<Decision>,
             review: bool,
             implement: bool,
@@ -195,21 +141,17 @@ impl PlanState {
         match self {
             PlanState::Corrupt => None,
             PlanState::Absent => Some(NotePresence::NONE),
-            PlanState::Submitted => p(None, false, false),
-            PlanState::Reviewed => p(None, true, false),
-            PlanState::Accepted => p(Some(Decision::Accepted), true, false),
-            PlanState::Rejected => p(Some(Decision::Rejected), true, false),
-            PlanState::Implemented => p(Some(Decision::Accepted), true, true),
+            PlanState::Submitted => submitted_plan(None, false, false),
+            PlanState::Reviewed => submitted_plan(None, true, false),
+            PlanState::Accepted => submitted_plan(Some(Decision::Accepted), true, false),
+            PlanState::Rejected => submitted_plan(Some(Decision::Rejected), true, false),
+            PlanState::Implemented => submitted_plan(Some(Decision::Accepted), true, true),
         }
     }
 
-    /// Position along the workflow's progression, or `None` for
-    /// [`PlanState::Corrupt`], which is not on it.
-    ///
-    /// Used to tell "this stage has not become legal yet" from "this
-    /// stage was already passed" — two refusals with opposite
-    /// remedies. `Accepted` and `Rejected` share a rank because they
-    /// are the same step's two outcomes.
+    /// How many distinct stages have run, starting at zero for an unused plan
+    /// ID. Acceptance and rejection both count as a decision. Repeated
+    /// implementation attempts count once. A corrupt history has no rank.
     pub const fn rank(self) -> Option<u8> {
         match self {
             PlanState::Corrupt => None,
@@ -221,10 +163,9 @@ impl PlanState {
         }
     }
 
-    /// The stage that may run next, or `None` from a terminal or
-    /// corrupt position. Powers the "run `bailiff plan X` first" hint
-    /// in [`IllegalTransition`]'s message, so no call site hand-writes
-    /// a remedy.
+    /// The next action, or `None` if the plan was rejected or its history is
+    /// corrupt. For an implemented plan this returns [`PlanStage::Implement`]
+    /// again, without checking the attempt count.
     pub fn next_stage(self) -> Option<PlanStage> {
         PlanStage::ALL
             .iter()
@@ -234,19 +175,8 @@ impl PlanState {
 }
 
 impl PlanStage {
-    /// Every state from which this stage may run.
-    ///
-    /// Every stage but one has a single legal predecessor. `Implement`
-    /// has two, because it is **repeatable**: fan-out is N implementer
-    /// runs on one accepted plan, so a plan that is already
-    /// `Implemented` may take another attempt.
-    ///
-    /// That repeatability is the one place the workflow is not a chain,
-    /// and it is why
-    /// `legal_stages_except_implement_never_repeat_from_the_state_they_produce`
-    /// is scoped to the other three — see
-    /// `implement_is_the_one_repeatable_stage`, which pins that
-    /// `Implement` is the only exemption.
+    /// The states in which you can start this stage. Only
+    /// [`PlanStage::Implement`] can run again after it finishes.
     pub const fn legal_predecessors(self) -> &'static [PlanState] {
         match self {
             PlanStage::Submit => &[PlanState::Absent],
@@ -258,14 +188,11 @@ impl PlanStage {
 }
 
 impl PlanStage {
-    /// Did `state` already pass this stage?
+    /// Whether this plan has progressed too far to run the stage. For
+    /// example, you can’t review a plan again after the operator accepts it.
     ///
-    /// True when the plan is strictly beyond every position from which
-    /// the stage could have run — which is exactly the repeated-command
-    /// case (`decide` from `accepted`, `review` from `reviewed`,
-    /// `implement` from `implemented`, `submit` from anything). No
-    /// later stage can make such a request legal, so the remedy is a
-    /// fresh plan, not "run X first".
+    /// A `false` answer can also mean the stage is premature or the plan is
+    /// corrupt. Use [`allows`] to check whether the stage can run now.
     pub fn already_passed_from(self, state: PlanState) -> bool {
         let Some(rank) = state.rank() else {
             return false;
@@ -277,11 +204,8 @@ impl PlanStage {
     }
 }
 
-/// Parse a note set into the plan's position.
-///
-/// Total: every one of the 48 possible `NotePresence` values maps to
-/// exactly one [`PlanState`], and the 42 that no legal stage sequence
-/// can produce map to [`PlanState::Corrupt`].
+/// Read the plan’s state from its notes. If no sequence of actions could have
+/// produced those notes, return [`PlanState::Corrupt`].
 pub fn derive_state(presence: &NotePresence) -> PlanState {
     PlanState::ALL
         .iter()
@@ -290,7 +214,8 @@ pub fn derive_state(presence: &NotePresence) -> PlanState {
         .unwrap_or(PlanState::Corrupt)
 }
 
-/// The relation: may `stage` run from `state`?
+/// Check whether `stage` can run in `state`. This checks the order of stages
+/// only. The caller must still check the limit on implementation attempts.
 pub fn allows(state: PlanState, stage: PlanStage) -> Result<(), IllegalTransition> {
     if stage.legal_predecessors().contains(&state) {
         Ok(())
@@ -299,20 +224,13 @@ pub fn allows(state: PlanState, stage: PlanStage) -> Result<(), IllegalTransitio
     }
 }
 
-/// A stage was asked for from a position that does not permit it.
-///
-/// Deliberately plan-agnostic: workflows wrap it in their own error
-/// enum alongside the `plan_id`, matching how every other bailiff
-/// error carries the id. The message names both the blocked stage's
-/// requirement and — via [`PlanState::next_stage`] — the operator's
-/// actual next command, so no verb hand-writes its own remedy text.
-/// `Display` is hand-written rather than `thiserror`-derived because
-/// the message is computed from the relation (the requirement list and
-/// the remedy are both looked up, not spelled out), and `#[error]`'s
-/// format string cannot call a method on `self`.
+/// The requested action can’t run in the plan’s current state. The error
+/// message explains what the stage requires and what to do next.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct IllegalTransition {
+    /// The state found when reading the plan’s notes.
     pub state: PlanState,
+    /// The action the caller requested.
     pub stage: PlanStage,
 }
 
@@ -331,16 +249,14 @@ impl std::fmt::Display for IllegalTransition {
             self.state, self.stage,
         )?;
         match self.state {
-            // Corrupt has no next stage *and* is not terminal-by-
-            // progression: the note set is impossible, so the remedy is
-            // repair, not "submit a fresh plan".
+            // An impossible history needs inspection before any further
+            // action.
             PlanState::Corrupt => f.write_str(
                 "this plan's note set is one no legal sequence of stages could have produced; \
                  inspect it with `bailiff plan show` before doing anything else",
             ),
-            // Repeated command. Pointing at the *next* stage here would
-            // be actively misleading: running it cannot make this
-            // request legal.
+            // Running the next stage can’t make a completed stage available
+            // again.
             _ if self.stage.already_passed_from(self.state) => write!(
                 f,
                 "this plan is already past `{}`; bailiff does not re-run a stage — submit a \

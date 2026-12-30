@@ -1,8 +1,6 @@
-//! The built `writ-agent-vm-pf-helper` answers `protocol-version` on stdout
-//! with exactly what the host-side parser accepts: this is the seam the
-//! daemon's locked-profile admission will read, so it is exercised end to end
-//! through the real binary (`main`, `println!`, telemetry init and all), not
-//! only through the dispatch function the bin's unit tests call.
+//! Run the built `writ-agent-vm-pf-helper protocol-version` command and parse its
+//! output as the daemon does. An extra log line on stdout would break this
+//! exchange even if the command returned the right version.
 
 use std::process::{Command, Stdio};
 

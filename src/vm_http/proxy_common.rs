@@ -1,12 +1,10 @@
-//! Shared helpers used by both the Claude and OpenAI VM HTTP proxies.
+//! Relay a guest's requests to a model provider using the broker's credentials.
 //!
-//! Anything in here is identical between the two backends — request-target
-//! parsing, JSON-streaming detection, the upstream content-type allowlist,
-//! the chunked upstream body reader, and the carrier types used to hand a
-//! buffered fetch or a streaming upstream response back to the dispatcher.
-//! Backend-specific routing, authentication, and audit shape are selected
-//! through the `ProxyBackend` trait; the orchestration logic that follows
-//! the request all the way to the upstream and back lives here generically.
+//! [`ProxyBackend`] defines the routes, allowed headers and authentication for
+//! each provider. The shared proxy checks the request, records it and sends it
+//! upstream. For a buffered response the broker knows the outcome before
+//! replying. For a stream it can record the final byte count only when the
+//! response ends.
 
 use std::borrow::Cow;
 use std::future::Future;
@@ -40,28 +38,21 @@ use super::{
 
 const ANTHROPIC_OAUTH_BETA_HEADER_VALUE: &str = "oauth-2025-04-20";
 
-/// Resolved upstream authentication for a single proxy request.
-///
-/// Each backend resolves its scheme-specific config (a static API key,
-/// a refreshed OAuth bundle) into one of these variants, and the
-/// request builder applies the wire-level headers in one place. New
-/// auth shapes are added here, not in the per-backend builder paths.
+/// Credentials and headers the broker will use for one upstream request.
 pub(super) enum UpstreamAuth {
     /// `x-api-key: <secret>`. Used by Claude with a static Anthropic API key.
     XApiKey(String),
-    /// `Authorization: Bearer <secret>`. Used for OpenAI API keys and for
-    /// Claude's plain-bearer auth shape.
+    /// A static bearer token, such as an OpenAI API key.
     Bearer(String),
-    /// `Authorization: Bearer <secret>` plus `anthropic-beta: oauth-…`.
-    /// Used by Claude's OAuth (Claude-Code-style) auth shape.
+    /// An Anthropic OAuth token sent with the OAuth beta header.
     AnthropicOauth(String),
-    /// ChatGPT-login OAuth: bearer access token plus the
-    /// `ChatGPT-Account-ID` and (when applicable) `X-OpenAI-Fedramp`
-    /// headers expected by the Responses API.
+    /// A ChatGPT access token with the account ID and, where applicable, the
+    /// FedRAMP header.
     ChatgptOauth(ChatgptUpstreamHeaders),
 }
 
 impl UpstreamAuth {
+    /// Add the provider's authentication headers to a single request.
     pub(super) fn apply_to(self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         match self {
             UpstreamAuth::XApiKey(secret) => builder.header("x-api-key", secret),
@@ -83,10 +74,8 @@ impl UpstreamAuth {
     }
 }
 
-/// Strip the query string from a request target.
-///
-/// We forward path-only requests upstream so the guest cannot expand the
-/// surface area beyond what the broker has explicitly classified.
+/// Return only the path. The guest cannot add upstream options through a query
+/// string.
 pub(super) fn proxy_target_path(target: &str) -> &str {
     target
         .split_once('?')
@@ -109,9 +98,7 @@ pub(super) fn id_after_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str
     Some(suffix)
 }
 
-/// The canonical spelling in `table` that `raw` names, ignoring case.
-/// Backends keep their response-header allowlists as tables of canonical
-/// names and answer [`ProxyBackend::response_header_name`] through this.
+/// Find a header in `table` ignoring case and return the spelling from the table.
 pub(super) fn canonical_header_name(raw: &str, table: &[&'static str]) -> Option<&'static str> {
     table
         .iter()
@@ -119,10 +106,8 @@ pub(super) fn canonical_header_name(raw: &str, table: &[&'static str]) -> Option
         .find(|name| name.eq_ignore_ascii_case(raw))
 }
 
-/// The request headers every backend forwards: the content negotiation
-/// trio, and nothing that could steer upstream auth, billing scope or
-/// feature flags. A backend allowlists more by matching before falling
-/// through to this.
+/// Both providers accept `Content-Type`, `Accept` and `User-Agent` from the
+/// guest. A provider must opt in to any other header.
 pub(super) fn common_forward_header_name(raw: &str) -> Option<reqwest::header::HeaderName> {
     if raw.eq_ignore_ascii_case("content-type") {
         return Some(reqwest::header::CONTENT_TYPE);
@@ -136,8 +121,8 @@ pub(super) fn common_forward_header_name(raw: &str) -> Option<reqwest::header::H
     None
 }
 
-/// A denial the proxy answers itself, before any upstream call: a 502 with
-/// `body` for the guest and `label` for the audit row.
+/// Build a 502 response for a credential failure before contacting the provider.
+/// The guest sees `body` and the audit log records `label`.
 pub(super) fn auth_failure(body: &'static str, label: &'static str) -> ProxyFetch {
     let response = VmHttpResponse::text(VmHttpStatus::BadGateway, body);
     ProxyFetch {
@@ -149,10 +134,8 @@ pub(super) fn auth_failure(body: &'static str, label: &'static str) -> ProxyFetc
     }
 }
 
-/// The guest's request headers that `B` allowlists, in request order, each
-/// at most once: a header the allowlist admits twice (in any spelling) is
-/// refused rather than silently deduplicated, since the two values could
-/// disagree.
+/// Keep permitted headers in request order. Reject a duplicate even if the names
+/// differ in case, since the values could disagree.
 pub(super) fn forward_allowlisted<B: ProxyBackend>(
     headers: &[VmHttpHeader],
     auth_kind: B::AuthKind,
@@ -172,11 +155,8 @@ pub(super) fn forward_allowlisted<B: ProxyBackend>(
     Ok(forwarded)
 }
 
-/// Inspect a request body for `{"stream": true}` at the top level.
-///
-/// Used to decide whether to forward the upstream response as a streamed
-/// hyper body or buffer it. Anything other than `true` (missing field,
-/// invalid JSON) means buffer.
+/// Stream only when the request is a JSON object with `"stream": true` at the top
+/// level. Invalid JSON or a missing field selects a buffered reply.
 pub(super) fn proxy_request_wants_streaming(body: &[u8]) -> bool {
     serde_json::from_slice::<serde_json::Value>(body)
         .ok()
@@ -184,10 +164,8 @@ pub(super) fn proxy_request_wants_streaming(body: &[u8]) -> bool {
         .unwrap_or(false)
 }
 
-/// Map an upstream response's `Content-Type` to the small allowlist of
-/// types we relay back to the guest. Anything off the allowlist is
-/// normalised to `application/json` to keep the guest-facing surface
-/// predictable.
+/// Return the content type to send to the guest, defaulting to `application/json`
+/// for missing or unrecognised types.
 pub(super) fn proxy_response_content_type(response: &reqwest::Response) -> &'static str {
     let Some(content_type) = response
         .headers()
@@ -216,10 +194,8 @@ pub(super) fn proxy_response_content_type(response: &reqwest::Response) -> &'sta
     }
 }
 
-/// Failure reading the upstream proxy response body up to a configured cap.
-///
-/// Both variants record the number of bytes already accepted so the audit
-/// log captures partial-read sizes.
+/// Why the proxy stopped reading a buffered response and how many bytes it had
+/// accepted at that point.
 #[derive(Debug, thiserror::Error)]
 pub(super) enum ProxyUpstreamBodyError {
     #[error("upstream response body read failed after {bytes_read} bytes: {source}")]
@@ -232,6 +208,7 @@ pub(super) enum ProxyUpstreamBodyError {
 }
 
 impl ProxyUpstreamBodyError {
+    /// The failure description for the audit log.
     pub(super) fn audit_error_label(&self) -> &'static str {
         match self {
             Self::Request { .. } => "upstream body read failed",
@@ -239,6 +216,7 @@ impl ProxyUpstreamBodyError {
         }
     }
 
+    /// Bytes accepted before this failure.
     pub(super) fn bytes_read(&self) -> u64 {
         match self {
             Self::Request { bytes_read, .. } | Self::ResponseTooLarge { bytes_read, .. } => {
@@ -248,8 +226,7 @@ impl ProxyUpstreamBodyError {
     }
 }
 
-/// Read an upstream response body into memory, bailing out as soon as
-/// the configured `max` byte count would be exceeded.
+/// Buffer at most `max` bytes. Stop when a chunk would exceed the limit.
 pub(super) async fn read_upstream_body_bounded(
     mut response: reqwest::Response,
     max: ByteSize,
@@ -281,144 +258,95 @@ pub(super) async fn read_upstream_body_bounded(
     Ok(body)
 }
 
-/// Human-readable backend label for diagnostic logging on the streaming
-/// path. Implementations are zero-sized markers; the trait is implemented at
-/// the type level so dispatch is static.
-///
-/// (The streaming *outcome* row is now written by completing the audit guard
-/// threaded into [`ProxyStreamBody`], not by a trait method here.)
+/// Identify the provider in streaming diagnostics.
 pub(super) trait ProxyAudit: 'static {
     /// Human-readable backend label for diagnostic logging.
     const DISPLAY_NAME: &'static str;
 }
 
-/// Common configuration accessors the generic VM HTTP proxy service
-/// reads from a backend's per-provider config. Per-backend configs
-/// expose more (auth secrets, request caps, anthropic-version, ChatGPT
-/// refresh URL) via inherent methods; this trait only carries what the
-/// generic transport layer needs.
+/// Settings both providers use to build HTTP requests and bound replies.
 pub(super) trait ProxyBackendConfig: Clone + Send + Sync + 'static {
+    /// Base URL for this provider's API paths.
     fn upstream_base_url(&self) -> &UpstreamBaseUrl;
+    /// Timeout used for connecting and for each read.
     fn timeout(&self) -> std::time::Duration;
+    /// Maximum body size for both buffered and streaming responses.
     fn max_response_bytes(&self) -> ByteSize;
 }
 
-/// Per-backend behaviour the VM HTTP proxy dispatcher relies on.
-///
-/// Implementations are zero-sized types (one per upstream provider)
-/// that select a target/route classification, an auth-shape selector,
-/// a header allowlist, an upstream-URL shape, an auth-resolution
-/// strategy, and the audit-record types. Audit-log selection for the
-/// streaming-Drop path is inherited via the `ProxyAudit` supertrait,
-/// so a single backend marker carries every per-provider decision the
-/// dispatcher needs to make.
+/// Rules for sending a guest request to one provider. The provider selects its
+/// routes, credentials, allowed headers and audit tables. [`VmHttpProxyService`]
+/// handles the HTTP exchange.
 pub(super) trait ProxyBackend: ProxyAudit + Sized {
-    /// The audit-log route enum the backend classifies a target into
-    /// (e.g., `ClaudeProxyAuditRoute`).
+    /// Route to record in this provider's audit table.
     type Route: Copy + Send + 'static;
-    /// The auth-shape selector this backend supports (e.g.,
-    /// `VmHttpClaudeProxyAuthKind`).
+    /// How the broker uses the stored credential.
     type AuthKind: Copy;
-    /// Per-provider config carrying the upstream URL, timeouts, the
-    /// auth secret, and any backend-specific knobs.
+    /// Connection settings and options specific to the provider.
     type Config: ProxyBackendConfig;
-    /// Per-service in-memory state that does not belong on `Config`.
-    /// Today this is the ChatGPT-OAuth refresh authority for the
-    /// OpenAI backend and `()` for Claude.
+    /// State shared by requests, such as the ChatGPT token refresh service.
     type Extras: Clone + Send + Sync + 'static;
 
-    /// The audit `(request, outcome)` table pair this backend records into. Tied
-    /// to `Self::Route` so the generic [`broker_effect`](super::broker_effect)
-    /// driver can begin a `ProxyRequestRecord` and complete a `ProxyOutcomeRecord`
-    /// through the shared guard.
+    /// Tables for requests to this provider and their outcomes.
     type AuditTable: for<'a> EffectAuditTable<
             RequestRow<'a> = ProxyRequestRecord<'a, Self::Route>,
             OutcomeRow<'a> = ProxyOutcomeRecord<'a>,
             Key = RequestId,
         >;
 
-    /// Body returned to the guest when the upstream call fails (e.g.
-    /// connection error, body read failure). One per backend so the
-    /// guest can tell `Claude proxy upstream failed` from
-    /// `OpenAI proxy upstream failed`.
+    /// What to tell the guest if a request to the provider fails.
     const UPSTREAM_FAIL_BODY: &'static str;
-    /// Audit decision reason recorded when a guest hits a path the
-    /// backend classifies but does not actually proxy.
+    /// Why the broker refused a recognised but unsupported route.
     const UNSUPPORTED_ROUTE_REASON: &'static str;
-    /// `kind = …` field on the tracing record emitted when a request
-    /// audit-write fails.
+    /// Log label when the request cannot be recorded.
     const REQUEST_AUDIT_KIND: &'static str;
-    /// `kind = …` field on the tracing record emitted when an outcome
-    /// audit-write fails.
+    /// Log label when a buffered outcome cannot be recorded.
     const OUTCOME_AUDIT_KIND: &'static str;
-    /// `kind = …` field on the tracing record emitted when a *streaming*
-    /// outcome audit-write fails (from the stream body's `Drop`, after the
-    /// response head is already committed). Distinct from
-    /// [`OUTCOME_AUDIT_KIND`](Self::OUTCOME_AUDIT_KIND) so the diagnostic still
-    /// names the streaming path.
+    /// Log label when recording a stream's outcome fails after the broker has
+    /// already sent the response headers.
     const STREAMING_OUTCOME_AUDIT_KIND: &'static str;
-    /// `kind = …` field on the tracing record emitted when the *coalesced*
-    /// request+outcome write for a locally-generated response fails
-    /// ([`record_proxy_local_response`]). Distinct from the two-phase kinds
-    /// because one commit failed, not one half of a pair — there is no partial
-    /// state to go looking for.
+    /// Log label when the single transaction recording a local response fails.
+    /// Neither audit row was committed.
     const LOCAL_RESPONSE_AUDIT_KIND: &'static str;
 
-    /// Classify a guest-facing request target into one of this
-    /// backend's audit routes, or `None` if the target is not a proxy
-    /// request for this backend.
+    /// Return the route to audit or `None` for a target outside this proxy.
     fn classify_proxy_target(target: &str) -> Option<Self::Route>;
 
-    /// Whether the target belongs to this backend at all. Defaulted
-    /// via `classify_proxy_target` so backend impls only state the
-    /// classification once.
+    /// Does the target belong to this proxy, including requests it will refuse?
     fn is_proxy_target(target: &str) -> bool {
         Self::classify_proxy_target(target).is_some()
     }
 
-    /// Whether a classified route is one the broker will refuse rather
-    /// than forward. Used by the dispatcher to short-circuit before
-    /// any upstream call.
+    /// Should the broker refuse this route before contacting the provider?
     fn route_is_unsupported(route: Self::Route) -> bool;
 
-    /// HTTP method the broker uses on the upstream call for a
-    /// classified, supported route.
+    /// Which HTTP method to use when forwarding a supported request.
     fn route_method(route: Self::Route) -> reqwest::Method;
 
-    /// Map a guest-supplied request header name into the canonical
-    /// header name to forward upstream. Returning `None` drops the
-    /// header. The `auth_kind` argument is used because some headers
-    /// (e.g., `anthropic-beta`) are only forwarded for specific auth
-    /// shapes.
+    /// Return the header name to send upstream, or `None` to drop it. Some names,
+    /// such as `anthropic-beta`, depend on the authentication method.
     fn forward_header_name(
         raw: &str,
         auth_kind: Self::AuthKind,
     ) -> Option<reqwest::header::HeaderName>;
 
-    /// Map an upstream response header name into the canonical header
-    /// name to forward back to the guest. Returning `None` drops the
-    /// header.
+    /// Return the header name to send to the guest, or `None` to drop it.
     fn response_header_name(raw: &str) -> Option<&'static str>;
 
-    /// Compute the relative upstream path (joined onto
-    /// `Config::upstream_base_url`) for a guest request target, or
-    /// `None` if this backend would not actually proxy that target.
+    /// The path to join to the provider's base URL, or `None` if this proxy
+    /// cannot forward the target.
     fn relative_upstream_path(target: &str, config: &Self::Config) -> Option<Cow<'static, str>>;
 
-    /// Build the per-request list of forwarded headers from the
-    /// guest's request headers, applying the backend's allowlist and
-    /// any backend-injected header (e.g. Claude's `Anthropic-Version`).
+    /// Select permitted guest headers and add any supplied by the broker, such as
+    /// `anthropic-version`.
     fn forward_headers(
         request_headers: &[VmHttpHeader],
         config: &Self::Config,
     ) -> Result<Vec<ProxyForwardHeader>, &'static str>;
 
-    /// Build the per-service `Extras` value at construction time from the
-    /// validated config and the broker-wide state. Returning `Err` aborts
-    /// service construction. The OpenAI ChatGPT-OAuth path uses `broker_state`
-    /// to fetch (or lazily build, once) the *shared* refresh authority, so
-    /// every session observes the same in-memory token cache; Claude ignores
-    /// it and returns `()`.
+    /// Prepare the provider's shared state. For example, ChatGPT sessions share
+    /// the broker's token refresh service. An error prevents the proxy from
+    /// starting.
     fn build_extras<S>(
         broker_state: &Arc<BrokerState<S>>,
         config: &Self::Config,
@@ -426,10 +354,8 @@ pub(super) trait ProxyBackend: ProxyAudit + Sized {
     where
         S: SecretStore + Send + Sync + 'static;
 
-    /// Resolve the per-request upstream auth from the secret store and
-    /// any per-backend extras (e.g. the ChatGPT-OAuth refresh
-    /// authority). Errors carry a guest-facing failure response so the
-    /// caller does not need to know the per-backend failure shape.
+    /// Get the credentials for one upstream request or return the failure
+    /// response for the guest.
     fn resolve_upstream_auth<S>(
         config: &Self::Config,
         extras: &Self::Extras,
@@ -438,29 +364,25 @@ pub(super) trait ProxyBackend: ProxyAudit + Sized {
     where
         S: SecretStore + Send + Sync + ?Sized;
 
-    /// Wrap an opened `ProxyStream<Self>` into the carrier variant the
-    /// VM HTTP dispatcher uses. Today this is `VmHttpDispatch::ClaudeProxyStream`
-    /// or `VmHttpDispatch::OpenAiProxyStream`; the trait method keeps
-    /// the variant choice with the backend.
+    /// Wrap the stream in this provider's response variant.
     fn into_vm_http_dispatch(stream: ProxyStream<Self>) -> VmHttpDispatch;
 }
 
-/// Backend marker selecting the Claude proxy: its routing/header
-/// allowlist (via `ProxyBackend`) and its audit log (via `ProxyAudit`).
+/// Routes, credentials and audit records for Anthropic.
 pub(super) struct ClaudeBackend;
 
 impl ProxyAudit for ClaudeBackend {
     const DISPLAY_NAME: &'static str = "Claude";
 }
 
-/// Backend marker selecting the OpenAI proxy: its routing/header
-/// allowlist (via `ProxyBackend`) and its audit log (via `ProxyAudit`).
+/// Routes, credentials and audit records for OpenAI.
 pub(super) struct OpenAiBackend;
 
 impl ProxyAudit for OpenAiBackend {
     const DISPLAY_NAME: &'static str = "OpenAI";
 }
 
+/// What the broker has observed so far while relaying a stream.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(super) enum ProxyStreamState {
     Streaming,
@@ -469,15 +391,11 @@ pub(super) enum ProxyStreamState {
     OverMax,
 }
 
-/// The streaming response body. Holds the audit guard threaded in by the
-/// [`broker_effect`](super::broker_effect) driver: the `(request, outcome)` pair
-/// is completed from `Drop`, once the streamed byte count is known — the
-/// equivalent of the buffered path's `RecordedRequest::complete`, deferred to
-/// after the response head is already committed to the guest.
+/// A response whose outcome is still open. Dropping the body records how the
+/// stream ended and how many bytes the broker read.
 pub(super) struct ProxyStreamBody<B: ProxyBackend> {
     pub(super) inner: Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>,
-    /// The live guard for this effect's request row. `take`n in `Drop` and
-    /// completed with the streaming outcome. `None` only after that discharge.
+    /// The request guard, consumed once when the body is dropped.
     pub(super) guard: Option<RecordedRequest<B::AuditTable>>,
     pub(super) request_id: RequestId,
     pub(super) upstream_url: String,
@@ -512,13 +430,9 @@ impl<B: ProxyBackend> HyperBody for ProxyStreamBody<B> {
                     "vm http proxy streaming body read failed",
                 );
                 me.state = ProxyStreamState::UpstreamError;
-                // The 200 head is already committed, so the only way to signal
-                // failure to the guest is to abort the body: erroring here
-                // makes hyper tear down the chunked response without its
-                // terminating chunk, which a compliant client reads as an
-                // incomplete message rather than a clean EOF. Presenting a
-                // clean EOF would let the guest mistake a truncated stream for
-                // a complete upstream response.
+                // The HTTP status has already gone to the guest. Abort the body
+                // so hyper omits the final chunk. A clean end would tell the
+                // guest that this partial reply was complete.
                 Poll::Ready(Some(Err(std::io::Error::other(
                     "upstream body read failed",
                 ))))
@@ -532,9 +446,7 @@ impl<B: ProxyBackend> HyperBody for ProxyStreamBody<B> {
                 if ByteSize::from_bytes(new_len) > me.max_response_bytes {
                     me.response_bytes = new_len;
                     me.state = ProxyStreamState::OverMax;
-                    // Abort rather than ending the body cleanly, for the same
-                    // reason as the upstream-error arm above: a clean EOF would
-                    // present a truncated response as a complete one.
+                    // As for a read error, signal an incomplete reply.
                     return Poll::Ready(Some(Err(std::io::Error::other(
                         "upstream response too large",
                     ))));
@@ -561,12 +473,9 @@ impl<B: ProxyBackend> Drop for ProxyStreamBody<B> {
             ProxyStreamState::UpstreamError => Some("upstream body read failed"),
             ProxyStreamState::OverMax => Some("upstream response too large"),
         };
-        // Complete the audit pair with the streamed outcome. Best-effort by
-        // design: the response head (and often most of the body) has already
-        // reached the guest, so there is no HTTP status left to fail with. An
-        // audit-write failure is emitted under `AUDIT_WRITE_FAILURE_TARGET` and
-        // swallowed, leaving an unpaired request row for reconciliation — the
-        // same asymmetry the previous `ProxyAudit::record_outcome` path had.
+        // The guest already has the response headers, so we cannot change the
+        // status on failure. Log the error and leave the unmatched request for
+        // startup recovery.
         if let Err(err) = guard.complete(&ProxyOutcomeRecord {
             request_id: self.request_id,
             completed_at: UnixMillis::now(),
@@ -587,18 +496,13 @@ impl<B: ProxyBackend> Drop for ProxyStreamBody<B> {
     }
 }
 
-/// One forwarded request header. Which headers are forwarded is the
-/// backend's [`ProxyBackend::forward_header_name`]; the carrier is shared.
+/// One header selected for the upstream request.
 pub(super) struct ProxyForwardHeader {
     pub(super) name: reqwest::header::HeaderName,
     pub(super) value: reqwest::header::HeaderValue,
 }
 
-/// A buffered upstream fetch result.
-///
-/// Identical between backends: the only thing that varies is which audit
-/// log the dispatcher records the outcome to, and that is decided by the
-/// caller, not this struct.
+/// A buffered response and the information needed to record its outcome.
 #[derive(Debug)]
 pub(super) struct ProxyFetch {
     pub(super) response: VmHttpResponse,
@@ -608,10 +512,7 @@ pub(super) struct ProxyFetch {
     pub(super) error: Option<&'static str>,
 }
 
-/// A streaming upstream response opened by `fetch_stream` but not yet paired
-/// with an audit guard. The [`broker_effect`](super::broker_effect) driver holds
-/// the guard until `perform` returns; [`into_stream`](Self::into_stream) then
-/// threads it in to produce the guest-facing [`ProxyStream`].
+/// An open upstream response waiting for the request's audit guard.
 pub(super) struct PendingProxyStream<B: ProxyBackend> {
     pub(super) request_id: RequestId,
     pub(super) response: reqwest::Response,
@@ -624,9 +525,7 @@ pub(super) struct PendingProxyStream<B: ProxyBackend> {
 }
 
 impl<B: ProxyBackend> PendingProxyStream<B> {
-    /// Attach the live audit guard, producing the carrier the dispatcher relays.
-    /// The guard is threaded into the eventual [`ProxyStreamBody`] and completed
-    /// when it drops.
+    /// Attach the audit guard before handing the stream to the dispatcher.
     pub(super) fn into_stream(self, guard: RecordedRequest<B::AuditTable>) -> ProxyStream<B> {
         ProxyStream {
             pending: self,
@@ -635,30 +534,26 @@ impl<B: ProxyBackend> PendingProxyStream<B> {
     }
 }
 
-/// A streaming upstream response that has been opened and paired with its audit
-/// guard, ready to relay to the guest. Built only by
-/// [`PendingProxyStream::into_stream`], so a streaming response always carries a
-/// live guard — the guard is completed from [`ProxyStreamBody`]'s `Drop` once the
-/// byte count is known.
+/// An upstream response ready to relay. It carries the audit guard until the
+/// stream ends.
 pub(crate) struct ProxyStream<B: ProxyBackend> {
     pending: PendingProxyStream<B>,
     guard: RecordedRequest<B::AuditTable>,
 }
 
 impl<B: ProxyBackend> ProxyStream<B> {
-    /// The request id of the effect this stream audits — the guard's key. Used
-    /// by the streaming proxy tests to correlate the deferred outcome row.
+    /// The ID shared by this request and its eventual outcome.
     #[cfg(test)]
     pub(super) fn request_id(&self) -> RequestId {
         self.pending.request_id
     }
 
-    /// The HTTP status already committed on the response head (used for
-    /// request logging before the body drains).
+    /// Status available to the request log before the body has finished.
     pub(super) fn upstream_status(&self) -> u16 {
         self.pending.upstream_status
     }
 
+    /// Build an HTTP response that records its outcome when the body is dropped.
     pub(super) fn into_hyper_response(
         self,
     ) -> http::Response<UnsyncBoxBody<Bytes, std::io::Error>> {
@@ -686,13 +581,8 @@ impl<B: ProxyBackend> ProxyStream<B> {
     }
 }
 
-/// Generic VM HTTP proxy service. The backend type-parameter `B`
-/// chooses the routing/header allowlist, the upstream URL shape, the
-/// auth-resolution strategy, and the audit-record shape; everything
-/// else (the reqwest client, the request-buffering and streaming code
-/// paths, the upstream body cap) is identical across providers and
-/// lives here. Per-backend callers reach this type through the
-/// `VmHttpClaudeProxyService` / `VmHttpOpenAiProxyService` aliases.
+/// Send requests to provider `B` using credentials from store `S`. Both buffered
+/// and streamed responses obey the configured size limit.
 pub(super) struct VmHttpProxyService<B: ProxyBackend, S: SecretStore + Send + Sync + 'static> {
     pub(super) broker_state: Arc<BrokerState<S>>,
     pub(super) config: B::Config,
@@ -702,18 +592,15 @@ pub(super) struct VmHttpProxyService<B: ProxyBackend, S: SecretStore + Send + Sy
 }
 
 impl<B: ProxyBackend, S: SecretStore + Send + Sync + 'static> VmHttpProxyService<B, S> {
+    /// Prepare the client and any provider-specific state. The client never
+    /// follows upstream redirects.
     pub(super) fn new(
         broker_state: Arc<BrokerState<S>>,
         config: B::Config,
     ) -> Result<Self, reqwest::Error> {
-        // Refuse to follow redirects. The proxy attaches the host's upstream
-        // credential (a static `x-api-key`, an OAuth bearer) to every request,
-        // and reqwest strips only the standard sensitive headers
-        // (`Authorization`, `Cookie`) on a cross-origin redirect — an
-        // `x-api-key` would survive the hop. Chasing an upstream 3xx whose
-        // `Location` points at another origin would therefore hand that
-        // origin the live host key. With redirects disabled a 3xx is relayed
-        // back to the guest verbatim and its `Location` is never fetched.
+        // A cross-origin redirect could take an `x-api-key` header to another
+        // server. Reqwest removes standard sensitive headers such as
+        // `Authorization` but cannot recognise every provider's credentials.
         let client = reqwest::Client::builder()
             .connect_timeout(config.timeout())
             .read_timeout(config.timeout())
@@ -729,8 +616,7 @@ impl<B: ProxyBackend, S: SecretStore + Send + Sync + 'static> VmHttpProxyService
         })
     }
 
-    /// The audit log this service records into — the driver's `begin_effect`
-    /// receiver.
+    /// Where the broker records requests and outcomes for this proxy.
     pub(super) fn audit(&self) -> &Arc<AuditLog> {
         &self.broker_state.audit
     }
@@ -946,26 +832,19 @@ fn collect_response_headers<B: ProxyBackend>(
     out
 }
 
-/// A pre-fetch decision computed by [`ProxyEffect::classify`]: either proceed to
-/// the upstream fetch with validated headers, or short-circuit with a local
-/// denial response whose outcome the driver still records.
+/// Whether to call the provider or return a refusal locally.
 enum ProxyPlan {
     /// Proceed to fetch upstream with these validated forward headers.
     Fetch { headers: Vec<ProxyForwardHeader> },
-    /// Short-circuit: the effect is denied locally (unsupported route, method
-    /// mismatch, or a header-validation failure). The driver records the
-    /// `(request, outcome)` deny pair from the response.
+    /// Record a refusal without contacting the provider.
     Deny {
         response: VmHttpResponse,
         error: Option<&'static str>,
     },
 }
 
-/// A proxy request modelled as a [`BrokeredEffect`]. The
-/// [`broker_effect`](super::broker_effect) driver begins the request row, calls
-/// [`perform`](BrokeredEffect::perform) to run (or short-circuit) the upstream
-/// call, and completes the outcome row — so a proxy response can never reach the
-/// guest without its audit pair. Replaces the former `route_proxy_request`.
+/// A request ready for auditing, including the decision to forward or refuse it.
+/// The broker records the request before making any upstream call.
 pub(super) struct ProxyEffect<'a, B: ProxyBackend, S: SecretStore + Send + Sync + 'static> {
     service: &'a VmHttpProxyService<B, S>,
     request: &'a VmHttpRequest,
@@ -974,15 +853,12 @@ pub(super) struct ProxyEffect<'a, B: ProxyBackend, S: SecretStore + Send + Sync 
     request_id: RequestId,
     received_at: UnixMillis,
     route: B::Route,
-    /// Owned decision the request row borrows (`Allow`, or `Deny` mirroring the
-    /// `plan`'s local denial).
+    /// The decision corresponding to `plan` for the request row.
     decision: ProxyAuditDecision,
     plan: ProxyPlan,
 }
 
-/// The owned outcome payload a proxy effect produces; [`to_record`](Self::to_record)
-/// borrows a `ProxyOutcomeRecord` out of it for the guard, so the row can borrow
-/// `upstream_url` after `perform`'s stack frame is gone.
+/// Details of the result to keep until the broker writes the outcome row.
 pub(super) struct ProxyOutcome {
     request_id: RequestId,
     http_status: u16,
@@ -1009,8 +885,7 @@ impl ProxyOutcome {
         }
     }
 
-    /// Split a buffered fetch into its outcome payload and the guest-facing
-    /// response, moving `upstream_url` out rather than cloning it.
+    /// Separate the response for the guest from the details for the audit log.
     fn from_fetch(request_id: RequestId, fetch: ProxyFetch) -> (Self, VmHttpResponse) {
         let ProxyFetch {
             response,
@@ -1048,10 +923,12 @@ where
     B: ProxyBackend,
     S: SecretStore + Send + Sync + 'static,
 {
-    /// Classify a proxy request into an effect: run the same pre-fetch validation
-    /// the former `route_proxy_request` did (route support, method, header
-    /// allowlist), captured as a `(decision, plan)` the driver records and acts
-    /// on. The caller has already confirmed the target is a proxy target for `B`.
+    /// Decide whether to forward a request by checking the route, method and
+    /// headers.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the target does not belong to provider `B`.
     pub(super) fn classify(
         service: &'a VmHttpProxyService<B, S>,
         session: &VmHttpSession,
@@ -1183,19 +1060,9 @@ fn deny_decision(reason: &str) -> ProxyAuditDecision {
     }
 }
 
-/// Record a locally-generated VM HTTP proxy response — an auth denial, an
-/// unsupported route, a method-not-allowed — and return it.
-///
-/// Both audit rows are written in **one commit**, through the shared coalesced
-/// guard writer. That is the right durability here precisely because this path
-/// performs no IO: nothing happens between the two rows, so there is nothing a
-/// pre-durable request row could describe. Coalescing also means a refused
-/// outcome takes the request row down with it, rather than leaving a dangling
-/// row that [`reconcile_unpaired_effect_rows`](crate::boot_reconcile) would
-/// report at boot as a request that may have performed an effect.
-///
-/// The upstream-fetch paths keep the two-phase guard (`broker_effect`): there,
-/// the request row *must* be durable before the fetch.
+/// Record a local response, such as an authentication refusal, and return it. Use
+/// this only if no upstream call was made. Record the request before any
+/// operation that does contact the provider.
 pub(super) fn record_proxy_local_response<B, S>(
     service: &VmHttpProxyService<B, S>,
     session: &VmHttpSession,
@@ -1210,6 +1077,8 @@ where
     S: SecretStore + Send + Sync + 'static,
 {
     let request_id = RequestId::new();
+    // Commit both rows together. A lone request would suggest at startup that the
+    // proxy might have contacted the provider.
     if let Err(err) = service
         .broker_state
         .audit

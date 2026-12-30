@@ -1,12 +1,6 @@
-//! Staged-push approval subsystem: the `list`, `show`, `reject`,
-//! `approve`, and `reconcile` handlers for the git-push staging flow,
-//! plus their helpers.
-//!
-//! These handlers are dispatched from [`super::dispatch_message_with_agent_vm`];
-//! socket transport and the agent-run path stay in the parent [`super`]
-//! module. Tests drive them through `dispatch_message` rather than calling
-//! in directly. Extracted from `server.rs` to keep the dispatcher readable;
-//! behaviour is unchanged.
+//! Review pushes that a VM asked Writ to publish. Listing and inspection read the
+//! staged files. An operator can reject a push, approve it or report what happened
+//! on GitHub when the broker could not confirm a branch update.
 
 use super::*;
 
@@ -165,18 +159,10 @@ pub(super) async fn show_staged_push<S: SecretStore + Send + Sync + 'static>(
     }
 }
 
-/// Cap on the operator string the broker will accept. The audit row's
-/// `operator` column is unbounded text, so the broker enforces a sane
-/// upper bound at the wire boundary to keep a malformed CLI from
-/// bloating the audit DB. The local socket is the trust boundary; the
-/// operator field is informational only.
+// Keep operator names short enough for the audit log.
 pub(crate) const MAX_OPERATOR_BYTES: usize = 256;
 
-/// Reject an empty or oversize operator identity before any IO, so a
-/// caller cannot probe broker state via a malformed identity field.
-/// Shared verbatim by reject/approve/reconcile; the limit and the
-/// wording live in one place. Returns `Some(error_response)` when the
-/// operator is invalid, `None` when it passes.
+/// Reject an empty or oversized operator name before reading the staging store.
 fn validate_operator(operator: &str) -> Option<ServerMessage> {
     if operator.is_empty() {
         return Some(ServerMessage::Error {
@@ -194,12 +180,8 @@ fn validate_operator(operator: &str) -> Option<ServerMessage> {
     None
 }
 
-/// Load a staging entry off the blocking pool, mapping the absence of a
-/// staging directory to a clean `UnknownStagedPush`. Every staged-push
-/// handler probes staging through here so they agree on what "the
-/// staging is gone" means: a missing dir is `UnknownStagedPush`, a
-/// failed `spawn_blocking` join is a generic `Error`. Callers that only
-/// need an existence check discard the returned [`StagedEntry`].
+/// Read a staged push without blocking the async executor. Report a missing push
+/// separately from a read error.
 async fn load_staged_entry(
     staging_store: &Arc<GitPushStagingStore>,
     request_id: RequestId,
@@ -364,57 +346,15 @@ pub(super) async fn reject_staged_push<S: SecretStore + Send + Sync + 'static>(
     }
 }
 
-/// TTL for the GitHub installation token minted by an approve decision.
-///
-/// GitHub returns ~1h installation tokens regardless of what we request
-/// and the minter rejects responses where `expires_at` exceeds
-/// `issued_at + ttl + TTL_SKEW_TOLERANCE_SECONDS`. Setting the ceiling
-/// any lower than [`GITHUB_INSTALLATION_TOKEN_MAX_SECONDS`] makes every
-/// real mint fail with `TtlExceeded`. The minter's TTL is an
-/// *accept-back* bound on the GitHub-returned expiry, not a request the
-/// server honours — pinning it at the GitHub-imposed maximum is the
-/// only correct setting. The credential's actual lifetime is bounded by
-/// the duration of this single approve invocation; the broker drops
-/// the token (and the only reference to it) once the pipeline
-/// completes.
+// GitHub installation tokens last about an hour. The minter checks the expiry
+// GitHub returns, so a shorter limit can reject every token. Use the installation
+// token maximum and discard the token when this attempt ends.
 const APPROVE_MINT_TTL_SECONDS: i64 = GITHUB_INSTALLATION_TOKEN_MAX_SECONDS;
 
-/// Handler for [`ClientMessage::ApproveStagedPush`].
-///
-/// Drives the approve-attempt state machine defined in
-/// `docs/design/approve_state_machine.md`. Each invocation creates one
-/// `git_push_approve_attempt` row; the row transitions
-/// `Started → Uncertain → Resolved` (or `Started → Resolved` on a
-/// pre-mint failure) with the schema's forward-only trigger enforcing
-/// the order. The state machine — not a filesystem marker, not an
-/// in-memory mutex — is the load-bearing piece that gates reject and
-/// the only durable state approve mutates outside of GitHub.
-///
-/// The pre-attempt checks (operator shape, the three configured-state
-/// slots, the staging entry, the joined audit view's prior resolution /
-/// `Staged` outcome / lease anchor) refuse before any attempt row exists.
-/// The attempt is `Started` through the mint, the ledger write
-/// (`record_attempt_mint`, so a crash cannot lose which credential was
-/// issued) and [`prepare_approve`]; every failure there resolves it
-/// `PrePatchFailure`, and a crash is auto-recovered by boot reconcile.
-/// `mark_attempt_uncertain` is the transaction that commits the broker to
-/// "the PATCH may exist on GitHub": reject is refused from that point
-/// until the attempt resolves, and it yields the
-/// [`crate::audit::UncertainAttempt`] witness that alone opens
-/// [`crate::git_push_approve::PreparedApprove::commit`]. That commit's
-/// error type splits by proof: the `FinalLease*` variants fire before the
-/// `PATCH` (branch untouched, `PrePatchFailure`, push retryable), while
-/// `CommitError::UpdateRef` proves a `PATCH` reached GitHub without a
-/// confirmed response (`PostPatchFailure`, push quarantined). Success
-/// writes `Resolved(Succeeded)` and the `approved` resolution row in one
-/// SQLite transaction; the staging-dir delete afterwards is best-effort,
-/// and a stale dir surfaces in `promote list`.
-///
-/// The token's `api_base` is plumbed straight through from
-/// [`crate::github::MintedToken::into_promote_pieces`] — using a
-/// different base would mint against one GitHub instance and call the
-/// Git Data REST API against another, which the consume-and-pair shape
-/// rules out at compile time.
+/// Approve a staged push and return the resulting GitHub commit ID. Check the
+/// staged receipt and audit record before starting an attempt. A failure before the
+/// branch update allows a retry. If GitHub may have applied the update, an operator
+/// must resolve the uncertainty before another decision.
 pub(super) async fn approve_staged_push<S: SecretStore + Send + Sync + 'static>(
     state: &Arc<BrokerState<S>>,
     request_id: RequestId,
@@ -474,12 +414,8 @@ pub(super) async fn approve_staged_push<S: SecretStore + Send + Sync + 'static>(
     }
 }
 
-/// Compare the on-disk staged carrier's metadata against the audited
-/// request row, returning a human-readable description of every field
-/// that has drifted (or `None` when they agree). The two are written
-/// from a single `VmGitPushMetadata` at staging time, so any divergence
-/// is local corruption or tampering; each drifted field is named with
-/// both sides so an operator can see exactly how the carrier was altered.
+/// Identify the first difference between the staged receipt and the request that
+/// the broker recorded before staging.
 fn carrier_audit_divergence(
     receipt: &crate::vm_git::VmGitPushStagedReceipt,
     audit_entry: &crate::audit::GitPushAuditEntry,
@@ -523,16 +459,8 @@ fn carrier_audit_divergence(
     }
 }
 
-/// Read the joined audit view and confirm the push is approvable,
-/// returning the originating session's `agent_kind` (the GitHub App to
-/// mint against). Refuses — without starting an attempt — on a prior
-/// resolution, a missing `Staged` outcome row, a staged carrier whose
-/// metadata has drifted from the audit row, or a branch-creation push
-/// (no `expected_remote_head`, which the walker's lease anchor requires).
-///
-/// `receipt` is the metadata read back from the on-disk carrier; the
-/// consistency check below proves it agrees with the audit row before
-/// the mint and PATCH downstream trust it as the write target.
+/// Check that the push was staged, remains undecided and matches its audit record
+/// before asking GitHub for a token.
 async fn check_approvable_push<S: SecretStore + Send + Sync + 'static>(
     state: &Arc<BrokerState<S>>,
     request_id: RequestId,
@@ -643,14 +571,8 @@ async fn check_approvable_push<S: SecretStore + Send + Sync + 'static>(
     Ok(session.agent_kind)
 }
 
-/// Insert the durable `Started` attempt row that gates concurrent
-/// approve/reject. A `Started` row written here survives a crash: the
-/// DAO refuses to start a second non-`pre_patch_failure` attempt and the
-/// `git_push_resolution_refuses_active_approve` trigger treats `started`
-/// as in-flight, so a wedged `Started` row is recovered by boot reconcile
-/// (which drives stale `Started` attempts — and `Uncertain` ones past
-/// their mint `expires_at` — to `Resolved(PrePatchFailure)`) rather than
-/// by manual DB repair.
+/// Record the start of an approval. This prevents another operator from rejecting
+/// the push or starting a second approval while this one runs.
 async fn start_approve_attempt_row<S: SecretStore + Send + Sync + 'static>(
     state: &Arc<BrokerState<S>>,
     request_id: RequestId,
@@ -688,23 +610,13 @@ async fn start_approve_attempt_row<S: SecretStore + Send + Sync + 'static>(
     }
 }
 
-/// Drive a freshly-`Started` attempt to a terminal state and return the
-/// new app tip on success. Mints a one-shot installation token, runs the
-/// approve pipeline up to the publish, marks the attempt `Uncertain`
-/// (the commit point past which the broker can no longer prove GitHub
-/// did not move), issues the `PATCH`, and commits the joint
-/// success/resolution TX. Every failure path first resolves the attempt
-/// through the appropriate `resolve_*_failure` DAO (so the row never stays
-/// `Started`/`Uncertain` on a returned error) and then yields the wire
-/// `Error` for the caller to return; this is the one place the
-/// `attempt_id`/`mint_audit` threading lives.
+/// Request a token, prepare the commits and update the branch. Return the new
+/// GitHub tip once the audit log records success and approval together.
 ///
-/// The `Uncertain` window is deliberately as narrow as the GitHub API
-/// permits — one `PATCH` round-trip. Everything before it (staging
-/// fetch, unbundle, plan, object uploads) leaves the branch untouched
-/// and so runs under `Started`, which boot reconcile resolves without
-/// an operator. Only a crash that could have moved the branch earns a
-/// manual reconciliation.
+/// Record the token before preparation so startup recovery can still identify it
+/// after a crash. Mark the attempt `Uncertain` only just before the update.
+/// Preparation cannot move the branch, so a crash during that work leaves the push
+/// safe to retry.
 // `result_large_err`: `ServerMessage` is the wire reply type; this transient
 // local Result early-returns it unchanged, so boxing would only add indirection
 // at every construction site. `too_many_arguments`: the flat shape matches the
@@ -1063,10 +975,8 @@ async fn execute_started_attempt<S: SecretStore + Send + Sync + 'static>(
     Ok(new_app_tip)
 }
 
-/// Best-effort staging-dir delete after the approve resolution row is
-/// committed. A stale dir surfaces in `promote list` for manual cleanup
-/// and cannot cause a contradictory reject because the resolution row is
-/// already in place, so failures are logged, not surfaced.
+/// Try to remove staged files after approval. A cleanup failure cannot undo the
+/// recorded decision.
 async fn delete_staging_after_approve(
     staging_store: &Arc<GitPushStagingStore>,
     request_id: RequestId,
@@ -1096,12 +1006,8 @@ async fn delete_staging_after_approve(
     }
 }
 
-/// Drive an attempt to `Resolved(PrePatchFailure)`. Chooses between the
-/// mint-capturing and non-capturing DAO variants based on whether the
-/// caller has a mint to record: the column-immutability trigger refuses
-/// to write a mint different from one that's already there, so we must
-/// not pass `Some(mint)` to the capturing variant when the attempt is
-/// already `Uncertain` (it carries the mint inline already).
+/// Record that the branch update was never sent. Keep the token details even if the
+/// original attempt to save them failed.
 async fn resolve_pre_patch_failure<S: SecretStore + Send + Sync + 'static>(
     state: &Arc<BrokerState<S>>,
     attempt_id: ApproveAttemptId,
@@ -1149,12 +1055,8 @@ async fn resolve_pre_patch_failure<S: SecretStore + Send + Sync + 'static>(
     }
 }
 
-/// Drive an `Uncertain` attempt to `Resolved(PostPatchFailure)`. Used
-/// by the two paths that prove the PATCH was sent: a
-/// `CommitError::UpdateRef` from `PreparedApprove::commit` (non-2xx /
-/// transport drop on the PATCH itself) and the post-success
-/// joint-TX-failed path (the PATCH succeeded but the audit log could
-/// not commit it).
+/// Record that the broker sent the update but cannot confirm what GitHub did. An
+/// operator must check the branch before the push can be resolved.
 async fn resolve_post_patch_failure<S: SecretStore + Send + Sync + 'static>(
     state: &Arc<BrokerState<S>>,
     attempt_id: ApproveAttemptId,
@@ -1204,53 +1106,13 @@ fn approve_staged_push_not_configured(component: &str) -> ServerMessage {
     }
 }
 
-/// Handler for [`ClientMessage::ReconcileStagedPush`].
+/// Record the operator's findings for the oldest approval that needs investigation.
+/// An unfinished update can be reconciled only after startup recovery has seen it,
+/// so an operator cannot race a worker still waiting for GitHub.
 ///
-/// Drives a manual reconciliation of a quarantined approve attempt by
-/// inserting a born-terminal `git_push_approve_attempt` row whose
-/// `supersedes_attempt_id` points back at the predecessor. The
-/// predecessor is the oldest non-superseded attempt in either
-/// `Uncertain` (boot-observed only) or `Resolved(PostPatchFailure)` —
-/// the two states that wedge a staged push between reject and approve
-/// after the broker observes (or may have observed) the PATCH go out.
-///
-/// Flow:
-///   1. Wire-side validation of `operator` and the outcome's free-form
-///      text (`reason` on `Applied`, `detail` on `NotApplied`): non-empty
-///      and bounded so a malformed CLI cannot bloat the audit DB. The
-///      DAO repeats the non-empty check as defence-in-depth; the upper
-///      bound is enforced at the wire only.
-///   2. Require `staging_store` configured. Reconciliation requires a
-///      staging dir to act against (operators inspect it to decide
-///      Applied vs NotApplied); a daemon without staging cannot honour
-///      the request.
-///   3. Load the staging entry. Missing dir surfaces as
-///      `UnknownStagedPush` — symmetrical with reject/approve.
-///   4. Joined audit view: a prior resolution row short-circuits to
-///      `StagedPushAlreadyResolved`. This guards against the operator
-///      racing themselves (e.g. running `promote reconcile` against a
-///      push that just landed a duplicate approve).
-///   5. Classify the push via [`AuditLog::classify_reconciliation_target`]:
-///        * `Eligible { attempt_id }` → fall through to the DAO write.
-///        * Anything else → `StagedPushNotReconcilable` with a typed
-///          reason naming the classification.
-///   6. Mint a fresh `ApproveAttemptId` for the reconciliation row and
-///      branch on `outcome`:
-///        * `Applied` → joint TX writes the reconciliation attempt row
-///          *and* the `git_push_resolution(decision='approved')` row,
-///          carrying the predecessor's captured mint context verbatim.
-///        * `NotApplied` → born-terminal `Resolved(PrePatchFailure)`
-///          reconciliation row. No resolution row is written; the push
-///          is once again rejectable.
-///   7. On `Applied` success: best-effort `staging_store.delete`. On
-///      `NotApplied`: leave the staging dir on disk so the operator can
-///      drive a follow-up reject/retry.
-///   8. Map any `AuditError::Invariant` returned by the DAO into
-///      `StagedPushNotReconcilable` — the predecessor's eligibility
-///      slipped between classify and the write (concurrent
-///      reconciliation, race with a state change). Other errors land
-///      as `ServerMessage::Error` and are logged at
-///      [`AUDIT_WRITE_FAILURE_TARGET`].
+/// When the operator confirms the update took effect, record the approval with the
+/// original token details. Otherwise clear the earlier attempt as a blocker,
+/// leaving the push open for rejection or retry.
 pub(super) async fn reconcile_staged_push<S: SecretStore + Send + Sync + 'static>(
     state: &Arc<BrokerState<S>>,
     request_id: RequestId,

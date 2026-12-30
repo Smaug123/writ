@@ -1,24 +1,16 @@
-//! An `http`/`https` URL that request paths are joined onto: the one parser
-//! behind every "upstream base URL" the broker is configured with.
-//!
-//! The shape is deliberately narrow. Credentials in the URL would be a second,
-//! unaudited channel for a secret; a query or fragment would be silently
-//! discarded or duplicated by `Url::join`; and a path without a trailing `/`
-//! makes `join` *replace* its last segment rather than append to it, so
-//! `https://host/v1` + `messages` would quietly become `https://host/messages`.
-//! Parsing pins all of that once, so callers hold a value that `join` treats
-//! the way they expect.
+//! Validate the base URL used to build upstream request URLs. For example, a base
+//! of `https://example.org/v1` becomes `https://example.org/v1/` so joining
+//! `messages` keeps the `v1` path component.
 
 use std::fmt;
 
-/// An absolute `http`/`https` URL with no credentials, query or fragment,
-/// whose path ends in `/`.
+/// An absolute HTTP or HTTPS URL ending in a slash, without credentials, a query or
+/// a fragment.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UpstreamBaseUrl(reqwest::Url);
 
-/// Why a string is not an [`UpstreamBaseUrl`]. Each message reads as the
-/// continuation of a label the caller supplies (`"Nix cache upstream URL
-/// {0}"`), so one wrapping variant per config replaces five.
+/// Why the supplied text cannot be used as an upstream base URL. Some errors
+/// contain the original input.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum UpstreamBaseUrlError {
     #[error("must not be empty")]
@@ -34,6 +26,8 @@ pub enum UpstreamBaseUrlError {
 }
 
 impl UpstreamBaseUrl {
+    /// Validate the URL and append a slash to its path if needed. Reject embedded
+    /// credentials, query strings and fragments.
     pub fn parse(raw: impl AsRef<str>) -> Result<Self, UpstreamBaseUrlError> {
         let raw = raw.as_ref();
         if raw.is_empty() {
@@ -62,10 +56,12 @@ impl UpstreamBaseUrl {
         Ok(Self(url))
     }
 
+    /// Borrow the URL to join a relative request path.
     pub fn as_url(&self) -> &reqwest::Url {
         &self.0
     }
 
+    /// Return the normalised URL including the trailing slash.
     pub fn as_str(&self) -> &str {
         self.0.as_str()
     }

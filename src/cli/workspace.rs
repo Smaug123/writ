@@ -1,19 +1,11 @@
-//! Guest-image attribute and agent-VM workspace bootstrap helpers.
-//!
-//! Pure mappings so the binary can keep its clap-derive
-//! `ValueEnum`s without forcing `clap` into the lib's public API.
-//! Bin-side adapters convert the clap-derived enums into the plain
-//! [`GuestSystem`]/[`WorkspaceWarmMode`] types this module consumes.
+//! Choose an image for a guest or broker VM and describe the workspace to prepare
+//! inside a guest.
 
 use std::path::PathBuf;
 
 use crate::vm_git::{AgentVmWorkspaceBootstrap, GitCloneRepo, WorkspaceWarmMode};
 
-/// Guest OCI image target system, mirroring the flake's
-/// `agent-vm-guest-image-<system>` attribute suffixes. The proof
-/// harnesses derive this from `uname -m`; we mirror the same mapping
-/// against `std::env::consts::ARCH` so the CLI default lines up with
-/// the script behaviour.
+/// The Linux platform the VM image must run on.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GuestSystem {
     Aarch64Linux,
@@ -21,6 +13,7 @@ pub enum GuestSystem {
 }
 
 impl GuestSystem {
+    /// The system name used in Nix flake outputs.
     pub fn as_str(self) -> &'static str {
         match self {
             GuestSystem::Aarch64Linux => "aarch64-linux",
@@ -29,9 +22,8 @@ impl GuestSystem {
     }
 }
 
-/// Pure mapping from `std::env::consts::ARCH` (or equivalent string)
-/// to the flake's guest system suffix. Mirrors the proof harness's
-/// `default_guest_system` shell helper.
+/// Pick the matching Linux guest for an Arm64 or x86-64 host. For any other
+/// architecture, ask the operator to specify `--guest-system`.
 pub fn default_guest_system(arch: &str) -> Result<GuestSystem, Box<dyn std::error::Error>> {
     match arch {
         "aarch64" | "arm64" => Ok(GuestSystem::Aarch64Linux),
@@ -44,11 +36,8 @@ pub fn default_guest_system(arch: &str) -> Result<GuestSystem, Box<dyn std::erro
     }
 }
 
-/// Pure helper picking the flake attribute name for a given variant
-/// and guest system. The flake exposes
-/// `agent-vm-guest-image-<system>` and
-/// `agent-vm-guest-proof-image-<system>`; keeping this in one place
-/// means the CLI can never drift from the flake's naming scheme.
+/// Return the flake attribute for the guest image. Set `proof` to select the image
+/// used by the VM test harness.
 pub fn guest_image_attr(proof: bool, guest_system: GuestSystem) -> String {
     let prefix = if proof {
         "agent-vm-guest-proof-image"
@@ -58,13 +47,14 @@ pub fn guest_image_attr(proof: bool, guest_system: GuestSystem) -> String {
     format!("{prefix}-{}", guest_system.as_str())
 }
 
-/// The flake attribute name for the broker VM image (`broker_placement = vm`),
-/// mirroring the flake's `broker-vm-image-<system>` outputs. Kept beside
-/// [`guest_image_attr`] so the CLI never drifts from the flake's naming.
+/// Return the flake attribute for a broker that runs in its own VM.
 pub fn broker_image_attr(guest_system: GuestSystem) -> String {
     format!("broker-vm-image-{}", guest_system.as_str())
 }
 
+/// With no workspace options, return `Ok(None)`. A destination or warm-up mode
+/// requires a repository. If only the repository is given, prepare its development
+/// shell.
 pub fn build_workspace_bootstrap(
     repo: Option<String>,
     destination: Option<PathBuf>,
@@ -87,6 +77,8 @@ pub fn build_workspace_bootstrap(
     .map(Some)
 }
 
+/// Describe how to prepare a checkout in the guest. The repository must be a
+/// GitHub `owner/name` and any destination must be a UTF-8 path.
 pub fn build_workspace_bootstrap_from_repo(
     raw_repo: String,
     destination: Option<PathBuf>,

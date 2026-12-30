@@ -1,25 +1,8 @@
-//! `/v1/agent-runs/{run_id}` — the operator's read view of one agent run.
+//! Look up an agent run by ID, even after its VM session closes.
 //!
-//! `/v1/agent-vms` has always exposed `current_run_id` and said the run
-//! itself was "exposed through its own resource". This is that resource.
-//! Until it existed, the columns an operator most wants after a run —
-//! `purpose`, `correlation_id`, the exit code, the stream paths — were
-//! reachable only by opening the audit database with `sqlite3`.
-//!
-//! **This is a projection of the audit log, not a second source of
-//! truth.** Every field is read from the `agent_run` and
-//! `agent_run_outcome` rows and nothing is recomputed, so the resource
-//! cannot disagree with what `writ agent verify` checks. In particular
-//! it does *not* re-hash the stream files to confirm they still match
-//! `sha256_hex`: this endpoint reports what was recorded, and
-//! corroborating that against the bytes on disk is
-//! [`crate::run_provenance`]'s job. An operator reading `sha256_hex`
-//! here is reading a claim made at completion time, which is the only
-//! thing the audit row can honestly offer.
-//!
-//! Keyed by run id rather than nested under the session, because a run
-//! outlives its VM — the audit rows survive `close_agent_vm_session`,
-//! so nesting would make the reachable set shrink as sessions end.
+//! `GET /v1/agent-runs/{run_id}` reports the hashes recorded when the run
+//! finished. To compare them with the files currently on disk, see
+//! [`crate::run_provenance`].
 
 use crate::agent_run::{
     AgentPromptSummary, AgentRunId, AgentRunStreamSummary, AgentRunTerminalStatus, CorrelationId,
@@ -30,39 +13,26 @@ use serde::Serialize;
 
 use super::{UiHttpErrorTag, UiHttpResponse, UiHttpService};
 
-/// One agent run: the request row, plus the outcome row if the run has
-/// finished.
-///
-/// Every key is always present, including `null`s. A UI polling a
-/// running agent should see `"outcome": null` become an object rather
-/// than a key appear from nowhere, and "the field is absent" and "the
-/// field is not yet known" are the same state here — so there is
-/// nothing for `skip_serializing_if` to express.
+/// The request and any recorded result. The JSON includes every field, with `null`
+/// for missing values.
 #[derive(Serialize)]
 pub struct AgentRunDetailResponse {
     pub run_id: AgentRunId,
     pub session_id: SessionId,
     pub requested_at: UnixMillis,
     pub agent_kind: AgentKind,
-    /// `None` has two truthful readings — the run predates migration 8,
-    /// or it came through `StartAgentRun`, which has no purpose field —
-    /// and the resource deliberately does not guess between them.
+    /// Absent for older records and for requests made with `StartAgentRun`, which
+    /// takes no purpose.
     pub purpose: Option<RunPurpose>,
     pub correlation_id: Option<CorrelationId>,
     pub prompt: AgentPromptSummary,
-    /// `None` while the run is in flight, and also for a run whose
-    /// outcome row was never written (the daemon died mid-run). The
-    /// audit log cannot distinguish those, so neither does this.
+    /// `None` if the run is still in progress or the daemon stopped before
+    /// recording a result.
     pub outcome: Option<AgentRunOutcomeView>,
 }
 
-/// The outcome row, minus the `run_id` it repeats from its parent.
-///
-/// [`crate::agent_run::AgentRunOutcome`] carries `run_id` because it
-/// travels alone over the guest upload path; here it is already the
-/// key of the enclosing resource, and emitting it twice invites a
-/// reader to wonder when the two could differ. They cannot: the
-/// lookup is by that id.
+/// The exit status and output summaries for the run named in the enclosing
+/// response.
 #[derive(Serialize)]
 pub struct AgentRunOutcomeView {
     pub completed_at: UnixMillis,

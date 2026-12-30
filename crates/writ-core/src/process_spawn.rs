@@ -1,77 +1,27 @@
-//! Spawn helpers that retry briefly on a *refused* spawn.
+//! Start a child and retry if the operating system temporarily refuses to start it.
+//! The helpers retry a busy executable or a shortage of processes, memory or file
+//! descriptors. They return permanent errors, such as a missing program,
+//! immediately.
 //!
-//! Every errno the classifier accepts shares one property: the
-//! `fork`/`posix_spawn`/`execve` was rejected outright, so the child never ran
-//! and nothing half-happened. That is what makes retrying correct rather than
-//! merely hopeful — a spawn that *succeeded* and then exited non-zero is a
-//! command result, never routed through here.
+//! These helpers never repeat a command because of its exit status or an error
+//! reading its output. For example, a Git command may have already updated a branch
+//! before its output pipe failed.
 //!
-//! `pthread_create` is held to the same rule for the same reason: it answers
-//! `EAGAIN` under the very pressure named below, and a thread that failed to
-//! start did nothing. That matters because [`wait_collecting`] needs a reader
-//! thread when both output streams are piped, and *by then the child has already
-//! run* — so a refusal there is worse than a refused spawn, turning a command
-//! that took effect into an error indistinguishable from one that did not.
-//!
-//! Retrying alone does not settle it, because at `RLIMIT_NPROC` the causes are
-//! circular: the limit counts threads *and* processes against one UID, so the
-//! child itself can hold the slot `pthread_create` wants, and nothing frees it
-//! until the child is collected. Hence a refusal that outlasts the deadline
-//! falls back to a collector that needs no thread at all.
-//!
-//! Two flavours of refusal occur in practice. One classifier
-//! recognises both — but they get *different deadlines*, because they clear on
-//! timescales four orders of magnitude apart:
-//!
-//! * `ETXTBSY` ("Text file busy") — `execve` refuses a program file that any
-//!   process holds open for writing. In a multi-threaded harness a `fork()` in
-//!   another thread can inherit a sibling's still-open writable fd to a
-//!   freshly-written script. Rust opens files `O_CLOEXEC`, so the fd closes as
-//!   soon as that sibling execs: the window is *microseconds*.
-//! * `EAGAIN` / `ENOMEM` / `EMFILE` / `ENFILE` — the process table
-//!   (`RLIMIT_NPROC`), memory, or the fd table momentarily had no room. This
-//!   clears as concurrent children exit, but a *sustained* fork-pressure peak
-//!   lasts far longer than the `ETXTBSY` window, so it is given seconds.
-//!
-//! One classifier, two bounds: a shared deadline would either over-wait the
-//! `ETXTBSY` path, which poll-loop callers pay per spawn, or under-wait a
-//! fork-pressure peak.
-//!
-//! Anything that spawns a child goes through here, and that is checked:
-//! `every_child_spawn_goes_through_the_retrying_primitive` in
-//! `tests/shared_hardening_helpers.rs` fails on a `.spawn()`/`.status()`/
-//! `.output()` chained onto a bare `Command`, and on any such terminator at all
-//! in a file that builds one. What the guard cannot see is a file that never
-//! *constructs* a `Command` but receives one and spawns it; nothing does that
-//! today.
-//!
-//! [`output`] does **not** inherit `Command::output`'s stdio defaults. It
-//! leaves stdin/stdout/stderr inherited, where `Command::output` sets stdin to
-//! null and pipes both outputs. A site that reads `output.stdout` without
-//! configuring stdio collects nothing and prints to the terminal instead.
+//! Use [`spawn`] when you need the child handle or [`output`] to wait for it and
+//! collect any piped output.
 
 use std::io;
 use std::time::{Duration, Instant};
 
-/// Why a spawn was refused, for the two classes that clear on their own.
-///
-/// One classifier, but two variants, because the classes are not
-/// interchangeable: they clear on timescales four orders of magnitude apart, and
-/// the right patience for one is the wrong patience for the other. Collapsing
-/// them to a single deadline forces a choice between under-waiting the slow case
-/// (a flake) and over-waiting the fast case (latency on a hot path that spawns in
-/// a poll loop). Naming the classes lets each carry its own bound while keeping a
-/// single place where "is this retryable?" is decided.
+/// Why the operating system temporarily refused to start the child. Each cause has
+/// a different retry deadline.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SpawnRefusal {
-    /// `ETXTBSY`: `execve` refused a program file that some process holds open
-    /// for writing. A sibling thread's `fork` inherited a writable fd; it closes
-    /// on that child's `exec`, so the window is *microseconds*.
+    /// Another process has the executable open for writing. For example, a sibling
+    /// may inherit a writable descriptor at `fork` and close it at `exec`.
     TextBusy,
-    /// `EAGAIN` / `ENOMEM` / `EMFILE` / `ENFILE`: the process table, memory, or
-    /// the fd table momentarily had no room. Clears as concurrent children exit,
-    /// but a *sustained* fork-pressure peak lasts far longer than the `ETXTBSY`
-    /// window.
+    /// The system ran out of memory, file descriptors or process slots. Capacity
+    /// can return when other children exit.
     ResourceExhausted,
 }
 
@@ -92,20 +42,9 @@ impl RetryConfig {
     }
 }
 
-/// Both bounds are on elapsed *time*, not an attempt count: these conditions
-/// clear on their own schedule, so N tries is either too shallow for a sustained
-/// peak or an unbounded spin. The first attempt is immediate, so the happy path
-/// pays nothing.
-///
-/// `text_busy_deadline` is ~4 orders of magnitude of headroom over the
-/// microsecond `ETXTBSY` window. It is deliberately *not* raised to match the
-/// resource bound: several call sites spawn in a tight poll loop and assert on
-/// end-to-end latency (`broker_vm_runner`'s readiness poll fast-fails and is
-/// tested against a 5s budget), so a 2s per-spawn ceiling there buys nothing and
-/// costs real responsiveness.
-///
-/// `resource_deadline` is 2s because a 500ms ceiling was observed to still flake
-/// under parallel-test fork pressure.
+// Keep the short deadline for a busy executable because readiness checks may spawn
+// repeatedly. Exhausted process slots can persist for more than 500 ms during
+// parallel tests, so allow longer in that case.
 const DEFAULT_RETRY: RetryConfig = RetryConfig {
     text_busy_deadline: Duration::from_millis(500),
     resource_deadline: Duration::from_secs(2),
@@ -113,20 +52,11 @@ const DEFAULT_RETRY: RetryConfig = RetryConfig {
     max_backoff: Duration::from_millis(50),
 };
 
-/// Classify a failed spawn, returning `None` if it must not be retried.
-///
-/// Permanent failures are deliberately excluded: `ENOENT` (program not on
-/// `PATH`), `EACCES`, `ENOEXEC`, and any error that maps to neither a refusal
-/// errno nor a refusal `ErrorKind` must fail fast, because retrying only delays a
-/// diagnosis that will not change.
-///
-/// Both the raw errno and the mapped [`io::ErrorKind`] are consulted. A real
-/// spawn failure always carries an errno, so the errno arm is the operative one;
-/// the kind arm covers an error that reached us already classified but stripped
-/// of its errno, and means the classifier cannot silently narrow if std maps a
-/// future refusal to a kind alone. `EMFILE`/`ENFILE` have no stable `ErrorKind`
-/// variant, which is why the errno list cannot be dropped in favour of kinds.
+/// Choose the retry policy for a temporary refusal. Return `None` when retrying is
+/// unlikely to help.
 fn classify_spawn_refusal(err: &io::Error) -> Option<SpawnRefusal> {
+    // Keep the errno check because EMFILE and ENFILE have no dedicated stable
+    // ErrorKind. Also check the kind for errors that have lost their errno.
     match err.raw_os_error() {
         Some(libc::ETXTBSY) => return Some(SpawnRefusal::TextBusy),
         Some(libc::EAGAIN) | Some(libc::ENOMEM) | Some(libc::EMFILE) | Some(libc::ENFILE) => {
@@ -167,50 +97,27 @@ fn retry_sync_with<T>(config: RetryConfig, mut op: impl FnMut() -> io::Result<T>
     }
 }
 
-/// Spawn a child process, retrying briefly on a refused spawn — one the OS
-/// rejected outright, so the child never ran (`ETXTBSY`, `EAGAIN`, `ENOMEM`,
-/// `EMFILE`, `ENFILE`). Any other failure is returned on the first attempt.
+/// Start a child. Retry briefly if the executable is busy or the system temporarily
+/// lacks resources. Return other errors immediately.
 pub fn spawn(command: &mut std::process::Command) -> io::Result<std::process::Child> {
     retry_sync_with(DEFAULT_RETRY, || command.spawn())
 }
 
-/// Run a command to completion, retrying briefly on a refused spawn from the
-/// initial spawn. Equivalent to `Command::output` for the wait-and-collect
-/// behaviour, but applies the retry to the spawn step. The caller must
-/// configure stdio explicitly: unlike `Command::output`, this inherits
-/// the parent's stdin/stdout/stderr by default rather than defaulting
-/// stdin to null and stdout/stderr to piped. Pass `Stdio::null()` for
-/// stdin if the child should see EOF.
+/// Start a command using [`spawn`] and collect its output with [`wait_collecting`].
+/// By default the child inherits all three standard streams. Set `Stdio::piped()`
+/// for each stream you want to capture and `Stdio::null()` for stdin if the child
+/// should see end of input immediately.
 pub fn output(command: &mut std::process::Command) -> io::Result<std::process::Output> {
     wait_collecting(spawn(command)?)
 }
 
-/// Collect a spawned child's output, **always waiting for it to exit** — even if
-/// draining its pipes fails. `std::process::Child::wait_with_output` returns on a
-/// pipe read error *without* waiting, leaving the child running; a caller that
-/// treats a collection error as "the command ran" (and then, say, cleans up based
-/// on the resulting state) would otherwise race a still-live child that can still
-/// perform its side effect.
+/// Close the child's piped stdin, read any piped output and wait for the child to
+/// exit. Unpiped output streams produce empty byte vectors.
 ///
-/// A concurrent reader thread is used only when *both* streams are piped (else one
-/// full pipe could deadlock draining the other). With zero or one piped stream —
-/// the common case for inherited/null stdio, and for calls that pipe only
-/// stderr — everything drains inline, so no thread is spawned and a tight
-/// `RLIMIT_NPROC` cannot fail an otherwise valid command.
-///
-/// When both *are* piped, the reader thread's creation is retried on the same
-/// terms as a refused spawn — and, if it stays refused past the deadline, the
-/// pipes go back to the child and `Child::wait_with_output` collects them,
-/// draining both with `poll` on this thread. That fallback matters because the
-/// retry cannot always win: `RLIMIT_NPROC` counts threads and processes against
-/// one UID, so the child can be holding the slot the thread needs.
-///
-/// The upshot is that this asks no more of a loaded host than `Command::output`,
-/// whose collector the fallback is. The one case where it still gives ground is
-/// compound — thread exhaustion *and* a failing pipe read — where
-/// `wait_with_output` returns without waiting and the child may outlive the
-/// call. That is preferred to the alternative, which is losing a command that
-/// already happened.
+/// An error here can occur after the command has already acted. Normally this waits
+/// for the child even after a read error. If both output streams are piped, the
+/// system refuses a reader thread and reading a pipe then fails, the child may
+/// still be running when the error is returned.
 pub fn wait_collecting(child: std::process::Child) -> io::Result<std::process::Output> {
     wait_collecting_with(child, DEFAULT_RETRY, |job| {
         std::thread::Builder::new().spawn(job)
@@ -226,21 +133,16 @@ fn wait_collecting_with(
     config: RetryConfig,
     start: impl FnMut(ReadJob) -> io::Result<PipeReader>,
 ) -> io::Result<std::process::Output> {
-    // Drop any piped stdin before waiting, exactly as `Child::wait_with_output`
-    // does: a child that reads to EOF would otherwise block forever on the
-    // parent-held writer, hanging the wait.
+    // A child waiting for EOF cannot exit while we hold its stdin open.
     drop(child.stdin.take());
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
-    // A `wait` error means the child was already reaped elsewhere (`ECHILD`), so
-    // it is not running — we must *not* kill by PID (it may have been recycled to
-    // an unrelated process); the readers still reach EOF because the process is
-    // gone. On return the process has exited.
+    // If wait reports ECHILD, another caller may have reaped the child. Sending a
+    // signal to that PID could hit an unrelated process.
     let (stdout, stderr, status) = if stdout_pipe.is_some() && stderr_pipe.is_some() {
-        // Two live pipes: drain one on a thread while draining the other inline.
-        // `thread::spawn` *panics* under thread exhaustion, so use
-        // `thread::Builder::spawn`, which surfaces the failure.
+        // Draining one pipe to completion can deadlock if the child fills the
+        // other. Use Builder so thread exhaustion returns an error we can handle.
         match spawn_pipe_reader_with(stderr_pipe, config, start) {
             Ok(stderr_reader) => {
                 let stdout = read_pipe(stdout_pipe);
@@ -249,10 +151,9 @@ fn wait_collecting_with(
                 (stdout, stderr, status)
             }
             Err((_refusal, returned_stderr)) => {
-                // Refused past the deadline. Give the pipes back and let
-                // `Child::wait_with_output` drain both with `poll` on this
-                // thread; the doc on `wait_collecting` says why the retry cannot
-                // always win and what this fallback gives up.
+                // The child may occupy the last slot allowed by RLIMIT_NPROC. Give
+                // both pipes to wait_with_output, which can poll them on this
+                // thread.
                 child.stdout = stdout_pipe;
                 child.stderr = returned_stderr;
                 return child.wait_with_output();
@@ -289,34 +190,16 @@ type PipeReader = std::thread::JoinHandle<io::Result<Vec<u8>>>;
 /// thread can be substituted in tests.
 type ReadJob = Box<dyn FnOnce() -> io::Result<Vec<u8>> + Send + 'static>;
 
-/// Start a thread that drains `pipe` to end-of-file, retrying a refused start on
-/// the same terms as a refused process spawn, and handing `pipe` back if it
-/// stays refused.
-///
-/// `pthread_create` answers `EAGAIN` when the process or thread limit is
-/// momentarily full: the same condition, the same errno, and the same
-/// all-or-nothing property as a refused `fork` — the thread did not start, so
-/// retrying repeats nothing.
-///
-/// The pipe is held in a cell rather than moved into the job because
-/// `thread::Builder::spawn` drops the job — and with it the pipe, closing the
-/// read end — when thread creation fails. Only the attempt that actually starts
-/// takes the pipe out, which is also what leaves it intact to return on the
-/// error path, so the caller can fall back to a thread-free collector.
-///
-/// `start` is injected so a test can produce the failure a real `RLIMIT_NPROC`
-/// ceiling would — a condition that by construction cannot be provoked on
-/// demand. The seam is the *start*, and deliberately not a hook that runs before
-/// it: a pre-attempt hook would return without a job ever being built, so the
-/// failure mode that actually matters — `Builder::spawn` dropping a job that
-/// owns the pipe — would never occur, and the test would pass over an
-/// implementation that took the pipe eagerly and lost it. Taking the job by
-/// value means an injected failure drops it exactly as the real call does.
+/// Start a reader thread, retrying temporary refusals. If no thread starts, return
+/// the pipe so the caller can still drain it.
 fn spawn_pipe_reader_with<R: std::io::Read + Send + 'static>(
     pipe: Option<R>,
     config: RetryConfig,
     mut start: impl FnMut(ReadJob) -> io::Result<PipeReader>,
 ) -> Result<PipeReader, (io::Error, Option<R>)> {
+    // Thread creation drops the job on failure, including anything it owns. Keep
+    // the pipe here until a thread actually starts. Test callers take the job by
+    // value so failures exercise the same drop behaviour.
     let cell = std::sync::Arc::new(std::sync::Mutex::new(pipe));
     let started = retry_sync_with(config, || {
         let cell = std::sync::Arc::clone(&cell);
@@ -333,8 +216,8 @@ fn spawn_pipe_reader_with<R: std::io::Read + Send + 'static>(
     })
 }
 
-/// Async twin of [`spawn`]: identical classification and backoff schedule, but
-/// yields to the runtime between attempts instead of blocking the thread.
+/// Start a Tokio child with the same retry policy as [`spawn`]. Yield to the
+/// runtime between attempts.
 #[cfg(feature = "host")]
 pub async fn spawn_async(
     command: &mut tokio::process::Command,

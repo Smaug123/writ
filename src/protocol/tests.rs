@@ -234,8 +234,8 @@ fn run_agent_session_id_is_named_session_id_on_the_wire() {
     assert_eq!(back, msg);
 }
 
-/// A wire payload that omits `session_id` decodes as `None` —
-/// preserves backward compatibility with the slice-A1 wire shape.
+/// A request without `session_id` still decodes. The daemon checks later whether
+/// the run requires an existing session.
 #[test]
 fn run_agent_accepts_payload_without_session_id() {
     let value = serde_json::json!({
@@ -282,11 +282,7 @@ fn run_agent_roundtrips_with_workspace_field() {
     assert_eq!(back, msg);
 }
 
-/// A wire payload that omits `workspace` decodes as `None` —
-/// preserves backward compatibility with the pre-VM1 wire shape
-/// for `WorkspaceRead` callers (`bailiff plan submit` and `bailiff
-/// plan review`), and is the spelling `skip_serializing_if =
-/// "Option::is_none"` produces on encode.
+/// A host run can omit `workspace`. The decoder must preserve that absence.
 #[test]
 fn run_agent_accepts_payload_without_workspace_field() {
     let value = serde_json::json!({
@@ -303,13 +299,8 @@ fn run_agent_accepts_payload_without_workspace_field() {
     }
 }
 
-/// When the caller supplies `agent_kind` and `agent_model`, both
-/// fields appear on the wire under those exact names and
-/// round-trip byte-equal. The pair lets VM-mode `RunAgent` callers
-/// pick the model the broker pins onto the
-/// VM's `/v1/agent-runs/<id>/config` response — the host path
-/// ignores both fields, but the wire shape carries them
-/// regardless so a single decoder serves both modes.
+/// The guest needs both the requested agent and the model. Keep their wire names
+/// and values intact through a round trip.
 #[test]
 fn run_agent_roundtrips_with_agent_kind_and_model() {
     let msg = ClientMessage::RunAgent {
@@ -341,10 +332,8 @@ fn run_agent_roundtrips_with_agent_kind_and_model() {
     assert_eq!(back, msg);
 }
 
-/// A wire payload that omits `agent_kind` / `agent_model` decodes
-/// with both fields as `None` — preserves backward compatibility
-/// with the pre-VM2b wire shape (a host-path `WorkspaceRead`
-/// caller, e.g. `bailiff plan submit`, never supplies them).
+/// A host client such as `bailiff plan submit` can omit the agent kind and model.
+/// The decoder must leave both unset.
 #[test]
 fn run_agent_accepts_payload_without_agent_kind_or_model() {
     let value = serde_json::json!({
@@ -368,9 +357,8 @@ fn run_agent_accepts_payload_without_agent_kind_or_model() {
     }
 }
 
-/// `deny_unknown_fields` at the enum level catches a typo'd inner
-/// field name (e.g. `capability_set` from an earlier draft of the
-/// design doc) before it silently turns into "no capabilities".
+/// Reject a misspelling such as `capability_set` so the caller sees the error
+/// before a run starts with the wrong capabilities.
 #[test]
 fn run_agent_rejects_legacy_capability_set_field() {
     let value = serde_json::json!({
@@ -528,8 +516,7 @@ fn reconcile_outcome_rejects_unknown_fields() {
     );
 }
 
-/// Swapping the outcome `kind` must yield a different variant on
-/// the other end — the discriminator is load-bearing.
+/// The `kind` field determines how to interpret the operator's answer.
 #[test]
 fn reconcile_outcome_discriminator_chooses_variant() {
     let applied = serde_json::json!({

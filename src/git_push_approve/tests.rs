@@ -1,7 +1,5 @@
-//! Tests for the staged-push approve-preparation logic (`PreparedApprove`,
-//! `StagingRepo`, and the bring-up/verify helpers). Split out of
-//! `git_push_approve.rs` (an inline `#[cfg(test)]` module) to keep the
-//! production file readable; the tests are unchanged.
+//! Test how the broker prepares a staged push and checks that the remote branch
+//! still matches what the operator reviewed.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -479,13 +477,9 @@ async fn run_approve_returns_noop_after_lease_check_when_bundle_tip_equals_lease
     assert_eq!(outcome.new_app_tip(), &child);
 }
 
-/// The noop's lease check is load-bearing: bundle tip equals the
-/// lease anchor, so the planner returns `AlreadyAtExpected`, but a
-/// rival has moved the branch away from the anchor since the
-/// receipt was staged. Recording "approved at <anchor>" would then
-/// be a false branch-state claim, so the commit half must refuse
-/// with `FinalLeaseMoved` (provably no mutation — `expect(0)` on
-/// PATCH) rather than resolve the push as approved.
+/// Even when the bundle tip matches the expected branch tip, somebody else may
+/// have moved the branch since staging. Approval must report `FinalLeaseMoved`
+/// and leave the branch untouched.
 #[tokio::test]
 async fn run_approve_noop_refuses_when_branch_moved_away_from_lease() {
     let (tmp, staging_path, _parent, child) = build_real_staging_repo();
@@ -598,18 +592,10 @@ async fn run_approve_surfaces_update_ref_failure_after_walk() {
     assert_eq!(status.as_u16(), 422);
 }
 
-/// The load-bearing property of the split: `prepare_approve` must
-/// carry the pipeline all the way to the PATCH's doorstep — both
-/// lease checks and every object upload — *without* issuing the
-/// PATCH. That is what lets the broker leave the attempt row in the
-/// auto-recoverable `Started` state across the whole expensive,
-/// network-bound part of an approve, and only enter the
-/// manually-reconciled `Uncertain` state for the one round-trip
-/// that can actually move the branch.
-///
-/// `expect(0)` on the PATCH mock is the assertion; dropping the
-/// `PreparedApprove` un-committed must leave GitHub's branch where
-/// it was.
+/// Preparing a push can upload objects and check the branch, but only committing
+/// the approval may move it. Drop the prepared approval and assert that GitHub
+/// received no PATCH. This lets the broker keep the attempt in `Started` during
+/// long uploads and reserve `Uncertain` for the request that can move the branch.
 #[tokio::test]
 async fn prepare_approve_uploads_every_object_but_never_patches() {
     let (tmp, staging_path, parent, child) = build_real_staging_repo();
@@ -672,13 +658,9 @@ async fn prepare_approve_uploads_every_object_but_never_patches() {
     server.verify().await;
 }
 
-/// Write a `git` wrapper that behaves like the real binary for every
-/// invocation the approve pipeline makes (`cat-file -t`, `rev-list`)
-/// *except* `cat-file --batch`, which it replaces with an unbounded
-/// sleep. That is exactly the shape of a wedged object-traversal
-/// child: it accepts the request SHA on stdin (the pipe buffers it)
-/// but never writes a response, so `read_object_raw`'s `read_line`
-/// would block forever. Returns the wrapper path.
+/// Return a wrapper that runs real Git commands except for `cat-file --batch`.
+/// That command sleeps indefinitely to simulate a child that never replies to an
+/// object request.
 fn write_stalling_cat_file_wrapper(dir: &Path, git: &Path, sleep: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let wrapper = dir.join("git-stall-batch.sh");
@@ -699,35 +681,10 @@ fn write_stalling_cat_file_wrapper(dir: &Path, git: &Path, sleep: &Path) -> Path
     wrapper
 }
 
-/// End-to-end wiring check for the cat-file read deadline: the
-/// configured step timeout covered `rev-list` and the other one-shot
-/// Git commands, but not the long-lived `git cat-file --batch`
-/// traversal, whose `read_object_raw` pipe reads are unbounded. A
-/// child that stalls mid-response parked the whole approve — attempt
-/// row and operator approval still active — long after the CLI
-/// disconnected. `open` now carries `cat_file_timeout` as a per-object
-/// read deadline, so a wedged read surfaces as a retryable
-/// `ExecuteError::Replay` (a `ReadTimedOut` under the hood) instead
-/// of hanging. (The per-object placement — verified directly in
-/// `git_push_objects_cat_file` — is what keeps a legitimate
-/// multi-object upload from being folded into one step's budget.)
-///
-/// The step timeout is set *generously* here, and that is the second
-/// thing this test pins: the read deadline must be independent of it.
-/// While the two shared one field the test had to drive the shared
-/// value down to 500 ms to stay quick, which put the real `cat-file
-/// -t` subprocess in a race with the deadline under test — a race it
-/// lost under parallel-test load, so the test flaked with
-/// `ResolveBundleTip("Git command timed out")` instead of the read
-/// timeout. Now a generous step timeout costs nothing, and if the read
-/// deadline is ever re-derived from it this test fails on the outer
-/// guard rather than flaking.
-///
-/// That outer `tokio::time::timeout` is the anti-hang guard: with the
-/// fix the inner per-read deadline (500 ms) fires first and the call
-/// returns; without it the traversal blocks for the step timeout (or
-/// forever) and the guard elapses, failing the test instead of wedging
-/// CI.
+/// A stalled `git cat-file --batch` read must produce a retryable replay error
+/// within its own deadline. Give ordinary Git commands plenty of time so a busy
+/// test runner can reach the read. Set a much shorter timeout for each object and
+/// use a separate outer timeout to catch an unbounded wait.
 #[tokio::test]
 async fn prepare_approve_bounds_a_stalled_cat_file_traversal() {
     let git = required_tool("git");
@@ -823,15 +780,10 @@ async fn prepare_approve_bounds_a_stalled_cat_file_traversal() {
     server.verify().await;
 }
 
-/// The scenario for the last-second lease recheck: both
-/// prepare-side lease checks pass, then — during the interval the
-/// broker spends closing the object source and writing the
-/// `Uncertain` row — another actor rewinds the branch. A
-/// `force=false` PATCH would still *succeed* (the prepared tip
-/// descends from the rewound head), publishing against a baseline
-/// the approval never covered. `commit` must therefore re-verify
-/// the lease immediately before the PATCH and refuse without
-/// issuing it: the `expect(0)` on the PATCH mock is the assertion.
+/// Suppose both checks during preparation succeed, then someone rewinds the
+/// branch before publication. GitHub could still accept the new tip as a
+/// fast-forward from the earlier commit. The broker must check the branch again
+/// immediately before publication and refuse without issuing a PATCH.
 #[tokio::test]
 async fn commit_rechecks_lease_and_refuses_when_branch_moved_after_prepare() {
     let (tmp, staging_path, parent, child) = build_real_staging_repo();
@@ -966,14 +918,9 @@ async fn commit_under_another_attempts_witness_panics() {
     let _ = prepared.commit(&someone_elses).await;
 }
 
-/// Stage-3 oracle for the crash harness's fake origin: the *real*
-/// `prepare_staging_repo` — mkdir, bundle write, `git init`, an
-/// actual `git fetch` over the origin's dumb-HTTP server, and
-/// `git bundle unbundle` — succeeds end to end, leaving both the
-/// prerequisite (via the network fetch) and the bundle tip (via
-/// the unbundle) in the staging repo. This is also the first test
-/// to exercise a *successful* prepare fetch at all; everything
-/// prior stubbed git or stopped short of the network.
+/// Use real Git to fetch the prerequisite from the test HTTP server and unpack
+/// the bundle. Both the prerequisite and the proposed tip must end up in the
+/// staging repository.
 #[tokio::test]
 async fn prepare_staging_repo_fetches_prereq_from_fake_origin() {
     use crate::fake_origin::FakeOrigin;
@@ -1024,13 +971,9 @@ async fn prepare_staging_repo_fetches_prereq_from_fake_origin() {
 
 // ---------- prepare-side real-git regression tests ----------
 
-/// Regression test for the `git bundle unbundle --quiet` mistake:
-/// drive `build_unbundle_invocation` through `clean_git::run_clean_git`
-/// against a real bundle and a real bare staging repo, and verify
-/// the bundle's commit lands as an object in the staging repo. The
-/// pure invocation-shape test only pins argv; this one would have
-/// caught the bad flag because real git rejects `--quiet` for
-/// `bundle unbundle` with usage status.
+/// Run the unbundle command on a real bundle and check for the commit in the
+/// staging repository. This catches arguments such as `--quiet` that Git rejects
+/// for `bundle unbundle`.
 #[tokio::test]
 async fn unbundle_invocation_runs_against_real_git() {
     let git = required_tool("git");
@@ -1089,13 +1032,9 @@ async fn unbundle_invocation_runs_against_real_git() {
     );
 }
 
-/// Regression test for the annotated-tag bundle-tip bypass:
-/// `cat-file -t` reports the literal object type, so when the
-/// bundle's advertised tip is a tag SHA we must reject it
-/// instead of letting `rev-list` peel it to its target commit.
-/// Stand up a real staging repo containing both a commit and an
-/// annotated tag, pass the tag SHA as `bundle_tip`, and assert
-/// `RunApproveError::BundleTipNotACommit`.
+/// A bundle tip must name a commit directly. Pass an annotated tag that points to
+/// a commit and check for `BundleTipNotACommit`. Relying on `rev-list` alone
+/// would let Git follow the tag.
 #[tokio::test]
 async fn run_approve_rejects_non_commit_bundle_tip() {
     let git = required_tool("git");
@@ -1246,18 +1185,10 @@ async fn prepare_cleans_staging_dir_when_step_fails() {
     );
 }
 
-/// Regression test for the round-3→round-4 race. Two concurrent
-/// approves for the *same* `request_id` both passed the
-/// (now-removed) `try_exists` check, then both called the
-/// AlreadyExists-tolerant `create_private_dir`, so both could
-/// share the same staging directory; the loser would later
-/// `remove_dir_all` it out from under the winner. The fix is
-/// `create_exclusive_private_dir`: a single atomic
-/// `mkdir(path, 0700)` whose AlreadyExists surfaces as
-/// `StagingDirExists`. This test pounds the helper directly with
-/// many concurrent tasks on the same path and asserts exactly one
-/// wins; everyone else gets AlreadyExists. That is the property
-/// `prepare_staging_repo`'s per-attempt-dir call site relies on.
+/// Two approvals for the same request must never share a staging directory.
+/// Otherwise one could remove the other's files during cleanup. Race several
+/// tasks to create a single directory. Exactly one must succeed, and all others
+/// must see `AlreadyExists`.
 #[tokio::test]
 async fn create_exclusive_private_dir_serialises_concurrent_callers() {
     let tmp = tempfile::tempdir().unwrap();

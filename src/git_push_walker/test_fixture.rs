@@ -1,14 +1,9 @@
-//! In-memory [`GitObjectSource`] fixture for the walker tests.
-//!
-//! Kept `pub(crate)` so downstream test modules (e.g.
-//! `git_push_promote`) reach it as
-//! `crate::git_push_walker::test_fixture::InMemoryGitObjectSource`.
+//! Supply Git objects in memory for replay and promotion tests.
 
 use super::*;
 
-/// Trivial in-memory [`GitObjectSource`]: three [`HashMap`]s,
-/// one per object type. Construct via the builder methods and
-/// pass to [`super::replay_commits`].
+/// A [`GitObjectSource`] populated by the test. Insert the commits, trees and
+/// blobs needed by [`super::replay_commits`].
 #[derive(Clone, Debug, Default)]
 pub(crate) struct InMemoryGitObjectSource {
     commits: HashMap<GitObjectId, StagingCommit>,
@@ -17,18 +12,22 @@ pub(crate) struct InMemoryGitObjectSource {
 }
 
 impl InMemoryGitObjectSource {
+    /// Start with no objects.
     pub(crate) fn new() -> Self {
         Self::default()
     }
 
+    /// Supply a commit to return for this ID.
     pub(crate) fn insert_commit(&mut self, sha: GitObjectId, commit: StagingCommit) {
         self.commits.insert(sha, commit);
     }
 
+    /// Supply a tree to return for this ID.
     pub(crate) fn insert_tree(&mut self, sha: GitObjectId, tree: StagingTree) {
         self.trees.insert(sha, tree);
     }
 
+    /// Supply the file contents to return for this blob ID.
     pub(crate) fn insert_blob(&mut self, sha: GitObjectId, content: Vec<u8>) {
         self.blobs.insert(sha, content);
     }

@@ -1,45 +1,12 @@
-//! Storage format for the signed-run note body.
+//! Read and write the Git note that records an agent run. Each note contains the
+//! captured output, the metadata describing the run and a signature over that
+//! metadata.
 //!
-//! Writ's `RunAgent` handler captures three things per run: the
-//! agent's [`OutputEnvelope`] (stdout + stderr + per-stream
-//! truncation markers, framed as canonical JSON), the
-//! [`SignedRunMetadata`] it signed, and the detached SSHSIG signature
-//! over those metadata bytes. Together these form one
-//! [`SignedRunEnvelope`], which writ encodes and stores as the body
-//! of a Git note in writ's bare repo. Bailiff fetches the notes ref
-//! later, decodes the
-//! envelope, verifies the signature, and re-derives the prompt and
-//! output digests.
-//!
-//! **Why a wrapper rather than three blobs.** The pinned design decision
-//! in `docs/plans/2026-05-14-bailiff-split.md` and the accompanying
-//! memory note is: the envelope bytes go directly into the note body.
-//! Bundling output + metadata + signature into one self-describing
-//! object means a verifier with a `git clone` of writ's repo and an
-//! allowed-signers file has everything needed for offline
-//! verification — no separate blob lookups, no risk of `git gc`
-//! pruning loose objects that aren't reachable from a ref.
-//!
-//! **Encoding.** JSON. `SignedRunEnvelope.output` carries the
-//! canonical bytes of an [`OutputEnvelope`] (itself JSON with
-//! base64-encoded stdout and stderr) so the wrapper round-trips
-//! arbitrary binary output and surfaces stderr to verifiers.
-//! `deny_unknown_fields` plus the strict newtype validators on
-//! `metadata` and `signature` make any wire-level corruption surface
-//! as a parse error at decode time, not as a silent signature
-//! mismatch.
-//!
-//! The encoding is **not** what gets signed. The signature covers
-//! [`SignedRunMetadata::canonical_bytes`] only; the envelope wraps that
-//! plus the output bytes the metadata's `output_envelope_sha256` binds
-//! to. Verification on the read side is:
-//!
-//! 1. Decode the [`SignedRunEnvelope`].
-//! 2. Verify `sha256(envelope.output) == envelope.metadata.output_envelope_sha256`.
-//! 3. Verify `envelope.signature` against `envelope.metadata.canonical_bytes()`
-//!    under the public key keyed by `envelope.metadata.signing_key_fingerprint`.
-//! 4. Optionally [`OutputEnvelope::from_bytes`] the `output` field to
-//!    inspect stdout, stderr, and the per-stream truncation markers.
+//! Decode the note with [`SignedRunEnvelope::from_bytes`]. Use
+//! [`verify_run_envelope`](crate::run_verify::verify_run_envelope) to check the
+//! output and signature against your trusted keys. Then decode
+//! [`SignedRunEnvelope::output`] with [`OutputEnvelope::from_bytes`] to read
+//! stdout and stderr separately.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -48,90 +15,72 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::core::SshSignature;
 use crate::protocol::SignedRunMetadata;
 
-/// Framed stdout + stderr from one agent run, plus per-stream
-/// truncation markers.
+/// The bytes retained from each stream. A truncation marker gives the byte offset
+/// where the retained prefix ends.
 ///
-/// Serialised as compact JSON; the resulting bytes are exactly what
-/// [`SignedRunMetadata::output_envelope_sha256`] digests and what gets
-/// stored in [`SignedRunEnvelope::output`]. Separating stdout from
-/// stderr (rather than concatenating) lets a verifier surface them
-/// independently — meaningful for non-zero exits whose diagnostics
-/// land on stderr — and the bool-free `_truncated_at: Option<u64>`
-/// records the *byte offset* the read was cut at, not just a fact
-/// that truncation occurred, so the captured prefix is unambiguous.
+/// ```
+/// use writ::run_envelope::OutputEnvelope;
 ///
-/// `deny_unknown_fields` keeps the field set closed against silent
-/// future extensions; the strict newtype validators on the parent
-/// envelope catch wire corruption elsewhere.
+/// let captured = OutputEnvelope {
+///     stdout: b"abc".to_vec(),
+///     stderr: vec![0xff],
+///     stdout_truncated_at: Some(3),
+///     stderr_truncated_at: None,
+/// };
+/// let bytes = captured.to_bytes();
+/// assert_eq!(OutputEnvelope::from_bytes(&bytes)?, captured);
+/// # Ok::<(), serde_json::Error>(())
+/// ```
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OutputEnvelope {
-    /// Raw stdout bytes the agent produced, base64-encoded on the
-    /// wire so the envelope round-trips arbitrary binary output.
+    /// The bytes retained from standard output.
     #[serde(with = "base64_bytes")]
     pub stdout: Vec<u8>,
-    /// Raw stderr bytes the agent produced, base64-encoded on the
-    /// wire. Captured under the same byte cap as stdout and signed
-    /// alongside it.
+    /// The bytes retained from standard error.
     #[serde(with = "base64_bytes")]
     pub stderr: Vec<u8>,
-    /// Byte offset at which writ stopped retaining stdout. `None`
-    /// means the entire stream was kept; `Some(n)` means the first
-    /// `n` bytes are in `stdout` and the rest were drained to keep
-    /// the child from blocking.
+    /// Where the retained stdout prefix ends, or `None` if the stream was kept in
+    /// full.
     pub stdout_truncated_at: Option<u64>,
-    /// Same shape as `stdout_truncated_at`, for stderr.
+    /// Where the retained stderr prefix ends, or `None` if the stream was kept in
+    /// full.
     pub stderr_truncated_at: Option<u64>,
 }
 
 impl OutputEnvelope {
-    /// Canonical JSON serialisation. The resulting bytes are what
-    /// `output_envelope_sha256` digests, so this is the *only*
-    /// supported way to produce the bytes stored in
-    /// [`SignedRunEnvelope::output`].
+    /// Encode both streams as compact JSON with base64 for the raw bytes. The
+    /// broker hashes these bytes for the signed metadata.
     pub fn to_bytes(&self) -> Vec<u8> {
         serde_json::to_vec(self).expect("OutputEnvelope serialises to JSON without IO; cannot fail")
     }
 
-    /// Decode an `OutputEnvelope` from canonical JSON bytes. Returns a
-    /// parse error if the input is malformed, carries an unknown
-    /// field, or has non-base64 stdout/stderr.
+    /// Decode the captured streams and their truncation markers.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, serde_json::Error> {
         serde_json::from_slice(bytes)
     }
 }
 
-/// Self-contained record of one writ-signed agent run.
-///
-/// Encoded as the body of a Git note in writ's bare repo. Construction
-/// is intentionally a plain struct literal — the producer is writ's
-/// `RunAgent` handler and there is no benefit to threading a builder.
+/// One complete Git note. With a trusted public key you can verify it offline.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SignedRunEnvelope {
     pub metadata: SignedRunMetadata,
     pub signature: SshSignature,
-    /// Canonical bytes of an [`OutputEnvelope`] (stdout + stderr +
-    /// truncation markers), base64-encoded on the wire so the wrapper
-    /// round-trips arbitrary binary content. These exact bytes are
-    /// what `metadata.output_envelope_sha256` digests.
+    /// The encoded [`OutputEnvelope`]. The signed metadata includes a digest of
+    /// these exact bytes.
     #[serde(with = "base64_bytes")]
     pub output: Vec<u8>,
 }
 
 impl SignedRunEnvelope {
-    /// Encode the envelope as JSON bytes ready to be written into a
-    /// note body. Infallible: every field has a deterministic JSON
-    /// representation and the in-memory wrapper is always valid.
+    /// Encode the complete note as JSON.
     pub fn to_bytes(&self) -> Vec<u8> {
         serde_json::to_vec(self)
             .expect("SignedRunEnvelope serialises to JSON without IO; cannot fail")
     }
 
-    /// Decode an envelope from JSON bytes. Returns a parse error if
-    /// the input is malformed, carries an unknown field, fails any of
-    /// the newtype validators on `metadata` or `signature`, or if the
-    /// `output` field is not valid base64.
+    /// Parse a note without verifying its contents or signature.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, serde_json::Error> {
         serde_json::from_slice(bytes)
     }

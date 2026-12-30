@@ -1,33 +1,9 @@
-//! Accumulating validation: check every independent thing, then report all
-//! the failures at once.
+//! Report independent configuration errors together. For example, if the port and
+//! host are both invalid, an operator should learn about both before restarting the
+//! daemon.
 //!
-//! Config validation is the operator's compiler. A compiler that stopped at
-//! the first type error would be miserable to use, and a daemon that refuses
-//! to start over one bad field — while silently holding six more — costs a
-//! restart per mistake. These types let a validator run every independent
-//! check and hand back the whole list.
-//!
-//! The primitives are:
-//!
-//! - [`Errors`], a **non-empty** list of failures. "Rejected, but here are no
-//!   reasons" is not representable: every constructor takes at least one
-//!   error, and a report is only ever built from an accumulator's own
-//!   non-empty error list.
-//! - [`Accumulator`], which records `Result`s without short-circuiting.
-//! - [`Failed`], a witness that a failure was recorded, minted only by
-//!   [`Accumulator::record`] on the path where it pushes an error.
-//!
-//! A `Failed` says only "*some* accumulator failed", not "*this* one did" —
-//! Rust cannot tie a zero-sized witness to the instance that produced it
-//! without generative branding, which would be far heavier than this problem
-//! deserves. So the witness is never trusted for the report's contents:
-//! [`Accumulator::unpack`] always derives the failures from its own stored
-//! list, and `Failed` is crate-private precisely so the handful of
-//! macro-and-accumulator pairings that could mix instances stay checkable by
-//! reading them.
-//!
-//! The intended shape at a call site is: record each independent check, then
-//! [`Accumulator::unpack`] the recorded values in one go.
+//! Record each check on the same [`Accumulator`]. Then call [`Accumulator::unpack`]
+//! to get either all the values or a nonempty report.
 //!
 //! ```ignore
 //! let mut errors = Accumulator::new();
@@ -39,21 +15,14 @@
 
 use std::fmt;
 
-/// Signal that a recorded check failed, so its value is unavailable.
-///
-/// Zero-sized and unconstructable outside this module: [`Accumulator::record`]
-/// mints one only on the path where it pushes an error. It carries no payload
-/// — the payload lives in the accumulator — and it is deliberately *not*
-/// treated as proof about any particular accumulator; see the [module
-/// docs](self).
+/// A check failed and its value is unavailable. The error is stored in the
+/// accumulator that ran the check. Keep results from different accumulators
+/// separate.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub(crate) struct Failed(());
 
-/// A non-empty list of validation failures, in the order they were found.
-///
-/// Non-empty by construction: only ever built from an accumulator's own
-/// non-empty error list. Consumers can therefore
-/// render a report without a "no errors" branch that should never happen.
+/// One or more validation errors in the order Writ found them. Formatting the
+/// report shows a single error directly or a counted list of problems.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct Errors<E> {
     first: E,
@@ -61,8 +30,7 @@ pub struct Errors<E> {
 }
 
 impl<E> Errors<E> {
-    /// A report of exactly one failure. The single-error escape hatch for
-    /// validators that genuinely have nothing to accumulate.
+    /// Build a report for a single failed check.
     pub fn single(error: E) -> Self {
         Self {
             first: error,
@@ -70,8 +38,7 @@ impl<E> Errors<E> {
         }
     }
 
-    /// The first failure found. Useful when a caller wants to act on one
-    /// error rather than render the whole report.
+    /// Borrow the first error in the report.
     pub fn first(&self) -> &E {
         &self.first
     }
@@ -81,8 +48,7 @@ impl<E> Errors<E> {
         1 + self.rest.len()
     }
 
-    /// Always `false`; present because clippy asks for it next to [`Self::len`],
-    /// and because saying so in the type's own API documents the invariant.
+    /// Always `false`. A report contains at least one error.
     pub fn is_empty(&self) -> bool {
         false
     }
@@ -92,11 +58,8 @@ impl<E> Errors<E> {
         std::iter::once(&self.first).chain(self.rest.iter())
     }
 
-    /// Convert each failure into a wider error type, keeping the report
-    /// non-empty. This is how a nested validator's report folds into its
-    /// parent's when the parent cannot use `Accumulator::record_many` —
-    /// notably when the nested call happens after the parent's own
-    /// accumulation has already been unpacked.
+    /// Convert each error to the caller's error type, preserving the order of the
+    /// report.
     pub fn map_into<F: From<E>>(self) -> Errors<F> {
         let mut rest = Vec::with_capacity(self.rest.len());
         rest.extend(self.rest.into_iter().map(F::from));
@@ -106,7 +69,7 @@ impl<E> Errors<E> {
         }
     }
 
-    /// Every failure, in discovery order, by value.
+    /// Take the errors in the order Writ found them.
     pub fn into_vec(self) -> Vec<E> {
         let mut all = Vec::with_capacity(self.len());
         all.push(self.first);
@@ -125,9 +88,7 @@ impl<E> IntoIterator for Errors<E> {
 }
 
 impl<E: fmt::Display> fmt::Display for Errors<E> {
-    /// One failure renders as itself, so the common case reads exactly as it
-    /// did before accumulation existed. Several render as a counted, bulleted
-    /// list — the operator's to-do list for the next edit.
+    /// Format one problem directly or list all problems with a count.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.rest.is_empty() {
             return write!(f, "{}", self.first);
@@ -141,20 +102,15 @@ impl<E: fmt::Display> fmt::Display for Errors<E> {
 }
 
 impl<E: std::error::Error> std::error::Error for Errors<E> {
-    /// Deliberately no `source`: a report of several failures has several
-    /// sources, and picking one would hide the rest from anything that walks
-    /// the chain. [`fmt::Display`] carries them all.
+    /// Returns `None`. A report can have several causes. Use [`Errors::iter`] to
+    /// examine each one.
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         None
     }
 }
 
-/// Collects failures from independent checks without short-circuiting.
-///
-/// Crate-private (unlike [`Errors`], which appears in public error types) so
-/// that [`Failed`] never escapes into an API where a caller could pair a
-/// witness with the wrong accumulator. See the [module docs](self) for the
-/// intended call shape.
+/// Collect errors while continuing to run independent checks. Call [`Self::finish`]
+/// for the report or [`Self::unpack`] if you also need the successful values.
 #[derive(Debug)]
 pub(crate) struct Accumulator<E> {
     errors: Vec<E>,
@@ -167,16 +123,13 @@ impl<E> Default for Accumulator<E> {
 }
 
 impl<E> Accumulator<E> {
+    /// Start a new set of checks.
     pub fn new() -> Self {
         Self { errors: Vec::new() }
     }
 
-    /// Record one check. On success the value passes through; on failure the
-    /// error is stored and the caller gets a [`Failed`] witness instead.
-    ///
-    /// The returned `Result` is deliberately not the input `Result`: it
-    /// carries no error payload, because the payload now lives in the
-    /// accumulator. Callers thread the witness to [`Self::unpack`].
+    /// Return a successful value unchanged. On failure save the error and return
+    /// [`Failed`] so checks that need this value can skip it.
     pub fn record<T>(&mut self, result: Result<T, E>) -> Result<T, Failed> {
         match result {
             Ok(value) => Ok(value),
@@ -193,9 +146,7 @@ impl<E> Accumulator<E> {
         self.record(result.map_err(Into::into))
     }
 
-    /// Record a nested validator's whole report, flattening its failures into
-    /// this one. Without this, an inner accumulation would collapse back to a
-    /// single error at every level and the tiering would reappear.
+    /// On failure add each error from a nested report to this one.
     pub fn record_many<T, E2: Into<E>>(
         &mut self,
         result: Result<T, Errors<E2>>,
@@ -221,18 +172,14 @@ impl<E> Accumulator<E> {
         }
     }
 
-    /// Terminal operation: hand back `values` if every check passed, else the
-    /// full report.
+    /// Return the values if all checks passed, or the full report, including errors
+    /// from checks whose values you left out.
     ///
-    /// `values` is normally built by [`all_recorded!`], which turns the
-    /// individual `Result<_, Failed>` bindings into one tuple.
-    ///
-    /// The report always comes from `self`, never from the witness, so a
-    /// check recorded but left out of the tuple still surfaces, and a witness
-    /// from some *other* accumulator cannot fabricate or suppress failures —
-    /// it can only reach the arm below, which is why [`Failed`] does not leave
-    /// this crate.
+    /// Pass [`all_recorded!`] the results from this accumulator only. Mixing
+    /// accumulators can panic.
     pub fn unpack<T>(self, values: Result<T, Failed>) -> Result<T, Errors<E>> {
+        // A `Failed` value carries no information about which accumulator issued
+        // it. Use our own list for the report and reject inconsistent results.
         match (values, self.finish()) {
             (Ok(values), Ok(())) => Ok(values),
             (_, Err(errors)) => Err(errors),
@@ -245,18 +192,13 @@ impl<E> Accumulator<E> {
     }
 }
 
-/// Gather several [`Accumulator::record`] results into one tuple, short of the
-/// first [`Failed`].
-///
-/// This is the destructuring half of the accumulate pattern: recording is
-/// non-short-circuiting, but *using* the values requires all of them, and
-/// this is where that requirement is discharged. Pair it with
-/// [`Accumulator::unpack`].
+/// Collect successful values into a tuple for [`Accumulator::unpack`]. Pass results
+/// you already recorded. The macro stops evaluating arguments at the first
+/// [`Failed`].
 macro_rules! all_recorded {
     ($($value:expr),+ $(,)?) => {
-        // An immediately-invoked closure so `?` has a function boundary to
-        // return through; it captures each binding by move, which is what
-        // `?` on an owned `Result` needs anyway.
+        // Keep `?` inside the closure so a missing value skips the tuple but still
+        // lets the caller produce the full report.
         (|| Ok::<_, $crate::config::accumulate::Failed>(($($value?,)+)))()
     };
 }
@@ -268,9 +210,7 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    /// Recording a list of results and finishing reports exactly the failures
-    /// in the list, in order — nothing dropped, nothing invented, nothing
-    /// short-circuited.
+    /// All failures appear exactly once and in input order.
     #[test]
     fn finish_reports_every_failure_in_order() {
         proptest!(|(results: Vec<Result<u8, String>>)| {

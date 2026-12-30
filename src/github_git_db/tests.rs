@@ -1,4 +1,5 @@
-//! Tests for the GitHub Git Database client, domain types, and wire DTOs. Split out of `github_git_db.rs` (an inline `#[cfg(test)]` module); tests unchanged.
+//! Check how the broker formats GitHub Git database requests, validates replies
+//! and handles transport failures.
 
 use serde_json::json;
 use wiremock::matchers::{body_json, header, method, path};
@@ -61,17 +62,10 @@ async fn git_data_request_against_a_withholding_server_times_out() {
     );
 }
 
-/// The counterpart guarantee to the withholding test: a blob
-/// upload that makes steady progress but takes longer than the
-/// small-call budget must NOT be killed. reqwest's builder-level
-/// `read_timeout` is a flat deadline armed at dispatch and running
-/// until the response *headers* arrive — the whole upload phase
-/// counts against it, and GitHub sends nothing until it has
-/// consumed the body — so bounding uploads with it rejects
-/// legitimate slow pushes (a 256 MiB object is ~342 MiB of base64;
-/// >30 s at uplinks below ~90 Mbit/s). Uploads run under the
-/// `total` ceiling only; the mock's response delay stands in for
-/// the time GitHub spends consuming a large body.
+/// An upload can take longer than a branch lookup. For example, GitHub may wait
+/// until it has received a large blob before sending response headers. Delay
+/// those headers beyond the timeout for branch requests and check that the upload
+/// can still finish within its own deadline.
 #[tokio::test]
 async fn create_blob_survives_a_response_slower_than_the_small_call_budget() {
     let server = MockServer::start().await;
@@ -1483,22 +1477,10 @@ async fn update_ref_passes_slashes_in_branch_name_through_url_path() {
         .expect("nested branch ref must pass slashes through");
 }
 
-/// Building a `GitDataClient` must not build a `reqwest::Client`.
-///
-/// The transport is the expensive half: `reqwest`'s `rustls-tls-native-roots`
-/// backend reads and parses the platform root store on every
-/// `ClientBuilder::build()` — measured at ~7 s for the first build in a process
-/// on macOS and ~80 ms steady-state, versus effectively zero for a clone (the
-/// client is `Arc`-backed). The credentials are the cheap half, and they are
-/// what varies: an approve mints a fresh installation token, so it needs a
-/// fresh *client* but the same *transport*. Splitting [`GitDataHttp`] out is
-/// what lets the broker build the transport once and pay only the credential
-/// cost per approve.
-///
-/// Asserted by counting builds rather than by timing them: a timing
-/// assertion would be a benchmark wearing a test's clothes — slow (it has to
-/// build a transport to calibrate against) and load-dependent. The count is
-/// exact, and it states the property directly.
+/// Each approval uses a fresh installation token. Creating a client for that
+/// token must reuse the HTTP transport because building another one reloads the
+/// system's TLS roots. Count builds directly so the test is independent of
+/// machine speed.
 #[test]
 fn a_client_borrows_its_transport_instead_of_building_one() {
     let before = transports_built_on_this_thread();

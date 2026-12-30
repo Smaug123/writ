@@ -1,16 +1,8 @@
-//! The policy engine: a pure function from (request, config) to decision.
+//! Decide whether the broker may request a GitHub credential for an agent.
 //!
-//! v1 policy is deliberately minimal:
-//!   * Reads on any repo that's part of the GitHub App installation are
-//!     granted (GitHub enforces the installation boundary itself).
-//!   * Writes are granted only if the repo is on the `writable_repos`
-//!     allowlist.
-//!   * Metadata is always granted.
-//!
-//! Everything routes through `decide`, which is deterministic and side-effect
-//! free. A Cedar/OPA-style DSL is a non-goal until the shape of policy has
-//! stabilised — once we have half a dozen real rules in mind, we'll know what
-//! shape the externalisation should take.
+//! [`decide`] allows reads and metadata requests. Writes also require a matching
+//! entry in [`PolicyConfig::writable_repos`]. GitHub enforces which repositories
+//! the App installation can access when the broker asks it for the token.
 
 use serde::{Deserialize, Serialize};
 
@@ -19,35 +11,24 @@ use crate::core::{
     GrantedScope, MetadataAccess, PolicyDecision, RepoRef, TtlSeconds,
 };
 
+/// Which repositories agents may write to and how long their credentials may last.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PolicyConfig {
-    /// Repos on which write access is permitted. Read access is permitted
-    /// on any repo that the GitHub App installation itself can see.
+    /// Allow writes to these repositories. Matching ignores ASCII case. Omitting
+    /// the list disables writes.
     #[serde(default)]
     pub writable_repos: Vec<RepoRef>,
 
-    /// Ceiling on effective grant lifetime. The audit log records the
-    /// backend-reported expiry, which may be shorter; if the backend can't
-    /// issue a token within this ceiling (GitHub's installation tokens are
-    /// always ~1 hour, and can't be asked for less), the mint step fails
-    /// rather than produce a grant that outlives the decision. Bounded to
-    /// the 1-hour installation token ceiling by `TtlSeconds` itself.
+    /// Maximum token lifetime. The broker checks the expiry GitHub returns. A
+    /// shorter setting may cause issuance to fail because GitHub normally issues
+    /// installation tokens for about an hour.
     pub default_ttl: TtlSeconds,
 }
 
-/// An authorization to mint a credential, produced *only* by [`decide`].
-///
-/// Its fields are private to this module and it has no public
-/// constructor, so the sole way to obtain one is to route a
-/// [`CapabilityRequest`] through the policy engine. [`GitHubMinter`]
-/// accepts nothing else, which makes "mint a credential without a policy
-/// decision" a *compile error* rather than a convention: the staged-push
-/// approve path cannot hand-build a `contents:write` scope and
-/// mint directly, it must call [`decide`] like every other mint site and
-/// so is subject to the `writable_repos` allowlist.
-///
-/// [`GitHubMinter`]: crate::github::GitHubMinter
+/// Permission from [`decide`] to ask [`crate::github::GitHubMinter`] for a
+/// credential. The repository and permissions are fixed by the decision. A staged
+/// push must pass the same write check as any other request.
 #[derive(Debug)]
 pub struct AuthorizedMint {
     scope: GitHubGrantedScope,
@@ -60,39 +41,28 @@ impl AuthorizedMint {
         &self.scope
     }
 
-    /// The TTL ceiling the policy engine authorised.
+    /// Maximum lifetime the minter will accept, subject to its clock skew
+    /// allowance.
     pub fn ttl(&self) -> TtlSeconds {
         self.ttl
     }
 
-    /// Replace the TTL while keeping the authorised scope. The TTL is a
-    /// mint-mechanics parameter (an accept-back bound on the expiry the
-    /// backend returns), not the security boundary — that is the scope,
-    /// which stays fixed. The approve path uses this to mint on the
-    /// GitHub-imposed installation-token ceiling regardless of the
-    /// policy's default, without being able to alter *which* repo or
-    /// permissions it was authorised for.
+    /// Change the accepted lifetime while keeping the repository and permissions
+    /// fixed. For example, push approval uses the GitHub installation token limit.
     #[must_use]
     pub fn with_ttl(self, ttl: TtlSeconds) -> Self {
         Self { ttl, ..self }
     }
 
-    /// Construct an authorization directly, bypassing [`decide`]. Test-only:
-    /// unit tests of the minter's HTTP/JWT behaviour need to drive it with
-    /// arbitrary scopes without standing up a full policy, but production
-    /// code has no way to forge this.
+    /// Build a permission directly for tests of the token issuer.
     #[cfg(test)]
     pub(crate) fn for_test(scope: GitHubGrantedScope, ttl: TtlSeconds) -> Self {
         Self { scope, ttl }
     }
 }
 
-/// The output of the policy engine. `Grant` carries an unforgeable
-/// [`AuthorizedMint`]; `Deny` carries the reason for the audit log and
-/// the agent. Distinct from [`PolicyDecision`] (the *serialisable* record
-/// of a decision, written to the audit log) precisely because the grant
-/// here is a capability, not data: [`to_record`](Decision::to_record)
-/// projects it down to the wire form when it is time to persist it.
+/// The result of [`decide`]. A grant lets the broker request a credential. A denial
+/// explains why it must refuse. Use [`Decision::to_record`] for the audit log.
 #[derive(Debug)]
 pub enum Decision {
     Grant(AuthorizedMint),
@@ -114,7 +84,8 @@ impl Decision {
     }
 }
 
-/// Evaluate the policy for one request.
+/// Check one request against the configured policy without contacting GitHub or
+/// issuing a credential.
 pub fn decide(request: &CapabilityRequest, policy: &PolicyConfig) -> Decision {
     match request {
         CapabilityRequest::GitHub(r) => decide_github(r, policy),
@@ -145,12 +116,8 @@ fn decide_github(r: &GitHubRequest, policy: &PolicyConfig) -> Decision {
     })
 }
 
-/// Written as an exhaustive `match` (rather than `matches!`) on purpose:
-/// this function gates the `writable_repos` allowlist, so a new
-/// `GitHubRequest` variant that silently defaulted to `false` would
-/// bypass the allowlist entirely. The compiler must force the author of
-/// any future variant to decide explicitly whether writes on the new
-/// resource go through the allowlist.
+// Match every resource explicitly. A default read classification could allow a new
+// write operation to skip the repository check.
 fn is_write(r: &GitHubRequest) -> bool {
     match r {
         GitHubRequest::Contents { access, .. }

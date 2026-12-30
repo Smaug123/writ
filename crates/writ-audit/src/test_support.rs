@@ -1,4 +1,4 @@
-//! Shared test fixtures used by the audit submodules' inline tests.
+//! Fixtures shared by the audit tests.
 
 use super::{AuditError, AuditLog, HostMintAuditTable, HostMintOutcome, PreMintRecord};
 use writ_core::core::CredentialGrant;
@@ -44,8 +44,8 @@ pub(super) fn sample_scope() -> GrantedScope {
     })
 }
 
-/// Write the mint's request row on its own, so a later [`record_grant`] or
-/// [`record_mint_failure`] has something to attach to.
+/// Record just the request and decision so a test can check what happens before or
+/// during a mint.
 pub(super) fn pre_mint(
     log: &AuditLog,
     request_id: RequestId,
@@ -63,12 +63,12 @@ pub(super) fn pre_mint(
     })
 }
 
-/// Write the `Granted` ending of a mint on its own.
+/// Record a grant for a request the test has already inserted.
 pub(super) fn record_grant(log: &AuditLog, grant: &CredentialGrant) -> Result<(), AuditError> {
     log.seed_effect_outcome::<HostMintAuditTable>(&HostMintOutcome::Granted(grant))
 }
 
-/// Write the `Failed` ending of a mint on its own.
+/// Record a backend failure for a request the test has already inserted.
 pub(super) fn record_mint_failure(
     log: &AuditLog,
     request_id: RequestId,

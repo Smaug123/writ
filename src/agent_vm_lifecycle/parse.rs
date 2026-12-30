@@ -1,11 +1,7 @@
-//! Pure parsing and validation of external tool output for
-//! `agent_vm_lifecycle`: the Apple `container network inspect` payload
-//! (`AppleNetworkInspection`) and the guest IPv6 posture probe
-//! (`GuestIpv6Inspection`), together with their structured error types.
-//!
-//! Everything here is a total function from `&str` to a parsed value or
-//! a typed error: no IO, no process spawning. The imperative edge that
-//! produces these strings lives in the parent module.
+//! Check the network Apple `container` created, find the host interfaces that
+//! carry the VM’s traffic and interpret the guest’s IPv6 checks. These
+//! functions take command output as input so the caller controls when and
+//! where to run each command.
 
 use super::GUEST_IPV6_PROBE_UNAVAILABLE_MARKER;
 use crate::core::{AgentVmConfigError, CidrParseError, Ipv4Cidr, Ipv6Cidr, PfInterface};
@@ -76,15 +72,9 @@ pub enum GuestBridgeDiscoveryError {
     InvalidInterfaceName(#[from] AgentVmConfigError),
 }
 
-/// The host-side interfaces that carry one agent VM's traffic: the vmnet bridge
-/// that holds the session's IPv4 gateway, plus the bridge's member interface(s)
-/// (the `vmenet*` the guest is attached to).
-///
-/// This is what the `Ipv4OnlyNoGuestIpv6` attached anchor scopes its rules to.
-/// Scoping to *both* the bridge and its member removes any dependence on which
-/// interface macOS PF happens to filter bridged IPv6 on; neither carries any
-/// legitimate IPv6 in this mode, so denying all IPv6 on them is safe and cannot
-/// touch the IPv4 broker path.
+/// The host bridge that has the session’s IPv4 gateway and its `vmenet`
+/// members. Apply IPv6 rules to both the bridge and its members because macOS
+/// can filter bridged traffic on either.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GuestBridgeDiscovery {
     bridge: PfInterface,
@@ -132,32 +122,21 @@ fn is_vmnet_member_name(name: &str) -> bool {
     matches!(name.strip_prefix("vmenet"), Some(n) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Find the vmnet bridge that carries `gateway` (the agent session's IPv4
-/// gateway, which macOS assigns to the bridge interface), and its `vmenet`
-/// member interfaces, from `ifconfig` output.
+/// Find the `bridgeN` interface with the session’s gateway address in
+/// `ifconfig` output. Require exactly one matching bridge and at least
+/// `min_vmenet_members` attached `vmenetN` interfaces.
 ///
-/// The bridge exists only after the agent VM starts, and its name (`bridgeN`)
-/// and member (`vmenetN`) are assigned by vmnet in start order, so they cannot
-/// be predicted — but the session's gateway *is* known, and macOS puts it on the
-/// bridge (`inet 192.168.x.1`), giving a stable, per-session key.
-///
-/// Two fail-open cases the caller relies on this to close:
-/// - A non-vmnet interface (`en0`, a VPN `utun`) that happens to carry the
-///   gateway when the RFC1918 pool overlaps a LAN is *rejected*: only a `bridgeN`
-///   with `vmenetN` membership qualifies, so discovery keeps retrying for the
-///   real bridge instead of denying IPv6 on the wrong interface.
-/// - The bridge appearing before the agent's `vmenet` member attaches: the match
-///   requires at least `min_vmenet_members` members (1 for host placement — the
-///   agent's; 2 for vm placement — the broker's plus the agent's), so the agent
-///   interface is never missing from the deny set.
-///
-/// Fails closed: no qualifying bridge, too few members, or more than one
-/// qualifying bridge all error rather than release the guest unprotected.
+/// Use one member for a host broker and two for a broker VM. A bridge may
+/// appear before the agent joins. If the check fails, wait for the interfaces
+/// to appear before trying again.
 pub fn parse_bridge_for_gateway(
     ifconfig_output: &str,
     gateway: Ipv4Addr,
     min_vmenet_members: usize,
 ) -> Result<GuestBridgeDiscovery, GuestBridgeDiscoveryError> {
+    // vmnet assigns names in startup order. The gateway is known in advance,
+    // but a LAN or VPN might share the same address, so require a vmnet
+    // bridge as well.
     let mut stanzas: Vec<IfconfigStanza> = Vec::new();
     for line in ifconfig_output.lines() {
         // A top-level interface header starts at column 0 as `name: flags=...`;
@@ -228,6 +207,7 @@ pub fn parse_bridge_for_gateway(
     Ok(GuestBridgeDiscovery { bridge, members })
 }
 
+/// The subnets and gateways reported by `container network inspect`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AppleNetworkInspection {
     pub(super) ipv4_subnet: Ipv4Cidr,
@@ -237,6 +217,10 @@ pub struct AppleNetworkInspection {
 }
 
 impl AppleNetworkInspection {
+    /// Read the IPv4 subnet and gateway, plus any IPv6 fields present. Check
+    /// these observations against the session plan with
+    /// [`validate_network_inspection`](super::AgentVmSessionPlan::validate_network_inspection)
+    /// before installing the firewall.
     pub fn parse(raw: &str) -> Result<Self, NetworkInspectionError> {
         let ipv4_subnet =
             parse_cidr_field::<Ipv4Cidr>("ipv4Subnet", &require_field(raw, "ipv4Subnet")?)?;
@@ -273,6 +257,7 @@ impl AppleNetworkInspection {
     }
 }
 
+/// IPv6 addresses and default routes reported by the guest.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GuestIpv6Inspection {
     addresses: Vec<Ipv6Addr>,
@@ -280,6 +265,9 @@ pub struct GuestIpv6Inspection {
 }
 
 impl GuestIpv6Inspection {
+    /// Read the guest probe’s address and route listings. A missing `ip` tool
+    /// or malformed address is an error. Check the probe’s exit status
+    /// separately before relying on an empty listing.
     pub fn parse(raw: &str) -> Result<Self, GuestIpv6InspectionError> {
         let mut addresses = Vec::new();
         let mut default_routes = Vec::new();
@@ -315,6 +303,9 @@ impl GuestIpv6Inspection {
         })
     }
 
+    /// Reject a default route or any address other than loopback, the
+    /// unspecified address or a link-local address. A unique local address
+    /// also fails this check.
     pub fn require_no_routable_ipv6(&self) -> Result<(), GuestIpv6InspectionError> {
         if let Some(addr) = self
             .addresses

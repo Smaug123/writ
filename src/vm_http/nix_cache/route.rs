@@ -1,29 +1,24 @@
-//! Pure classification of the VM-facing binary-cache request targets, the
-//! protocol path constants, and the upstream-less responder used when no
-//! upstream proxy is configured. Everything here is a pure function of the
-//! request: no IO, no service state.
+//! Recognise Nix cache requests and decide whether a local miss can go upstream.
 
 use crate::nix_binary_cache::{NixCacheNarFileName, NixStoreHashPart};
 
 use super::super::{VmHttpRequest, VmHttpResponse, VmHttpStatus};
 
+/// Guest cache endpoint that can fetch missing entries from upstream.
 pub const VM_NIX_CACHE_PATH_PREFIX: &str = "/v1/nix/cache";
-/// The pre-warm-only serving view: the same binary-cache protocol as
-/// `/v1/nix/cache`, served *exclusively* from the broker's local archives
-/// (pre-warm dir, then flake-input dir) — a miss is a `404`, never an upstream
-/// proxy fetch. The devShell warm points its `substituters` here so a path
-/// absent from the pre-warmed closure fails the warm instead of silently
-/// substituting from the public upstream.
+/// Guest endpoint restricted to the broker's local archives. A miss returns 404.
+/// Point the development shell here to check that all its packages are already
+/// available.
 pub const VM_NIX_PREWARM_PATH_PREFIX: &str = "/v1/nix/prewarm";
+/// HTTP Basic username for the guest's Nix client. The session token is the
+/// password.
 pub const VM_NIX_BASIC_LOGIN: &str = "writ-vm";
-/// The `nix-cache-info` body the broker advertises for the `/v1/nix/cache`
-/// endpoint. `StoreDir` is the load-bearing field — it matches the upstream
-/// (`/nix/store`) so the guest accepts the substituter — and it is served
-/// synthetically (no upstream round-trip) whenever the endpoint can answer
-/// locally.
+/// Local reply to `nix-cache-info`. Nix needs `StoreDir` to match the guest's
+/// store directory before it will use this cache.
 pub(super) const VM_NIX_CACHE_INFO_BODY: &str =
     "StoreDir: /nix/store\nWantMassQuery: 0\nPriority: 40\n";
 
+/// Which cache resource the guest requested.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::vm_http) enum VmNixCacheRoute {
     CacheInfo,
@@ -31,18 +26,17 @@ pub(in crate::vm_http) enum VmNixCacheRoute {
     Nar { file: NixCacheNarFileName },
 }
 
-/// Which serving view a request addressed. Both views speak the same protocol
-/// over the same local archives; they differ only in what a local miss means.
+/// What to do if all local archives miss.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(in crate::vm_http) enum VmNixCacheView {
-    /// `/v1/nix/cache`: local-first, falling through to the signed upstream
-    /// proxy on a local miss.
+    /// Try the upstream cache after a local miss.
     Proxied,
-    /// `/v1/nix/prewarm`: local archives only; a miss is a `404`. The upstream
-    /// is never contacted, so a substituter pointed here is provably offline.
+    /// Return 404 without contacting the upstream cache.
     LocalOnly,
 }
 
+/// Is the target at or below either cache prefix? Individual resources still need
+/// to be checked.
 pub(in crate::vm_http) fn is_nix_cache_target(target: &str) -> bool {
     is_target_under(VM_NIX_CACHE_PATH_PREFIX, target)
         || is_target_under(VM_NIX_PREWARM_PATH_PREFIX, target)
@@ -55,6 +49,8 @@ fn is_target_under(prefix: &str, target: &str) -> bool {
             .is_some_and(|suffix| suffix.starts_with('/'))
 }
 
+/// Recognise a cache resource and its lookup policy, rejecting invalid store
+/// hashes and archive filenames.
 pub(super) fn classify_nix_cache_target(target: &str) -> Option<(VmNixCacheView, VmNixCacheRoute)> {
     if let Some(route) = classify_target_under(VM_NIX_CACHE_PATH_PREFIX, target) {
         return Some((VmNixCacheView::Proxied, route));
@@ -81,6 +77,7 @@ fn classify_target_under(prefix: &str, target: &str) -> Option<VmNixCacheRoute> 
     Some(VmNixCacheRoute::NarInfo { hash })
 }
 
+/// Answer as an empty cache, serving only `nix-cache-info`.
 pub(in crate::vm_http) fn route_nix_cache_request_without_upstream(
     request: &VmHttpRequest,
 ) -> VmHttpResponse {

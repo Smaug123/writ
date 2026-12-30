@@ -1,6 +1,5 @@
-//! Example-based tests for the approve-attempt state machine: the
-//! start / mark-uncertain / complete transitions, the forward-only and
-//! mint-immutability triggers, and the per-state CHECK constraints.
+//! Exercise the steps of an approval and the database rules that prevent
+//! conflicting updates.
 
 use super::test_support::*;
 use super::*;
@@ -513,11 +512,8 @@ fn complete_attempt_pre_patch_failure_from_uncertain_preserves_mint() {
     );
 }
 
-/// The "mint succeeded, walker failed before TX2" path from the
-/// design doc. State transitions started → resolved(pre_patch_failure)
-/// in a single UPDATE that also captures the mint that was minted
-/// but never used. The audit row records the burned credential
-/// even though no PATCH was issued.
+// A failure preparing Git objects leaves the branch unchanged, but the issued token
+// still belongs in the log.
 #[test]
 fn complete_attempt_pre_patch_failure_capturing_mint_from_started() {
     let log = AuditLog::open_in_memory().unwrap();
@@ -564,10 +560,7 @@ fn complete_attempt_pre_patch_failure_capturing_mint_from_started() {
     );
 }
 
-/// Refuses from `Uncertain`: that row already carries its mint via
-/// `mark_attempt_uncertain`, and the column-level immutability
-/// trigger would block writing a different one. Callers in this
-/// state must use the plain `complete_attempt_pre_patch_failure`.
+// An uncertain attempt already has a token. Complete it using the stored details.
 #[test]
 fn complete_attempt_pre_patch_failure_capturing_mint_refuses_uncertain() {
     let log = AuditLog::open_in_memory().unwrap();
@@ -1143,8 +1136,8 @@ fn record_attempt_mint_refused_twice() {
     );
 }
 
-/// The agreement trigger: TX2 must not write a mint that differs from
-/// the one the ledger already recorded for the attempt.
+// The token used to update the branch must match the one already recorded in the
+// ledger.
 #[test]
 fn mark_attempt_uncertain_refused_when_mint_disagrees_with_ledger() {
     let log = AuditLog::open_in_memory().unwrap();
@@ -1331,11 +1324,8 @@ fn mint_ledger_trigger_refuses_insert_for_resolved_attempt() {
     );
 }
 
-/// Resolving a minted `Started` attempt through the *plain*
-/// pre-PATCH-failure DAO must still carry the ledger mint onto the
-/// resolved row: invariant 9 says a recorded credential's identity
-/// follows the attempt to every later state, whichever DAO method
-/// performs the resolve.
+// When preparation fails after issuing a token, the failure record must keep the
+// token identity from the ledger.
 #[test]
 fn plain_pre_patch_failure_copies_the_ledger_mint() {
     let log = AuditLog::open_in_memory().unwrap();
@@ -1376,10 +1366,7 @@ fn plain_pre_patch_failure_copies_the_ledger_mint() {
     }
 }
 
-/// Defence-in-depth for the same invariant: a raw-SQL resolve that
-/// leaves the inline mint NULL while a ledger row exists must be
-/// refused by trigger, so no future DAO method (or manual SQL) can
-/// recreate the conflicting projection.
+// Try the same write in raw SQL to check that the trigger rejects a missing token.
 #[test]
 fn trigger_refuses_resolving_a_minted_attempt_without_its_mint() {
     let log = AuditLog::open_in_memory().unwrap();

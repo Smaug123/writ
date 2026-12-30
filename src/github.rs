@@ -1,25 +1,15 @@
-//! GitHub App installation-token minter.
+//! Request a GitHub App installation token for one repository. Pass the permission
+//! from [`crate::policy::decide`] and the session's agent kind to
+//! [`GitHubMinter::mint_for_agent`].
 //!
-//! Given a granted scope and a TTL ceiling, produces a short-lived
-//! installation token narrow-scoped to one repo and the requested
-//! permissions. The flow:
+//! The broker checks the installation owner before requesting the token and
+//! compares the returned repository, permissions and expiry with the authorised
+//! values. GitHub normally issues a token valid for about an hour. A shorter
+//! configured maximum can therefore cause the request to fail.
 //!
-//!   1. Load the App's RSA private key from the configured `SecretStore`.
-//!   2. Sign an app JWT (RS256, `iss` = app id, `exp` ≤ 10 min).
-//!   3. POST `/app/installations/{id}/access_tokens` with the JWT as
-//!      `Authorization: Bearer …`, and a body restricting repositories
-//!      and permissions.
-//!   4. Trust GitHub's `expires_at` as authoritative for the grant record,
-//!      but refuse to mint at all if that expiry exceeds the policy's TTL
-//!      ceiling (plus a small clock-skew tolerance). GitHub cannot be asked
-//!      for a shorter-lived token, so a policy asking for less than ~1h
-//!      will be refused rather than produce an audit record that lies
-//!      about the lifetime.
-//!
-//! The broker does not wrap or re-sign the token — it hands the raw
-//! installation token back to the agent so standard `gh`/Octokit tooling
-//! works unchanged. We record the `jti` we generated alongside the grant
-//! so webhooks observed later can be reconciled by time, actor, and repo.
+//! Use [`MintedToken::into_grant_and_token`] for an agent credential or
+//! [`MintedToken::into_promote_pieces`] to approve a staged push. Each returns the
+//! information needed to record the credential in the audit log.
 
 use crate::audit::PromoteMintAudit;
 use crate::core::{
@@ -36,55 +26,43 @@ fn default_api_base() -> String {
     "https://api.github.com".into()
 }
 
-/// How far we backdate `iat` to tolerate a broker clock running behind
-/// GitHub's. 60 s is the most we can spend here without forcing the
-/// lifetime tight enough that immediate-use JWTs become risky.
+// Backdate the issuance time to allow for a small difference between the broker and
+// GitHub clocks.
 const JWT_BACKDATE_SECONDS: i64 = 60;
 
-/// How long we ask the JWT to live. GitHub rejects anything over 10
-/// minutes (600 s) measured from `iat` to `exp`; with a 60 s backdate
-/// the budget is `600 - JWT_BACKDATE_SECONDS = 540 s`. Asking for 540
-/// would put us exactly on the ceiling, so a broker clock as little as
-/// one second ahead of GitHub's would push the span over and trip the
-/// reject. Leave 60 s of explicit headroom for that case.
+// The backdated issuance and the requested expiry must fit within GitHub's
+// ten-minute limit. Leave a minute to spare.
 const JWT_LIFETIME_SECONDS: i64 = 8 * 60;
 
-/// Tolerance added to the TTL ceiling check when comparing the broker's
-/// `now` against GitHub's `expires_at`. GitHub computes `expires_at` from
-/// its own clock, so a broker clock that's a few seconds behind GitHub
-/// would otherwise reject perfectly valid tokens. 60 s is loose enough to
-/// cover any non-pathological NTP state and tight enough that a broken
-/// clock can't silently widen the grant envelope by a meaningful amount.
+// GitHub computes the expiry on its own clock. Allow the same minute of clock skew
+// as the audit log.
 const TTL_SKEW_TOLERANCE_SECONDS: i64 = 60;
 
-/// Static configuration for one GitHub App installation.
+/// The GitHub App installation to use for one kind of agent.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GitHubAppConfig {
+    /// ID of the GitHub App itself.
     pub app_id: u64,
+    /// ID of this installation of the App for the configured user or organisation.
     pub installation_id: u64,
-    /// The user or organisation that owns the installation. GitHub's
-    /// `POST /app/installations/{id}/access_tokens` endpoint takes an
-    /// *unqualified* `repositories` list, which the installation resolves
-    /// against its own set. A request asking for `openai/agent-infra` on
-    /// an installation that owns `patrick/agent-infra` would otherwise
-    /// mint a token for the wrong repo while the audit row claimed the
-    /// requested one. Keeping the installation owner in config lets the
-    /// minter reject the request before any token is issued.
+    /// User or organisation that owns the installation. A repository request must
+    /// name this owner. For example, an installation for `team-a` cannot serve a
+    /// request for `team-b/tools` even if both organisations have a repository
+    /// called `tools`.
     pub installation_owner: String,
-    /// Key under which the RSA private key (PEM) is stored in the
-    /// broker's `SecretStore`. The broker never reads the key from disk
-    /// or env directly — that's the secret store's job.
+    /// Name of the entry in [`SecretStore`] holding the App's PEM-encoded private
+    /// key.
     pub private_key_secret: SecretKey,
-    /// Base URL of the GitHub REST API, without trailing slash. Defaults
-    /// to the public GitHub API; override for GitHub Enterprise Server.
+    /// GitHub REST API base URL. Defaults to the public API. Set this to use GitHub
+    /// Enterprise Server.
     #[serde(default = "default_api_base")]
     pub api_base: String,
 }
 
-/// GitHub App configuration available to a broker. The map is non-empty by
-/// construction — every session must select an App keyed by its
-/// [`AgentKind`].
+/// GitHub App installations indexed by the session's [`AgentKind`]. Configure at
+/// least one installation. A session can request a token only for a configured
+/// kind.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(try_from = "BTreeMap<AgentKind, GitHubAppConfig>")]
 pub struct GitHubAppRegistryConfig {
@@ -99,6 +77,7 @@ impl TryFrom<BTreeMap<AgentKind, GitHubAppConfig>> for GitHubAppRegistryConfig {
     }
 }
 
+/// The broker needs at least one GitHub App installation.
 #[derive(Debug, Error, Eq, PartialEq)]
 pub enum GitHubAppRegistryConfigError {
     #[error("at least one GitHub App must be configured")]
@@ -106,6 +85,7 @@ pub enum GitHubAppRegistryConfigError {
 }
 
 impl GitHubAppRegistryConfig {
+    /// Build the registry, rejecting an empty map.
     pub fn new(
         agent_apps: BTreeMap<AgentKind, GitHubAppConfig>,
     ) -> Result<Self, GitHubAppRegistryConfigError> {
@@ -115,36 +95,18 @@ impl GitHubAppRegistryConfig {
         Ok(Self { agent_apps })
     }
 
+    /// Look up configured installations by agent kind.
     pub fn agent_apps(&self) -> &BTreeMap<AgentKind, GitHubAppConfig> {
         &self.agent_apps
     }
 }
 
-/// A freshly-minted installation token, bundled with the metadata needed
-/// to build a matching audit record. Fields are private on purpose: the
-/// only way to get the raw token out — and the only way to produce a
-/// `CredentialGrant` for the audit log — is to consume this value via
-/// [`MintedToken::into_grant_and_token`] (capability-grant flow) or
-/// [`MintedToken::into_promote_pieces`] (approve-time promote flow).
-/// Pairing the token and its matching audit-context through a single
-/// consuming call rules out a whole class of drift bugs where the audit
-/// record disagrees with the token that was actually handed to the agent
-/// (wrong `jti`, a fresh `UnixMillis::now()` instead of the broker-clock
-/// reading the TTL check validated, a scope different from the one the
-/// minter signed for).
+/// An installation token and the details needed to audit it. Debug output redacts
+/// the credential.
 ///
-/// `api_base` is carried alongside the token because the credential is
-/// only meaningful against the same GitHub instance the minter signed
-/// against. The promote consumer needs it to construct
-/// [`crate::github_git_db::GitDataClient`]; leaving it on the minter and
-/// re-resolving per-agent at call time would risk drift between the
-/// instance the token was minted against and the instance it is used
-/// against. Trailing slashes are stripped on construction so callers can
-/// concatenate it onto path suffixes directly.
-///
-/// `Debug` is hand-rolled to redact the token string: a stray
-/// `tracing::debug!({minted:?})` or `dbg!` would otherwise spray a live
-/// credential into logs. All other fields are safe to print.
+/// Use [`Self::into_grant_and_token`] to issue the token to an agent. Use
+/// [`Self::into_promote_pieces`] for a staged push so the update goes to the same
+/// GitHub instance that issued the token.
 pub struct MintedToken {
     token: String,
     jti: Jti,
@@ -170,35 +132,34 @@ impl std::fmt::Debug for MintedToken {
 }
 
 impl MintedToken {
-    /// Broker-clock timestamp captured immediately before the mint request
-    /// went out, and the reference against which GitHub's `expires_at` was
-    /// compared for the TTL check.
+    /// Broker time used as the start of the permitted token lifetime.
     pub fn issued_at(&self) -> UnixMillis {
         self.issued_at
     }
 
-    /// The expiry GitHub said it will enforce. Authoritative.
+    /// Expiry reported by GitHub.
     pub fn expires_at(&self) -> UnixMillis {
         self.expires_at
     }
 
+    /// ID the broker assigned to this credential for the audit log.
     pub fn jti(&self) -> Jti {
         self.jti
     }
 
+    /// The repository and permissions checked against GitHub's response.
     pub fn scope(&self) -> &GitHubGrantedScope {
         &self.scope
     }
 
+    /// ID of the App that issued the token.
     pub fn github_app_id(&self) -> u64 {
         self.github_app_id
     }
 
-    /// Consume the minted token, returning the raw token string (to hand
-    /// to the agent) and the matching `CredentialGrant` (to record in the
-    /// audit log). The grant's `(jti, issued_at, expires_at, scope,
-    /// github_app_id)` come straight from the mint, so there's no way for
-    /// them to drift from what was actually issued.
+    /// Return the raw token and its matching grant, in that order. Record the grant
+    /// against `request_id` and `session_id` before returning the token to the
+    /// agent.
     pub fn into_grant_and_token(
         self,
         request_id: RequestId,
@@ -216,18 +177,9 @@ impl MintedToken {
         (self.token, grant)
     }
 
-    /// Consume the minted token for the approve-time promote flow.
-    /// Returns `(api_base, token, mint_audit)` — the API base the token
-    /// authenticates against (suitable for [`crate::github_git_db::GitDataClient`]),
-    /// the raw token string, and the [`PromoteMintAudit`] payload to
-    /// record on the approve attempt and resolution rows. Unlike
-    /// [`Self::into_grant_and_token`] this does not produce a
-    /// `CredentialGrant`: the approve handler runs after the originating
-    /// session is closed, so this mint cannot be threaded through the
-    /// session-scoped `request` / `grant_log` audit chain. The four
-    /// mint fields are recorded inline on the
-    /// `git_push_approve_attempt` row (and the joint
-    /// `git_push_resolution` row on the success path) instead.
+    /// Return the GitHub API base URL, raw token and [`PromoteMintAudit`] for an
+    /// approval. Use this API base for the branch update. Record the credential on
+    /// the approval attempt because the original session may have closed.
     pub fn into_promote_pieces(self) -> (String, String, PromoteMintAudit) {
         let audit = PromoteMintAudit {
             jti: self.jti,
@@ -239,25 +191,21 @@ impl MintedToken {
     }
 }
 
-/// Mints installation tokens for the configured GitHub Apps. The
-/// long-lived private-key material is held by the broker's secret
-/// store and passed in on each mint, so the minter itself is
-/// stateless apart from the App registry and the HTTP client.
+/// Requests installation tokens for the configured GitHub Apps. The caller supplies
+/// a [`SecretStore`] for each request so the broker can pick up a replacement
+/// private key.
 pub struct GitHubMinter {
     config: GitHubAppRegistryConfig,
     http: reqwest::Client,
 }
 
-/// Per-request timeout for calls out to GitHub. Above a few seconds GitHub is
-/// either degraded or the network has failed — waiting longer trades a failed
-/// request for a blocked caller, which is the wrong side of that bargain for
-/// a broker serving multiple agents.
+// Bound the time an agent waits for a GitHub request.
 const GITHUB_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-/// Tighter cap on the TCP/TLS handshake specifically, so a black-holed route
-/// can't eat the full per-request budget before the body even starts.
+// Reserve part of the request budget for the response after connection setup.
 const GITHUB_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl GitHubMinter {
+    /// Create a token issuer that selects a GitHub App by agent kind.
     pub fn new_registry(config: GitHubAppRegistryConfig) -> Self {
         let http = reqwest::Client::builder()
             .user_agent("writ/0.1")
@@ -268,13 +216,13 @@ impl GitHubMinter {
         Self { config, http }
     }
 
-    /// Mint using the GitHub App selected by the session-level agent kind.
-    /// `agent_kind` must be present and must have a matching configured App.
+    /// Request a credential using the App configured for this session's agent kind.
+    /// Supply the [`AuthorizedMint`] from [`crate::policy::decide`]. An absent or
+    /// unconfigured agent kind is an error.
     ///
-    /// Takes an [`AuthorizedMint`], not a bare scope: the only way to obtain
-    /// one is [`crate::policy::decide`], so a caller cannot mint a credential
-    /// the policy engine never authorised. This is the type-level guard that
-    /// keeps the staged-push approve path subject to `writable_repos`.
+    /// A successful policy decision can still result in an error here, for example
+    /// when GitHub returns different permissions or an expiry beyond the permitted
+    /// lifetime.
     pub async fn mint_for_agent(
         &self,
         secrets: &dyn SecretStore,
@@ -291,11 +239,8 @@ impl GitHubMinter {
         .await
     }
 
-    /// Test-only shim: mint from a bare scope by wrapping it in an
-    /// [`AuthorizedMint::for_test`]. The minter's own unit tests exercise its
-    /// HTTP/JWT/echo-check behaviour against arbitrary scopes and have no
-    /// policy to route through; production callers must go via
-    /// [`mint_for_agent`](Self::mint_for_agent).
+    // Exercise the GitHub client with arbitrary scopes in unit tests. Production
+    // callers need a policy decision.
     #[cfg(test)]
     async fn mint_for_agent_scoped(
         &self,
@@ -502,6 +447,8 @@ impl GitHubMinter {
     }
 }
 
+/// Why the broker could not issue the requested token. Use [`Self::agent_message`]
+/// when reporting the failure to the agent.
 #[derive(Debug, Error)]
 pub enum MintError {
     #[error(
@@ -518,11 +465,8 @@ pub enum MintError {
     Jwt(#[from] jsonwebtoken::errors::Error),
     #[error("HTTP error: {0}")]
     Http(#[from] reqwest::Error),
-    /// `body` carries the full error payload GitHub returned; `Display`
-    /// truncates it so that logs pulling the error via `{err}` don't
-    /// inherit an unbounded-length payload (and get a lightly defensive
-    /// cap against any unexpected sensitive echo). Programmatic callers
-    /// that actually want the full body can destructure the variant.
+    /// GitHub returned an error response. `body` holds the whole response body.
+    /// Display formatting shortens it for logs.
     #[error("GitHub returned {status}: {}", truncate_for_display(body))]
     ApiError { status: u16, body: String },
     #[error("GitHub returned a malformed expiry timestamp {0:?}")]
@@ -579,18 +523,9 @@ pub enum MintError {
 }
 
 impl MintError {
-    /// Bounded, label-form rendering of a mint failure for the agent-facing
-    /// protocol surface (`CapabilityOutcome::Error.message` →
-    /// `ServerMessage::Error.message`). The full `Display` is retained for
-    /// the audit log, where operators want everything; the agent only ever
-    /// sees this label, so the protocol never carries unbounded payloads
-    /// (HTTP error bodies, GitHub-returned repository lists, wrapped
-    /// `reqwest`/`SecretError` chains) and never echoes potentially
-    /// sensitive content from a backend response.
-    ///
-    /// Variants whose `Display` is intrinsically bounded *and* useful for
-    /// diagnosing the failure (for example, `MissingAgentKind`'s
-    /// instructive remediation text) are passed through verbatim.
+    /// Return a bounded explanation suitable for the agent. This omits backend
+    /// response bodies and underlying error chains that may contain sensitive
+    /// details.
     pub fn agent_message(&self) -> String {
         match self {
             // Pass-through arms: every payload field on these variants is

@@ -1,61 +1,11 @@
-//! The daemon's interpreter for the locked profile's start sequence.
+//! Start the locked guest after the daemon has reserved the session, checked
+//! the network, installed the initial firewall and started the broker.
 //!
-//! Stage E2c-2 of `docs/plans/2026-09-01-ipv4-only-locked-v1.md`. Everything
-//! the locked start needs now exists as data: the sequence
-//! ([`LockedStartStep`]), the phases it establishes
-//! ([`crate::agent_vm_locked_lifecycle`]), the readback
-//! ([`crate::agent_vm_locked_start`]) and the guest's record channel
-//! ([`crate::agent_vm_guest_log`]). This is what walks them.
-//!
-//! Stage E2c-3b gave it its caller: the daemon's start arm dispatches on the
-//! admitted profile, runs the shared prefix, spawns the broker and hands off
-//! here. What is still shut is admission — `ConfiguredIpv6Profile::admit`
-//! refuses the locked profile, so no configuration produces the decision that
-//! arm matches on. Stage E2c-3c opens that door.
-//!
-//! # Why it is not the legacy interpreter
-//!
-//! `start_agent_vm_session` is synchronous and has no state store. The locked
-//! tail is neither: the guest handshake is a bounded async poll, and the
-//! release is a [`ReleaseSignal`] the store mints. So the locked start is its
-//! own function, taking the store, and the legacy path refuses the mode
-//! outright rather than half-running it.
-//!
-//! # What "advance" means here
-//!
-//! Two things move together at every step, and neither may move alone.
-//!
-//! The **typestate** is the proof carried forward: each phase's value is
-//! constructible only from its predecessor, so the compiler holds the order.
-//! The **record** is what the host would find after a crash. Every step
-//! writes the record *before* the effect whose completion it would otherwise
-//! have to infer — most sharply at the release, where
-//! [`AgentVmSessionStateStore::record_release_attempted`] hands back the only
-//! `ReleaseSignal` in existence and does so only after writing
-//! `ReleaseAttempted`.
-//!
-//! Nothing here retries. Every failure leaves the workload unreleased and the
-//! session's phase saying how far it got, which is what boot reconcile reads.
-//!
-//! # What gates the release, and what does not
-//!
-//! Two facts, both host-observed: the image the runtime actually built
-//! (`LockedContainerShape`, which also confirms PID 1 *is* the initializer,
-//! running as root, with no interposed runtime init), and the initializer's
-//! own `security-ready` record.
-//!
-//! Deliberately *not* a third: a pre-release read of the guest's
-//! `/proc/1/status` against
-//! [`LockedAwaitingRelease`](writ_guest_init::proc_status). Stage B1 built
-//! that type and Stage E3's proof reads it on hardware, but making it a
-//! production gate would mean a `container exec` into the guest — the one
-//! move layer 2 exists to avoid — to learn something the two facts above
-//! already bound: the initializer is the one from the admitted image, and it
-//! published the record its own handoff emits only after the capability drop
-//! it is asserting. A `/proc` read would catch an *admitted image whose
-//! initializer is buggy*, which is a real if narrow gap; it is E3's to close
-//! with evidence rather than this path's to close with an exec. See the plan
-//! note under Stage E2c-2.
+//! [`run_locked_start`] checks the container before starting its initializer.
+//! It then installs the final firewall, waits for the guest to drop
+//! privileges and records the release attempt before sending a signal. The
+//! saved phase lets cleanup determine whether the workload might already be
+//! running.
 
 use crate::agent_vm_firewall::PfInstallPhase;
 use crate::agent_vm_guest_log::{GuestLogChannel, SecurityReadyError};
@@ -75,23 +25,15 @@ use crate::agent_vm_probe::{BoundedProbe, ProbeRunFailure, run_bounded_probe};
 use crate::vm_http::BrokerListening;
 use std::time::Duration;
 
-/// How long any one `container` command in the sequence may take.
-///
-/// The create resolves an image and the start boots a VM, so this is sized
-/// for a cold runtime rather than for a command.
+/// How long to wait for each individual `container` command.
 pub const LOCKED_CONTAINER_STEP_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// The most output any `container` step in the sequence may produce.
-///
-/// Only the readback's `container inspect` has anything to say; the others are
-/// expected to be quiet, and a chatty one is refused rather than read.
+/// Maximum number of stdout bytes accepted from one command.
 pub const LOCKED_CONTAINER_STEP_MAX_BYTES: usize = 64 * 1024;
 
-/// Why a locked start did not finish.
-///
-/// Each variant names the step that stopped it, because the phase in the
-/// record says how far the session got and this says why it got no further.
-/// None of them is retryable in place: the caller tears the session down.
+/// Why the locked session didn’t finish starting. Use
+/// [`Self::workload_may_be_running`] to decide whether the agent might
+/// already have started.
 #[derive(Debug, thiserror::Error)]
 pub enum LockedStartError {
     #[error("the locked start's {step} step could not be run: {source}")]
@@ -122,33 +64,22 @@ pub enum LockedStartError {
     GuestEnvironmentUnwritten(#[from] crate::agent_vm_lifecycle::GuestEnvironmentError),
     #[error("the session's phase could not be recorded: {0}")]
     PhaseNotRecorded(#[from] crate::agent_vm_lifecycle::AgentVmSessionStateError),
-    /// The signal was sent and reported success, and then the record could
-    /// not be updated to say so. The workload is running; the record says
-    /// `ReleaseAttempted`, which is the phase that means exactly this.
+    /// The release command succeeded, but the host couldn’t save that result.
     #[error("the workload was released but the final phase could not be recorded: {source}")]
     ReleasedButNotRecorded {
         source: crate::agent_vm_lifecycle::AgentVmSessionStateError,
     },
-    /// The signal was minted and sending it failed or could not be observed.
-    /// The record already says `ReleaseAttempted`, so the workload may be
-    /// running: see [`LockedPhase::workload_may_be_running`](crate::agent_vm_locked_lifecycle::LockedPhase::workload_may_be_running).
+    /// The host tried to release the guest but couldn’t confirm delivery.
     #[error("the release signal was recorded but not confirmed sent: {source}")]
     ReleaseUnconfirmed { source: ProbeRunFailure },
-    /// The broker that is up is not the one this session's guest was pointed
-    /// at. Nothing has been created that the caller did not already own, and
-    /// the guest is still parked.
+    /// The listening broker uses a port this session didn’t advertise.
     #[error("the listening broker is on port {listening}, not a port this session advertises")]
     BrokerIsNotThisSessions { listening: u16 },
 }
 
 impl LockedStartError {
-    /// Whether the workload may be running despite this failure.
-    ///
-    /// True from the release onwards, and only there. A failed or timed-out
-    /// `kill` does not prove non-delivery, and a `kill` that *succeeded*
-    /// before the final write failed proves the opposite — so both answer
-    /// yes. Everything earlier failed with the guest still parked in
-    /// `sigwait`.
+    /// Whether the workload might have started despite this error. Delivery
+    /// can succeed even when the host fails to observe or save the result.
     pub fn workload_may_be_running(&self) -> bool {
         match self {
             Self::ReleaseUnconfirmed { .. } | Self::ReleasedButNotRecorded { .. } => true,
@@ -167,30 +98,14 @@ impl LockedStartError {
     }
 }
 
-/// Run the locked start for a session whose record has already been claimed.
+/// Finish starting a locked VM. Pass the saved claim, the digest of the
+/// approved image and the channel for reading the initializer’s log. The
+/// network and initial firewall must be in place and the broker must be
+/// listening on a port advertised by this plan.
 ///
-/// `state` is the `Claimed` record [`AgentVmSessionStateStore::create_starting`]
-/// wrote, and `admitted_image` is the digest Stage D's evidence admitted — the
-/// readback accepts no other. The shared network and bootstrap-firewall prefix
-/// has already run; this is everything from the VM onwards.
-///
-/// `guest_channel` is passed in rather than built here so the bounds the host
-/// waits under are the caller's to state: a daemon uses
-/// [`GuestLogChannel::new`]'s, which are sized for a VM boot.
-///
-/// `broker` is the proof that this session's broker is accepting, which only
-/// spawning it produces. The release is how a locked guest learns the broker
-/// exists — this profile has no broker-ready file for it to wait on — so a
-/// release ordered before the broker is up leaves the guest's egress gate
-/// with nothing to make its positive control against. Stage E2c-2 left that
-/// to a doc comment; here it is a value the caller cannot have without having
-/// brought it about, and the port it names is checked against the one this
-/// plan advertises to the guest, so it cannot be another session's.
-///
-/// On success the record says [`LockedPhase::WorkloadReleased`](crate::agent_vm_locked_lifecycle::LockedPhase::WorkloadReleased) and the guest
-/// is running its own command. On failure the record says how far it got and
-/// the caller cleans up; [`LockedStartError::workload_may_be_running`] says
-/// whether the guest may have been let go first.
+/// On success the host has recorded release. On failure the caller must clean
+/// up the session. Check [`LockedStartError::workload_may_be_running`] before
+/// assuming that no guest code ran after the initializer.
 pub async fn run_locked_start(
     store: &AgentVmSessionStateStore,
     plan: &AgentVmSessionPlan,
@@ -284,28 +199,8 @@ async fn read_back(sequence: &[LockedStartStep]) -> Result<LockedContainerShape,
     Ok(LockedContainerShape::parse(&stdout)?)
 }
 
-/// Install the interface-scoped anchor and read the facts it reports.
-///
-/// The install's own report is the source of the interfaces: the helper
-/// resolves them from the session gateway and the host does not guess. An
-/// install that stopped short of [`PfInstallPhase::Reresolve`] is refused,
-/// because the phases after the load are the ones that check the anchor says
-/// what was asked for.
-///
-/// # Why this one is not deadline-bounded
-///
-/// Every other step here runs under [`run_bounded_probe`], which stops
-/// *waiting* at its deadline but cannot stop the process: the helper runs
-/// behind `sudo`, so the root half is beyond an unprivileged daemon's
-/// `kill(2)`. For a read that is harmless — the fact is simply unread. For an
-/// *install* it is not. Abandoning a running install lets the daemon move on
-/// to teardown, flush the session anchor, and have the helper load its rules
-/// afterwards, leaving an anchor behind for a session that no longer exists.
-///
-/// So the install is waited for. The capture is still bounded in *bytes*, so
-/// a chatty helper cannot exhaust host memory, but the daemon does not
-/// continue until the privileged half has finished — which is also what the
-/// legacy launch does with the same command.
+/// Install and check the firewall rules for the VM’s interfaces. Require the
+/// helper to finish checking the rules and resolving the interfaces again.
 async fn install_final_firewall(
     sequence: &[LockedStartStep],
 ) -> Result<FirewallFacts, LockedStartError> {
@@ -316,6 +211,10 @@ async fn install_final_firewall(
             _ => None,
         })
         .expect("the locked sequence has a firewall step");
+    // Wait for the helper even if it takes longer than a probe. The daemon
+    // cannot stop a root process. If cleanup ran before the helper finished,
+    // it could remove the rules only for the helper to load them again. Limit
+    // the output size instead.
     let output = invocation
         .run_capturing_output_bounded(PF_HELPER_INSTALL_REPORT_MAX_BYTES)
         .await
@@ -343,11 +242,8 @@ async fn install_final_firewall(
     )?)
 }
 
-/// Send the one signal that exists.
-///
-/// A failure here is not a failure to release: the `kill` may have been
-/// delivered and the report lost. The record already says
-/// `LockedPhase::ReleaseAttempted`, which is what makes that answerable.
+/// Send a release signal issued by the state store. A failed command can
+/// leave delivery uncertain.
 async fn send_release(signal: &ReleaseSignal) -> Result<(), LockedStartError> {
     let probe = BoundedProbe {
         invocation: signal.invocation().clone(),

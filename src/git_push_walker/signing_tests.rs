@@ -1,6 +1,5 @@
-//! Example-based tests for inline commit signing in the walker:
-//! the `Some(signing_key)` path emits a verifiable SSHSIG, every
-//! commit in a chain is signed, and `None` omits the field.
+//! Check signatures on every replayed commit when a key is provided and the
+//! absence of a signature field otherwise.
 
 use super::test_fixture::InMemoryGitObjectSource;
 use super::test_support::*;
@@ -23,16 +22,9 @@ fn load_test_public_key() -> ssh_key::PublicKey {
     ssh_key::PublicKey::from_openssh(PUBLIC_OPENSSH).expect("fixture public key parses")
 }
 
-/// Drive `replay_commits` with `signing_key: Some(&key)` for a
-/// single-commit chain and assert the create_commit POST body
-/// carries an SSHSIG signature that verifies under the `"git"`
-/// namespace against the canonical bytes
-/// [`crate::git_commit_sign::canonical_commit_bytes`] would
-/// produce for the same wire fields. This is the property the
-/// promotion path leans on: GitHub verifies the signature against
-/// the bytes it re-canonicalises from the wire body, so a
-/// signature that round-trips under our own canonicaliser is the
-/// same bytes GitHub will see.
+/// Rebuild a single commit from the fields sent to GitHub. Its SSH signature must
+/// verify against those bytes in the `git` namespace. This checks that the broker
+/// signs the same content it uploads.
 #[tokio::test]
 async fn replay_with_signing_key_sends_verifiable_signature_to_create_commit() {
     use crate::git_commit_sign::{CommitSigningInput, canonical_commit_bytes};

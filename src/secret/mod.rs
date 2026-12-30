@@ -1,12 +1,6 @@
-//! Persistent secret storage for the daemon's long-lived secrets: the GitHub
-//! App private keys that sign installation-token JWTs and the writ signing
-//! key.
-//!
-//! The `SecretStore` trait has two implementations (file and
-//! keyring), which justifies the abstraction rather than violating
-//! "no interface for one implementation". A future third backend (e.g.
-//! Vault for shared team use) would slot in behind the same trait without
-//! disturbing callers.
+//! Keep the daemon's long-lived secrets, such as GitHub App keys and Writ's signing
+//! key, in one [`SecretStore`]. Select [`KeyringSecretStore`] for the operating
+//! system's keyring or [`FileSecretStore`] for files in a private directory.
 
 mod file;
 mod keyring_store;
@@ -17,6 +11,7 @@ pub use keyring_store::KeyringSecretStore;
 use serde::Deserialize;
 use thiserror::Error;
 
+/// Why the broker could not open the store or complete an operation.
 #[derive(Debug, Error)]
 pub enum SecretError {
     #[error("I/O error: {0}")]
@@ -41,16 +36,14 @@ pub enum SecretError {
     InvalidKey { key: String, reason: &'static str },
 }
 
-/// A validated key under which a secret may be stored.
-///
-/// Parse-don't-validate: secret keys are restricted at construction time
-/// (non-empty, no `/`, no NUL, no leading `.`) so the file backend can
-/// map keys to filenames without worrying about path traversal, and all
-/// backends can rely on the constraint.
+/// The name used to look up a secret. Both stores accept the same names, so a key
+/// can also serve as a filename.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct SecretKey(String);
 
 impl SecretKey {
+    /// Require a nonempty key with no slash or NUL byte. A leading dot is reserved
+    /// for temporary files.
     pub fn new(key: impl Into<String>) -> Result<Self, SecretError> {
         let s: String = key.into();
         let reason = if s.is_empty() {
@@ -70,6 +63,7 @@ impl SecretKey {
         Ok(Self(s))
     }
 
+    /// The original key as supplied to [`Self::new`].
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -81,8 +75,7 @@ impl std::fmt::Display for SecretKey {
     }
 }
 
-/// Parse-don't-validate: run the same checks `new` performs so a config
-/// file with an invalid key name fails at load time, not at first use.
+// Use the same name checks when reading configuration as when writing a secret.
 impl<'de> Deserialize<'de> for SecretKey {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let s = String::deserialize(d)?;
@@ -90,17 +83,16 @@ impl<'de> Deserialize<'de> for SecretKey {
     }
 }
 
-/// Backing store for long-lived secrets. Implementations must be safe to
-/// share across threads.
+/// Persistent storage shared by all of a broker's sessions.
 pub trait SecretStore: Send + Sync {
-    /// Returns `Ok(None)` if the key is not present, `Ok(Some(...))` with
-    /// the value otherwise. Non-"not found" errors bubble up.
+    /// Return the stored text. A missing key gives `Ok(None)`. An inaccessible or
+    /// unreadable store gives an error.
     fn get(&self, key: &SecretKey) -> Result<Option<String>, SecretError>;
 
     /// Store `value` under `key`, overwriting any previous value.
     fn put(&self, key: &SecretKey, value: &str) -> Result<(), SecretError>;
 
-    /// Remove `key`. Deleting a missing key is a no-op (returns `Ok(())`).
+    /// Delete the secret if present. Removing a missing key succeeds.
     fn delete(&self, key: &SecretKey) -> Result<(), SecretError>;
 }
 

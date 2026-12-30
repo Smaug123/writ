@@ -1,12 +1,6 @@
-//! Session-plan construction for the agent-VM lifecycle.
-//!
-//! [`AgentVmSessionPlan`](super::AgentVmSessionPlan) is the planner: from a
-//! session's identity, network, and tool paths it derives the ordered
-//! start-step state machine, the individual [`super::ProcessInvocation`]s for
-//! network/firewall/VM setup, and the matching teardown plan. This module holds
-//! only that construction logic (an inherent `impl` block); the `AgentVmSessionPlan`
-//! struct and the types it references stay in the parent module. Extracted from
-//! `agent_vm_lifecycle.rs` to keep that file readable; behaviour is unchanged.
+//! Build the commands an [`AgentVmSessionPlan`](super::AgentVmSessionPlan)
+//! needs to start a session and clean it up. Building a plan leaves the host
+//! and guest untouched.
 
 use super::*;
 use crate::agent_vm_guest_log::GuestLogChannel;
@@ -15,6 +9,10 @@ use crate::agent_vm_locked_start::{GUEST_INIT_PATH, LockedStartStep, locked_read
 use writ_guest_init::capability_argv::locked_capability_argv_profile;
 
 impl AgentVmSessionPlan {
+    /// Plan a session with a host broker and no extra guest environment.
+    /// Choose a subnet index in the pool and ports within
+    /// `broker_port_range`. Both IPv4-only modes require an explicit guest
+    /// command.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         session_id: SessionId,
@@ -46,6 +44,10 @@ impl AgentVmSessionPlan {
         )
     }
 
+    /// Plan a session with the given broker placement and guest environment.
+    /// Reject an invalid subnet index, an out-of-range port or an empty
+    /// command in either IPv4-only mode. For a dedicated broker VM, supply
+    /// its address with [`Self::with_broker_pf_host`] once it is known.
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_guest_env(
         session_id: SessionId,
@@ -125,6 +127,9 @@ impl AgentVmSessionPlan {
         &self.broker_ports
     }
 
+    /// Return one URL per broker port, using the subnet gateway. For the
+    /// address of a running broker VM, use the saved session’s
+    /// [`AgentVmSessionState::broker_urls`].
     pub fn broker_urls(&self) -> Vec<BrokerUrl> {
         self.broker_ports
             .as_slice()
@@ -139,26 +144,21 @@ impl AgentVmSessionPlan {
             .collect()
     }
 
-    /// Describes the start sequence as a vector of steps. When guest
-    /// environment variables are configured, the VM-start step's
-    /// [`AgentVmStartInvocation`] is the
-    /// [`AgentVmStartInvocation::RuntimeGuestEnvFile`] form;
-    /// [`start_agent_vm_session`] writes the real 0600 env file immediately
-    /// before invoking `container run`.
+    /// List the operations in the order they run. For a locked session, this
+    /// stops after checking that the VM name is free. Continue with
+    /// [`Self::locked_start_sequence`].
+    ///
+    /// When a guest needs environment variables, the plan uses a placeholder.
+    /// The runner writes a private file just before starting the VM.
     pub fn start_steps(&self) -> Vec<AgentVmStartStep> {
         let mut steps = Vec::new();
-        // Host mode creates the agent's own network; the vm arm shares a network
-        // the broker arm has already created (and removes), so the agent start
-        // skips CreateNetwork. Everything else — inspect/validate and **host PF**
-        // — still runs: `--internal` blocks internet egress but NOT host
-        // reachability (the macOS gateway 192.168.x.1 is still on the link), so
-        // the agent VM must be PF-filtered from host services exactly as in host
-        // mode.
+        // The agent creates its own network for a host broker. A broker VM
+        // creates and owns the shared network. Both placements need a host
+        // firewall because an internal network still lets guests reach the
+        // gateway.
         if self.broker_placement == BrokerPlacement::Host {
-            // Prove the network is absent before creating it, so a failure never
-            // tears down a network this call did not create (the name is
-            // host-global but ownership is only per-state-dir). Vm placement joins
-            // a broker-owned network and so has no create — and no probe.
+            // Check for name conflicts before creation. Cleanup removes
+            // resources by name.
             steps.push(AgentVmStartStep::ProbeNetworkAbsent(
                 self.stop_plan().network_presence_probe(),
             ));
@@ -172,41 +172,25 @@ impl AgentVmSessionPlan {
         steps.push(AgentVmStartStep::InstallFirewall(
             self.install_firewall_invocation(),
         ));
-        // Prove the agent VM is absent before starting it, so a start failure
-        // never tears down a VM this call did not create. Both placements create
-        // the agent VM, so both probe for it.
+        // Both placements create the agent VM, so both check the VM name.
         steps.push(AgentVmStartStep::ProbeVmAbsent(
             self.stop_plan().vm_presence_probe(),
         ));
         if self.ipv6_mode == Ipv6IsolationMode::Ipv4OnlyLockedV1 {
-            // The locked profile's VM steps are not these. From here on it
-            // creates, reads back, and starts a container rather than running
-            // one, and its tail waits on a guest record and a signal the state
-            // store mints — none of which this step machine's interpreter can
-            // carry out. `locked_start_sequence` is the rest, and the daemon
-            // interprets it. Returning the prefix rather than a legacy
-            // `StartVm` is what keeps a dry run of a locked plan honest.
+            // The daemon handles the remaining steps. It needs to inspect a
+            // stopped VM and record its release attempt in the state store.
             return steps;
         }
         steps.push(AgentVmStartStep::StartVm(self.start_vm_invocation()));
         if self.ipv6_mode == Ipv6IsolationMode::Ipv4OnlyNoGuestIpv6 {
-            // Host-side backstop first: the VM's bridge now exists, so replace
-            // the bootstrap anchor with the attached one, every rule scoped to
-            // the bridge and its members: the IPv4 allow for the broker tuple,
-            // an IPv4 deny of everything else (whatever source the guest
-            // forges), and an IPv6 deny — a guest-tamper-proof block that a
-            // root agent cannot undo by re-enabling IPv6 and re-acquiring a
-            // vmnet-RA ULA. The pf-helper discovers the interfaces itself from
-            // the session gateway. This runs before the in-guest enforce/probe
-            // (a defence-in-depth belt) and the release, so IPv6 egress is
-            // blocked at the host the whole time.
+            // Once the guest joins the network the helper can discover the
+            // bridge and its members. Restrict those interfaces to the
+            // broker’s IPv4 endpoint before inspecting the guest or letting
+            // it run the command.
             steps.push(AgentVmStartStep::InstallGuestIpv6Deny(
                 self.firewall_install_invocation(true),
             ));
-            // Enforce-then-verify the no-guest-IPv6 posture in one guest exec
-            // (the script disables IPv6 in the guest kernel before reporting;
-            // see GUEST_IPV6_ENFORCE_AND_PROBE_SCRIPT), then release the guest
-            // command only once the posture is confirmed.
+            // Verify IPv6 is disabled inside the guest before release.
             steps.push(AgentVmStartStep::ProbeAndValidateGuestIpv6 {
                 probe_invocation: self.enforce_and_probe_guest_ipv6_invocation(),
             });
@@ -217,6 +201,8 @@ impl AgentVmSessionPlan {
         steps
     }
 
+    /// List commands for display, with placeholders for files created at
+    /// runtime. A locked session also needs [`Self::locked_start_sequence`].
     pub fn start_invocations(&self) -> Vec<AgentVmStartInvocation> {
         self.start_steps()
             .into_iter()
@@ -224,10 +210,12 @@ impl AgentVmSessionPlan {
             .collect()
     }
 
+    /// List the commands to remove this session’s resources.
     pub fn stop_invocations(&self) -> Vec<ProcessInvocation> {
         self.stop_plan().stop_invocations()
     }
 
+    /// List the cleanup commands to run if startup failed at `completed`.
     pub fn cleanup_after_partial_start(
         &self,
         completed: CompletedStartStep,
@@ -259,6 +247,8 @@ impl AgentVmSessionPlan {
         }
     }
 
+    /// List the cleanup commands for this outcome. The list is empty after
+    /// success or a failure before any resource could have been created.
     pub fn cleanup_after_start_outcome(&self, outcome: StartOutcome) -> Vec<ProcessInvocation> {
         match cleanup_step_after_start_outcome(outcome) {
             Some(step) => self.cleanup_after_partial_start(step),
@@ -266,6 +256,9 @@ impl AgentVmSessionPlan {
         }
     }
 
+    /// Keep the names, network and firewall settings that cleanup will need.
+    /// The guest environment and command are unnecessary for stopping a
+    /// session.
     pub fn stop_plan(&self) -> AgentVmSessionStopPlan {
         AgentVmSessionStopPlan {
             session_id: self.session_id,
@@ -314,6 +307,13 @@ impl AgentVmSessionPlan {
         )
     }
 
+    /// Check that the inspected IPv4 subnet and gateway match the plan.
+    /// Dual-stack sessions also require the planned IPv6 subnet and gateway.
+    ///
+    /// For IPv4-only sessions, Apple `container` may still report a unique
+    /// local IPv6 `/64`. Accept it only if any reported IPv6 gateway lies
+    /// inside it. The host must still block IPv6 traffic on the guest’s
+    /// interfaces.
     pub fn validate_network_inspection(
         &self,
         inspection: &AppleNetworkInspection,
@@ -334,9 +334,8 @@ impl AgentVmSessionPlan {
             Ipv6IsolationMode::DualStackRequired => {
                 self.validate_dual_stack_ipv6_inspection(inspection)?;
             }
-            // Both IPv4-only profiles ask the same question of the network:
-            // writ never requests an IPv6 subnet for either, so an inspected
-            // network that reports one is a network this session did not plan.
+            // The network can report a local IPv6 subnet even though the
+            // guest must run without routable IPv6.
             Ipv6IsolationMode::Ipv4OnlyNoGuestIpv6 | Ipv6IsolationMode::Ipv4OnlyLockedV1 => {
                 validate_ipv4_only_observed_ipv6(inspection)?;
             }
@@ -376,20 +375,10 @@ impl AgentVmSessionPlan {
         self.firewall_install_invocation(false)
     }
 
-    /// The pf-helper install invocation. `deny_guest_ipv6` selects the post-start
-    /// re-install (`Ipv4OnlyNoGuestIpv6`) that adds `--deny-guest-ipv6`: the
-    /// pf-helper then discovers the agent's bridge itself (from a fixed root-owned
-    /// `ifconfig`) and loads the attached anchor, every rule scoped to the bridge
-    /// and its members: the IPv4 allow, an IPv4 deny, and the IPv6 deny. The
-    /// runner passes no interface names and no tool path — the privileged
-    /// boundary owns discovery. The pre-start install passes `false` (the bridge
-    /// does not exist yet) and loads the subnet-scoped bootstrap anchor.
-    /// Re-loading the same anchor replaces its rules atomically.
-    ///
-    /// The pools and the broker-port range are *not* passed: the helper takes
-    /// those bounds from its root-owned policy file (protocol v2), so this
-    /// unprivileged caller cannot widen them. It passes only the session's own
-    /// facts, which the helper validates against that file.
+    /// Build the command to install the initial subnet rules or, with
+    /// `deny_guest_ipv6`, replace them atomically with rules for the VM’s
+    /// interfaces. The privileged helper discovers the interfaces and checks
+    /// the request against its own policy file.
     fn firewall_install_invocation(&self, deny_guest_ipv6: bool) -> ProcessInvocation {
         let mut args = vec![
             self.tools.pf_helper.as_os_str().to_os_string(),
@@ -433,14 +422,8 @@ impl AgentVmSessionPlan {
         }
     }
 
-    /// The argv every container-creating invocation this planner emits begins
-    /// with: the session's identity, its network, its resources, and the
-    /// per-session tmpfs state. Everything after it is the profile's business.
-    ///
-    /// `subcommand` is `run` for the legacy launch, which creates and starts
-    /// in one step, and `create` for the locked one, which does not start
-    /// until its configuration has been read back. Only `run` detaches;
-    /// `create` starts nothing to detach from.
+    /// Arguments shared by `container run` and `container create`. Only `run`
+    /// starts a process that can detach.
     fn base_container_argv(&self, subcommand: &str, detach: bool) -> Vec<String> {
         let mut args = vec![
             subcommand.to_string(),
@@ -464,26 +447,13 @@ impl AgentVmSessionPlan {
         args
     }
 
-    /// The `container create` that builds a locked-profile agent VM without
-    /// starting it.
+    /// Create a stopped VM for a locked session. Inspect it with
+    /// [`Self::locked_verify_vm_invocation`] and verify the image digest and
+    /// configuration before starting it.
     ///
-    /// Stage E2b; nothing selects it until [`Ipv6IsolationMode`] gains the
-    /// locked variant in Stage E2c. Three things distinguish it from the
-    /// legacy launch, all of them explained in
-    /// [`crate::agent_vm_locked_start`]: Stage B1's capability profile, a
-    /// `/proc` relaxation that gives back every runtime default except
-    /// `/proc/sys`, and the guest initializer named as the container command
-    /// so the image's own entrypoint is left alone.
-    ///
-    /// **Create, verify, then start.** The image is named by *tag*, because
-    /// Apple `container` cannot address a local image by digest — so the
-    /// admitted digest is established by reading the container back with
-    /// [`LockedContainerShape`](crate::agent_vm_locked_start::LockedContainerShape).
-    /// `create` resolves the tag and records the resolved digest without
-    /// running anything, so the readback happens while the container is still
-    /// `stopped`. Doing this with `run` would execute a replaced image's PID 1
-    /// before its digest could be rejected, and that PID 1 need not be an
-    /// initializer that waits to be released.
+    /// Apple `container` resolves a local image by tag. A tag can change
+    /// after admission, so the digest recorded at creation must match the one
+    /// the host approved.
     pub fn locked_create_vm_invocation(&self, env_file: Option<&Path>) -> ProcessInvocation {
         let mut args = self.base_container_argv("create", false);
         args.extend(locked_capability_argv_profile());
@@ -497,9 +467,8 @@ impl AgentVmSessionPlan {
         ProcessInvocation::new(self.tools.container.clone(), args)
     }
 
-    /// `container start <vm>` — run a locked VM that has already been created
-    /// and read back. Detached: `--attach` is what would hold the daemon to
-    /// the guest's streams, and the record channel is `container logs`.
+    /// Start a locked VM after verifying its configuration. Read the guest’s
+    /// records with `container logs`.
     pub fn locked_start_vm_invocation(&self) -> ProcessInvocation {
         ProcessInvocation::new(
             self.tools.container.clone(),
@@ -507,9 +476,8 @@ impl AgentVmSessionPlan {
         )
     }
 
-    /// `container inspect <vm>` — the readback of the created VM, whose output
-    /// [`LockedContainerShape`](crate::agent_vm_locked_start::LockedContainerShape)
-    /// parses.
+    /// Inspect the stopped VM. Parse the output with
+    /// [`LockedContainerShape`](crate::agent_vm_locked_start::LockedContainerShape).
     pub fn locked_verify_vm_invocation(&self) -> ProcessInvocation {
         ProcessInvocation::new(
             self.tools.container.clone(),
@@ -517,13 +485,9 @@ impl AgentVmSessionPlan {
         )
     }
 
-    /// Materialise this session's guest environment as a private file, or
-    /// `None` when there is none to write.
-    ///
-    /// The file is 0600 and deleted when the returned value drops, so a
-    /// caller holds it exactly as long as the command that reads it — see
-    /// [`Self::run_start_vm_invocation`], which does the same for the legacy
-    /// launch.
+    /// Write the guest environment to a mode `0600` file, or return `None`
+    /// for an empty environment. Keep the result until the command finishes.
+    /// Dropping it deletes the file.
     pub(crate) fn create_guest_env_file(
         &self,
     ) -> Result<Option<TempGuestEnvFile>, GuestEnvironmentError> {
@@ -533,18 +497,13 @@ impl AgentVmSessionPlan {
         TempGuestEnvFile::create(&self.guest_env).map(Some)
     }
 
-    /// The locked profile's start, after the shared network and bootstrap-PF
-    /// prefix, as the ordered data an interpreter follows.
+    /// List the remaining steps for a locked session after
+    /// [`Self::start_steps`]. They create and inspect the VM, boot it, check
+    /// its firewall and wait for the initializer before releasing the
+    /// workload.
     ///
-    /// The prefix is not repeated here: probing, creating and validating the
-    /// network and loading the bootstrap anchor are the same work under every
-    /// profile, and [`Self::start_steps`] already projects them. What this
-    /// adds is everything from the VM onwards, which is where the profiles
-    /// stop agreeing.
-    ///
-    /// Stage E2c-1 projects it; the daemon interprets it in E2c-2. Note the
-    /// release step's invocation is for display only — the one that may
-    /// actually be sent is minted by
+    /// The release command in this list is for display only. Send the signal
+    /// returned by
     /// [`AgentVmSessionStateStore::record_release_attempted`](crate::agent_vm_lifecycle::AgentVmSessionStateStore::record_release_attempted).
     pub fn locked_start_sequence(&self, env_file: Option<&Path>) -> Vec<LockedStartStep> {
         vec![

@@ -1,48 +1,28 @@
-//! Git commit-trailer vocabulary for the push-replay pipeline.
-//!
-//! When the broker re-creates a staged push's commits under the App identity
-//! (see `git_push_walker`), it appends trailers so a published commit can
-//! be traced back to the broker session and the exact bundle commit it derived
-//! from. These are the validated trailer types shared by the walker, promote,
-//! and approve paths.
+//! Add Git trailers to commits the broker recreates on GitHub. A trailer can
+//! identify the operator for the entire push or name the original commit in the
+//! guest’s bundle.
 
-/// One trailer to append to every replayed commit. Two shapes:
-///
-/// * [`TrailerSource::Fixed`] — the same `Key: value` on every commit. Use
-///   for invariants like the broker session id or the operator who
-///   promoted the staged push.
-/// * [`TrailerSource::OriginalCommitSha`] — `Key: <bundle commit sha>` on
-///   each replayed commit, so reviewers can trace any App-owned commit
-///   back to the exact bundle commit it derived from.
+/// How to fill in one trailer for each recreated commit.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TrailerSource {
+    /// Repeat the same key and value for every commit.
     Fixed {
         key: TrailerKey,
         value: TrailerValue,
     },
-    OriginalCommitSha {
-        key: TrailerKey,
-    },
+    /// Use the current commit’s original ID as the value.
+    OriginalCommitSha { key: TrailerKey },
 }
 
-/// The left side of a Git trailer (`Key: value`).
-///
-/// Git's own parser is permissive — anything before the first ` :` is a
-/// candidate key — but the cost of accepting odd keys here is that the
-/// rendered trailer block may not round-trip through other tools. The
-/// validated shape matches conventional trailer keys (`Co-authored-by`,
-/// `Signed-off-by`): non-empty, ASCII, starting with a letter, followed
-/// by letters, digits, or `-`.
+/// The key before the colon in a Git trailer, such as `Co-authored-by`.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct TrailerKey(String);
 
-/// The right side of a Git trailer. Constrained at construction to forbid
-/// the control bytes that would break the trailer block on output
-/// (`\n`, `\r`, `\0`). Leading and trailing whitespace are preserved so
-/// the plan is a faithful description of what the executor will emit.
+/// The text after the trailer key. Spaces at either end are preserved.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct TrailerValue(String);
 
+/// Why a trailer key was rejected.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum TrailerKeyError {
     #[error("trailer key must not be empty")]
@@ -55,6 +35,7 @@ pub enum TrailerKeyError {
     InvalidByte(String),
 }
 
+/// Why a trailer value was rejected.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum TrailerValueError {
     #[error("trailer value must not be empty")]
@@ -73,6 +54,8 @@ impl TrailerSource {
 }
 
 impl TrailerKey {
+    /// Require an ASCII letter followed by any number of ASCII letters, digits or
+    /// hyphens.
     pub fn new(raw: impl Into<String>) -> Result<Self, TrailerKeyError> {
         let raw = raw.into();
         if raw.is_empty() {
@@ -92,12 +75,14 @@ impl TrailerKey {
         Ok(Self(raw))
     }
 
+    /// The key without a colon.
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
 impl TrailerValue {
+    /// Accept a nonempty value without newlines, carriage returns or NULs.
     pub fn new(raw: impl Into<String>) -> Result<Self, TrailerValueError> {
         let raw = raw.into();
         if raw.is_empty() {
@@ -109,6 +94,7 @@ impl TrailerValue {
         Ok(Self(raw))
     }
 
+    /// The value with its original spacing.
     pub fn as_str(&self) -> &str {
         &self.0
     }

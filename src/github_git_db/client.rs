@@ -1,12 +1,5 @@
-//! The GitHub git-data HTTP client.
-//!
-//! [`GitDataClient`](super::GitDataClient) is the low-level REST wrapper the
-//! push pipeline uses to create blobs/trees/commits and read/update refs under
-//! the App identity. This module holds only the client's request methods (an
-//! inherent `impl` block); the struct, its timeouts/error types, the domain
-//! types it returns (`TreeEntry`, `CommitIdentity`, …), and the on-the-wire
-//! serialization DTOs stay in the parent module. Split out of
-//! `github_git_db.rs` to keep that file readable; behaviour is unchanged.
+//! Read and create Git objects on GitHub for one approval. Only the branch update
+//! publishes the uploaded commits.
 
 use super::*;
 
@@ -34,21 +27,9 @@ impl GitDataClient {
             .header("User-Agent", USER_AGENT_HEADER)
     }
 
-    /// `api_base` is the GitHub REST API root *without* a trailing slash
-    /// (e.g. `https://api.github.com`); the path segments for each
-    /// endpoint are concatenated on. Tests pass a `wiremock` server URI
-    /// in to swap the destination.
-    ///
-    /// Taking a [`GitDataHttp`] rather than a bare `reqwest::Client`
-    /// makes "every Git Data client is bounded" a fact of the
-    /// constructor instead of a convention: `GitDataHttp` is itself
-    /// only constructible from [`GitDataTimeouts`], so there is no way
-    /// to build a client over an unbounded transport.
-    ///
-    /// Cheap by design — it clones an `Arc`-backed handle and copies two
-    /// strings. The expensive half is [`GitDataHttp::new`], which the
-    /// broker calls once at boot; see that type's docs for why the split
-    /// exists.
+    /// Authenticate requests to `api_base` with the supplied installation token.
+    /// Pass the API root without a trailing slash, for example
+    /// `https://api.github.com`. Reuse the broker’s HTTP transport.
     pub fn new(http: &GitDataHttp, api_base: impl Into<String>, token: impl Into<String>) -> Self {
         Self {
             http: http.http.clone(),
@@ -58,24 +39,14 @@ impl GitDataClient {
         }
     }
 
-    /// `POST /repos/{owner}/{repo}/git/blobs` — upload raw bytes as a
-    /// blob and return the SHA GitHub computed for it.
-    ///
-    /// The body is always sent with `encoding: "base64"`; UTF-8 mode
-    /// would let GitHub interpret a CR / LF / NUL byte differently
-    /// from the staging repo's view of the same blob, which would
-    /// silently desync the SHA the walker is about to plug into the
-    /// next tree. Base64 is the unambiguous transport for arbitrary
-    /// bytes.
-    ///
-    /// The returned SHA is what the next tree-create call must use as
-    /// the `sha` for the corresponding entry; callers track the
-    /// `bundle blob SHA → app blob SHA` mapping themselves.
+    /// Store the exact bytes of a blob and return the object ID GitHub assigns.
+    /// Binary and text files use the same interface.
     pub async fn create_blob(
         &self,
         repo: &RepoRef,
         content: &[u8],
     ) -> Result<GitObjectId, GitDataError> {
+        // Base64 preserves the file bytes even when they contain invalid UTF-8.
         let body = BlobCreateBody {
             content: BASE64_STANDARD.encode(content),
             encoding: "base64",
@@ -97,19 +68,9 @@ impl GitDataClient {
         Ok(parsed.sha)
     }
 
-    /// `POST /repos/{owner}/{repo}/git/trees` — create a tree from a
-    /// list of entries and return the SHA GitHub assigned.
-    ///
-    /// The body lists each entry's `path`, `mode`, `type`, and the
-    /// SHA of the object it references (a blob, an already-created
-    /// subtree, or a submodule commit). We do not use the API's
-    /// `base_tree` parameter: the replay walker recursively creates
-    /// the trees it needs and points unchanged subtrees at their
-    /// existing SHAs, which is unambiguous without a base.
-    ///
-    /// An empty `entries` slice produces git's well-known empty
-    /// tree; the API accepts this and the walker depends on it for
-    /// initial commits whose root is empty.
+    /// Create a directory tree and return its GitHub ID. Supply the complete list
+    /// of entries, using the IDs of any files and subtrees already uploaded. An
+    /// empty slice requests the empty tree.
     pub async fn create_tree(
         &self,
         repo: &RepoRef,
@@ -140,44 +101,13 @@ impl GitDataClient {
         Ok(parsed.sha)
     }
 
-    /// `POST /repos/{owner}/{repo}/git/commits` — create a commit
-    /// pointing at the given `tree`, with the given `parents`, and
-    /// return the SHA GitHub assigned.
+    /// Create a commit without updating a branch. Include any trailers in the
+    /// supplied message. The client sends the text unchanged.
     ///
-    /// `parents` may be empty for an initial commit, or hold several
-    /// entries for an octopus merge. `author` typically preserves
-    /// the bundle commit's authorship; `committer` is the App
-    /// identity.
-    ///
-    /// **GitHub does not auto-sign commits created via the Git
-    /// Database API**, even when the committer matches the App
-    /// identity — that auto-signing only applies to the higher-level
-    /// Contents API. If `signature` is `None`, the resulting commit
-    /// publishes with `verification.reason = "unsigned"` and no
-    /// Verified badge. To get Verified, the caller must supply a
-    /// detached PGP/SSH signature over the canonical commit object
-    /// here; producing that signature is the replay walker's
-    /// responsibility, not this client's.
-    ///
-    /// `message` is forwarded verbatim — the replay layer is
-    /// responsible for appending its provenance trailer before this
-    /// is called.
-    ///
-    /// **When `signature` is `Some`, a returned SHA is a commit GitHub
-    /// affirmed as Verified.** GitHub re-canonicalises the wire fields
-    /// and checks the signature against the commit object it actually
-    /// assembled, then reports the outcome in the response's
-    /// `verification` block; a 2xx alone says only "commit created",
-    /// not "signature verified". This method therefore reads that
-    /// verdict back and refuses to hand out the SHA unless it is
-    /// affirmative — see [`GitDataError::UnverifiedSignedCommit`] and
-    /// [`GitDataError::MissingVerification`]. Callers can rely on the
-    /// stronger statement, which is what lets the replay walker's
-    /// output go straight to branch publication.
-    ///
-    /// When `signature` is `None` no such claim was made, so whatever
-    /// verdict GitHub returns (`verified: false, reason: "unsigned"`)
-    /// is expected and ignored.
+    /// With a supplied signature, this returns the commit ID only if GitHub
+    /// confirms verification. A failed or missing verdict is an error even if the
+    /// object was created. With no signature, this sends an unsigned commit and
+    /// ignores the verdict.
     pub async fn create_commit(
         &self,
         repo: &RepoRef,
@@ -202,6 +132,8 @@ impl GitDataClient {
             .send()
             .await?;
         let response = into_success(response).await?;
+        // A successful HTTP response alone confirms creation. Check the separate
+        // verification result before exposing a signed commit ID for publication.
         let parsed: CommitCreateResponse = response.json().await?;
         if request.signature.is_some() {
             match parsed.verification {
@@ -225,28 +157,16 @@ impl GitDataClient {
         Ok(parsed.sha)
     }
 
-    /// `GET /repos/{owner}/{repo}/git/ref/heads/{branch}` — return
-    /// the App-side commit SHA the named branch currently points at.
-    ///
-    /// Branches in GitHub always point at commits; if the response
-    /// indicates a non-commit object the call returns
-    /// [`GitDataError::UnexpectedRefObjectType`] rather than handing
-    /// back a SHA that the walker would plug into a commit's
-    /// `parents` slot.
-    ///
-    /// The branch name is percent-encoded for the URL path before
-    /// interpolation. Git's branch-naming rules permit several
-    /// URL-reserved bytes (`#`, `%`, `(`, …) that
-    /// [`GitBranchName`] also accepts, so a name like `release#1` or
-    /// `100%` would otherwise turn into a URL fragment or a half-built
-    /// percent-escape and 404 against GitHub. The hierarchical
-    /// separator `/` is preserved so `feature/foo` produces the
-    /// expected nested ref path.
+    /// Return the current commit ID of the named branch. Pass the branch name as
+    /// written in Git, including any slashes. The response must identify a
+    /// commit.
     pub async fn get_branch_head(
         &self,
         repo: &RepoRef,
         branch: &GitBranchName,
     ) -> Result<GitObjectId, GitDataError> {
+        // Keep separators in names such as feature/foo, but encode characters
+        // such as # in release#1 so the URL has no unintended fragment.
         let path = format!(
             "git/ref/heads/{}",
             percent_encode_ref_segment(branch.as_str())
@@ -267,35 +187,19 @@ impl GitDataClient {
         Ok(parsed.object.sha)
     }
 
-    /// `PATCH /repos/{owner}/{repo}/git/refs/heads/{branch}` —
-    /// fast-forward the named branch to `new_head`.
+    /// Ask GitHub to fast-forward the branch to `new_head`. The client always
+    /// sends `force: false`. A successful response confirms the update. GitHub
+    /// can reject it if the branch has moved.
     ///
-    /// `force` is hard-coded to `false` at this layer rather than
-    /// exposed as a parameter. The broker's promote workflow only
-    /// ever publishes an App-identity commit chain that the walker
-    /// built from the App-side branch tip the workflow itself looked
-    /// up, so a non-fast-forward update would mean the walker
-    /// produced a chain that does not descend from the branch tip we
-    /// started from — a broker invariant violation rather than a
-    /// thing to paper over with a force flag. A 422 from GitHub (the
-    /// "not a fast forward" status code) therefore surfaces as a
-    /// regular `ApiError` so the operator sees it.
-    ///
-    /// The endpoint path uses the plural `refs` (vs. the singular
-    /// `ref` used by `GET`). This is the actual GitHub URL grammar,
-    /// not a typo; the per-method asymmetry is documented at
-    /// <https://docs.github.com/en/rest/git/refs>.
-    ///
-    /// Returns `Ok(())` on a 2xx from GitHub. The 200 response carries
-    /// the ref object, but the SHA in it is what we just sent —
-    /// comparing it adds no information that the status code did not
-    /// already convey.
+    /// Check the expected tip separately with [`Self::get_branch_head`]. The two
+    /// requests are not atomic.
     pub async fn update_ref(
         &self,
         repo: &RepoRef,
         branch: &GitBranchName,
         new_head: &GitObjectId,
     ) -> Result<(), GitDataError> {
+        // GitHub uses plural refs for PATCH and singular ref for GET.
         let path = format!(
             "git/refs/heads/{}",
             percent_encode_ref_segment(branch.as_str())

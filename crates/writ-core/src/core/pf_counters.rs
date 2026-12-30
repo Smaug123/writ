@@ -1,32 +1,20 @@
-//! A session anchor's labelled rule counters, as `pfctl -a <anchor> -vsr`
-//! prints them.
+//! Read the packet and byte counts that PF reports for a VM's firewall rules.
 //!
-//! PF keeps a packet and byte counter per loaded rule, and `-v` prints them
-//! under each rule. They are the host-owned evidence the vertical proof
-//! grades on (design record, evidence protocol rule 1): a deny counter that
-//! rose by at least the number of probes the host commanded is proof the
-//! rule decided those frames, where a guest's "I could not connect" is not.
-//! A snapshot is keyed by (label, interface): the attached anchor stamps the
-//! same label on the bridge rule and on each `vmenet` member's rule, so the
-//! label alone is not a key, and the interface is in the rule text. A
-//! subnet-scoped deny of the bootstrap anchor has a label and no interface.
-//! Unlabelled rules (the allows) carry no key and are not counted.
+//! For example, take a snapshot before asking a VM to send test packets, then
+//! another afterwards. [`PfCounterSnapshot::delta`] shows how much traffic each
+//! labelled rule matched. A failed connection alone cannot tell you which rule
+//! blocked it.
 //!
-//! The rule lines are the same text `-sr` prints, parsed with the exact
-//! readback grammar, so a snapshot of an anchor holding a rule this crate
-//! never rendered is an error rather than a partial answer. The counter line
-//! is pfctl's `  [ Evaluations: N  Packets: N  Bytes: N  States: N  ]`, whose
-//! column padding varies with the numbers' widths, so any run of spaces is
-//! accepted between its fields; any other bracketed line under a rule (the
-//! `[ Inserted: uid U pid P ]` line) is skipped.
+//! A bridge and its member interfaces can use the same label. [`PfCounterKey`]
+//! distinguishes them by interface. The initial rules for a subnet have no
+//! interface, and unlabelled allow rules contribute no counters.
 
 use std::collections::BTreeMap;
 
 use super::agent_vm::PfInterface;
 use super::pf_readback::{PfReadbackRule, is_valid_label};
 
-/// What one counter belongs to: a labelled rule, on the interface it is
-/// scoped to if it is scoped to one.
+/// A rule's label together with its interface, if the rule names one.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct PfCounterKey {
     label: String,
@@ -34,7 +22,8 @@ pub struct PfCounterKey {
 }
 
 impl PfCounterKey {
-    /// `None` if the label is not one the readback grammar can carry.
+    /// Create a key if the label can be read back from PF. Use `None` for the
+    /// interface when the rule applies to a whole subnet.
     pub fn new(label: impl Into<String>, interface: Option<PfInterface>) -> Option<Self> {
         let label = label.into();
         is_valid_label(&label).then_some(Self { label, interface })
@@ -58,8 +47,7 @@ impl std::fmt::Display for PfCounterKey {
     }
 }
 
-/// One rule's counters: packets and bytes, both directions summed, as pfctl
-/// prints them.
+/// Packets and bytes counted for one rule, summed over both directions.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PfCounters {
     pub packets: u64,
@@ -72,27 +60,24 @@ pub struct PfCounterSnapshot {
     counters: BTreeMap<PfCounterKey, PfCounters>,
 }
 
-/// The rise of every counter between two snapshots of the same loaded
-/// anchor, componentwise later minus earlier.
+/// Additional packets and bytes counted by each rule between two readings.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PfCounterDelta {
     counters: BTreeMap<PfCounterKey, PfCounters>,
 }
 
-/// Why two snapshots have no delta.
+/// Why the two counter readings cannot be compared.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum PfCounterDeltaError {
-    /// The snapshots count different rules: `missing` are in the earlier
-    /// snapshot only, `extra` in the later only. They are not readings of the
-    /// same anchor.
+    /// The set of rules changed. `missing` lists keys only in the earlier reading,
+    /// and `extra` lists keys only in the later reading.
     #[error("the two snapshots count different rules: missing {missing:?}, extra {extra:?}")]
     KeySetsDiffer {
         missing: Vec<PfCounterKey>,
         extra: Vec<PfCounterKey>,
     },
-    /// A counter fell. Counters only rise between readings of one loaded
-    /// anchor, so the anchor was reloaded in between and the two readings
-    /// are not comparable.
+    /// A packet or byte count decreased. The rules may have been reloaded between
+    /// readings.
     #[error(
         "counter {key} fell from {before:?} to {after:?}: the anchor was reloaded between the snapshots"
     )]
@@ -106,7 +91,8 @@ pub enum PfCounterDeltaError {
 /// Why a `pfctl -vsr` dump did not parse as a session anchor's counters.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum PfCountersParseError {
-    /// A rule line is not one this crate renders, spelled as pfctl prints it.
+    /// The rule is missing its final newline or does not match the format Writ
+    /// expects from `pfctl`.
     #[error("verbose readback line {line_number} is not a session anchor rule: {line:?}")]
     UnrecognisedRule { line_number: usize, line: String },
     /// A rule has no `[ Evaluations: ... ]` line under it.
@@ -115,7 +101,7 @@ pub enum PfCountersParseError {
     /// A rule has more than one `[ Evaluations: ... ]` line under it.
     #[error("the rule at verbose readback line {line_number} has more than one counter line")]
     RepeatedCounters { line_number: usize },
-    /// A bracketed line under a rule is not a counter line this parser reads.
+    /// A counter line has invalid fields or appeared before a rule.
     #[error("verbose readback line {line_number} is not a counter line: {line:?}")]
     UnrecognisedCounters { line_number: usize, line: String },
     /// Two rules share a key, so their counters cannot be told apart.
@@ -124,8 +110,8 @@ pub enum PfCountersParseError {
 }
 
 impl PfCounterSnapshot {
-    /// Assemble a snapshot, refusing a key that appears twice (returned as
-    /// the error).
+    /// Build a snapshot from individual readings. A duplicate key is returned as
+    /// the error.
     pub fn new(
         entries: impl IntoIterator<Item = (PfCounterKey, PfCounters)>,
     ) -> Result<Self, PfCounterKey> {
@@ -138,6 +124,8 @@ impl PfCounterSnapshot {
         Ok(Self { counters })
     }
 
+    /// Look up the totals for one labelled rule. A missing rule returns `None` even
+    /// if other interfaces use its label.
     pub fn get(&self, key: &PfCounterKey) -> Option<PfCounters> {
         self.counters.get(key).copied()
     }
@@ -147,16 +135,19 @@ impl PfCounterSnapshot {
         self.counters.iter().map(|(key, value)| (key, *value))
     }
 
+    /// Number of distinct rules with counters.
     pub fn len(&self) -> usize {
         self.counters.len()
     }
 
+    /// Whether the snapshot contains no labelled rules.
     pub fn is_empty(&self) -> bool {
         self.counters.is_empty()
     }
 
-    /// How far every counter rose from `self` to `later`. Defined only for
-    /// two readings of the same loaded anchor: the same keys, none fallen.
+    /// Subtract this snapshot from a later reading of the same loaded anchor. The
+    /// readings must have identical keys and neither count may decrease for any
+    /// key.
     pub fn delta(&self, later: &Self) -> Result<PfCounterDelta, PfCounterDeltaError> {
         let missing: Vec<_> = self
             .counters
@@ -196,27 +187,31 @@ impl PfCounterSnapshot {
 }
 
 impl PfCounterDelta {
+    /// Return the increase for a rule. A zero increase is distinct from a missing
+    /// rule.
     pub fn get(&self, key: &PfCounterKey) -> Option<PfCounters> {
         self.counters.get(key).copied()
     }
 
-    /// Every rise, in key order.
+    /// Increases in packet and byte counts, in key order.
     pub fn iter(&self) -> impl Iterator<Item = (&PfCounterKey, PfCounters)> {
         self.counters.iter().map(|(key, value)| (key, *value))
     }
 
+    /// Number of rules compared, including those with no increase.
     pub fn len(&self) -> usize {
         self.counters.len()
     }
 
+    /// Whether there were no labelled rules to compare.
     pub fn is_empty(&self) -> bool {
         self.counters.is_empty()
     }
 }
 
 impl PfReadbackRule {
-    /// The counter key this rule's counters are filed under: none for an
-    /// unlabelled rule.
+    /// Return the label and interface used for this rule's counters. Unlabelled
+    /// rules have no key.
     pub fn counter_key(&self) -> Option<PfCounterKey> {
         match self {
             Self::Allow { .. } => None,
@@ -255,10 +250,12 @@ fn parse_counter_line(line: &str) -> Option<PfCounters> {
         .then_some(PfCounters { packets, bytes })
 }
 
-/// Parse a `pfctl -a <anchor> -vsr` dump into the labelled rules' counters.
-/// Every rule line must be a session anchor rule as pfctl prints it, each
-/// followed by exactly one counter line (other bracketed lines under it are
-/// skipped), and every line must end in a newline.
+/// Read counters from `pfctl -a <anchor> -vsr`. Each rule must have one counter
+/// line and every line must end with a newline. The parser skips other bracketed
+/// details such as the identity of the process that inserted the rule.
+///
+/// Only labelled rules appear in the result. An unrecognised rule or duplicate key
+/// makes the whole reading fail.
 pub fn parse_pf_verbose_readback(text: &str) -> Result<PfCounterSnapshot, PfCountersParseError> {
     use PfCountersParseError::*;
     let mut entries = Vec::new();

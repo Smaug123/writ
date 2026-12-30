@@ -1,18 +1,10 @@
-//! Operator-facing structured logging.
+//! Write one JSON event per line to standard error. Use [`init`] to start logging
+//! or [`init_with_file`] to copy events to a file as well. `RUST_LOG` takes
+//! precedence over the supplied filter when it parses successfully.
 //!
-//! Installs a JSON `tracing` subscriber that writes line-delimited
-//! events to stderr. The audit log remains the system of record for
-//! grants and proxy outcomes; tracing covers the operational dimension
-//! where today the codebase has only ad-hoc `eprintln!`.
-//!
-//! Filter precedence: the `RUST_LOG` environment variable if set,
-//! otherwise the `default_filter` passed to [`init`].
-//!
-//! The broker VM runs `writd broker` inside a guest whose stderr is only
-//! reachable via `container logs`. To surface its diagnostics on the host,
-//! [`init_with_file`] adds a *second* JSON sink writing to a file on the
-//! shared session mount; the host daemon tails that file (see the host-side
-//! `broker_log_forwarder`) and re-emits each line into its own logs.
+//! For a broker in a VM, a file on the shared session mount lets the host read
+//! diagnostics without running `container logs`. The audit log separately records
+//! grants and proxy outcomes.
 
 use std::fs::File;
 use std::io::{self, Write};
@@ -24,29 +16,24 @@ use tracing_subscriber::fmt;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
-/// Failure to install the global tracing subscriber.
+/// The filter, output file or global tracing subscriber could not be initialised.
 #[derive(Debug, thiserror::Error)]
 #[error("telemetry init failed: {0}")]
 pub struct TelemetryInitError(String);
 
-/// Default byte cap for the broker's mirrored log file. An anti-runaway bound
-/// hit only pathologically; append-only + hard cap keeps the file **monotonic**
-/// so the host tailer's byte offset never has to account for truncation.
+/// Start dropping new writes to the broker's log file after 8 MiB. The write that
+/// crosses the limit and a single notice can take the file over this size. Standard
+/// error still receives the events.
 pub const BROKER_LOG_FILE_CAP_BYTES: u64 = 8 * 1024 * 1024;
 
-/// The single line appended (once) when [`BoundedFileWriter`] first drops output
-/// at the cap. Leading `\n` guarantees it lands on its own line even if the
-/// event that crossed the cap was written without a trailing newline.
+// Start the notice on a new line even if the last buffer ended without a newline.
 const CAP_NOTICE: &str =
     "\n{\"writ_broker_log\":\"log file cap reached; remaining logs only via `container logs`\"}\n";
 
-/// An append-only [`Write`] that stops accepting event bytes once a byte cap is
-/// reached, appending a one-time `CAP_NOTICE` line the first time it drops.
-///
-/// Whole buffers are written or dropped, never split, so every JSON line stays
-/// intact; the overshoot past the cap is bounded by a single write. The file is
-/// truncated on open (the broker's session mount is fresh per session), so the
-/// host tailer can start at offset 0.
+/// Write whole buffers until the file reaches the byte limit. The buffer that
+/// crosses the limit is written in full. On the next write the file gets one
+/// notice, then further writes report success without adding data. A reader can
+/// keep its offset because the writer never rotates the open file.
 pub struct BoundedFileWriter {
     file: File,
     written: u64,
@@ -55,7 +42,8 @@ pub struct BoundedFileWriter {
 }
 
 impl BoundedFileWriter {
-    /// Create (truncating) the file at `path`, capped at `cap` bytes.
+    /// Create or truncate the file at `path` and start counting bytes towards
+    /// `cap`.
     pub fn create(path: &Path, cap: u64) -> io::Result<Self> {
         let file = std::fs::OpenOptions::new()
             .create(true)
@@ -105,11 +93,9 @@ pub fn init(default_filter: &str) -> Result<(), TelemetryInitError> {
     init_with_file(default_filter, None)
 }
 
-/// Like [`init`], but additionally mirrors events (as JSON) to `log_file` when
-/// given. Used by `writd broker` to publish its logs onto the shared session
-/// mount for the host to tail. The file sink is byte-capped
-/// ([`BROKER_LOG_FILE_CAP_BYTES`]) and wrapped in a `Mutex` so each event's
-/// bytes are written without interleaving across threads.
+/// Install the same subscriber as [`init`]. When `log_file` is supplied, create or
+/// truncate it and copy JSON events there up to [`BROKER_LOG_FILE_CAP_BYTES`].
+/// After that, events continue to appear on standard error.
 pub fn init_with_file(
     default_filter: &str,
     log_file: Option<&Path>,

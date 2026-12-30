@@ -1,16 +1,10 @@
-//! The two text checks every configured directory gets before anything
-//! touches the filesystem: the path is not empty, and it is absolute.
-//!
-//! Configured paths are read from files whose author may have left a key
-//! blank or written a path relative to wherever they happened to be; the
-//! daemon runs from `/` and would resolve such a path somewhere the author
-//! never meant. The check is pure so a config can be rejected on its text
-//! alone, before any directory is created, and it names the field so the
-//! message says which key to fix.
+//! Check paths in configuration files before accessing the filesystem. The daemon
+//! runs from `/`, so a directory written as a relative path could resolve somewhere
+//! the author never intended.
 
 use std::path::{Path, PathBuf};
 
-/// Why a configured path is unusable before the filesystem is consulted.
+/// Which path setting was empty or relative.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum PathShapeError {
     #[error("{field} path must not be empty")]
@@ -19,8 +13,8 @@ pub enum PathShapeError {
     Relative { field: &'static str, path: PathBuf },
 }
 
-/// Accept `path` if it is non-empty, naming `field` otherwise. For a program
-/// name that may legitimately be resolved through `PATH`.
+/// Reject an empty setting and name `field` in the error. Use this for a program
+/// such as `git` that can be found through `PATH`.
 pub fn require_non_empty(field: &'static str, path: &Path) -> Result<(), PathShapeError> {
     if path.as_os_str().is_empty() {
         return Err(PathShapeError::Empty { field });
@@ -28,7 +22,8 @@ pub fn require_non_empty(field: &'static str, path: &Path) -> Result<(), PathSha
     Ok(())
 }
 
-/// Accept `path` if it is non-empty and absolute, naming `field` otherwise.
+/// Require a nonempty absolute path, naming `field` in the error. This does not
+/// check whether the path exists.
 pub fn require_absolute(field: &'static str, path: &Path) -> Result<(), PathShapeError> {
     require_non_empty(field, path)?;
     if !path.is_absolute() {

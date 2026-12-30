@@ -1,12 +1,6 @@
-//! Imperative shell that executes a [`BrokerVmPlan`] (the broker-in-VM arm; see
-//! `docs/vmnet-accept-bug-and-broker-vm-plan.md`).
-//!
-//! The plan in [`crate::broker_vm`] is pure data; this module runs it: create
-//! the egress network, start the broker VM, wait for it to publish its ready
-//! file (host-side, via the shared material mount), and discover its address on
-//! the internal network with `container inspect`. Teardown is the inverse, run
-//! best-effort. Process execution is offloaded to `spawn_blocking` (the
-//! `container` CLI is synchronous); the ready-file wait is async.
+//! Run a [`BrokerVmPlan`] and return the broker’s address on the network it
+//! shares with the agent. The caller owns cleanup even if the broker never
+//! becomes ready.
 
 use std::net::Ipv4Addr;
 use std::path::Path;
@@ -20,28 +14,16 @@ use crate::broker_vm::{
 };
 use crate::core::BrokerPort;
 
-/// How much of the broker's log tail to fold into an
-/// [`BrokerVmLaunchError::ExitedBeforeReady`] — enough for a clap parse error or
-/// a config-load failure, bounded so a chatty broker can't blow up the host
-/// error string.
+/// How many bytes of recent broker output to include in a startup error.
 const BROKER_LOG_CAPTURE_BYTES: usize = 16 * 1024;
 
-/// How long to wait for `container logs` to produce the crash-log tail before
-/// giving up with a placeholder note. The broker VM is already known to have
-/// exited; this keeps a wedged `container logs` from stalling the fast
-/// `ExitedBeforeReady` path all the way out to the ready timeout (which would
-/// reintroduce the very opaque 180s failure this path exists to prevent).
+/// Bound the time spent collecting logs from a failed broker.
 const BROKER_LOG_CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Byte cap on a single `container inspect` liveness poll. The status JSON is
-/// small; the cap just guarantees the read is bounded regardless of what the
-/// container tool emits.
+/// Maximum size of one response to a liveness check.
 const BROKER_INSPECT_CAP_BYTES: usize = 1024 * 1024;
 
-/// Byte cap on the broker's ready file. A well-formed [`BrokerReadyDoc`] is a
-/// few hundred bytes; this generous cap just guarantees a stale or misbehaving
-/// broker cannot force an unbounded host allocation by writing a huge ready
-/// file that we would otherwise slurp whole before validating it.
+/// Upper size limit for the ready file the broker writes.
 const BROKER_READY_DOC_MAX_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, thiserror::Error)]
@@ -107,19 +89,14 @@ pub enum BrokerVmLaunchError {
     Join(#[from] tokio::task::JoinError),
 }
 
-/// Start the broker VM and return its IPv4 address on the internal network.
+/// Create the networks, launch the broker VM and return its IPv4 address on
+/// the internal network. The ready file must report a compatible protocol and
+/// the expected port.
 ///
-/// Sequence: create the shared internal network (the broker arm owns it) → create
-/// the egress network → `container run` the broker → wait (bounded by
-/// `ready_timeout`, polling every `poll_interval`) for `ready_file` to appear on
-/// the host side of the material mount, failing fast if the broker VM exits first
-/// → validate the broker's protocol version and bound port against
-/// `expected_port` (rejecting a stale image) → `container inspect` and read the
-/// broker's address on `plan.internal_network()`.
-///
-/// On any error the networks and broker VM may be partially created; the caller
-/// is responsible for tearing them down (the daemon's cleanup runs
-/// [`crate::broker_vm::broker_vm_removal_invocations`]).
+/// `ready_timeout` limits the wait for the broker to report readiness. The
+/// wait ends early if the VM exits. On any error, the caller must clean up
+/// any networks or VM already created. See
+/// [`broker_vm_removal_invocations`](crate::broker_vm::broker_vm_removal_invocations).
 pub async fn launch_broker_vm(
     plan: &BrokerVmPlan,
     ready_file: &Path,
@@ -168,24 +145,8 @@ pub async fn launch_broker_vm(
         .map_err(BrokerVmLaunchError::AddressDiscovery)
 }
 
-/// Wait for the broker to publish `ready_file`, but fail fast if the broker VM
-/// exits first:
-///
-/// - ready file present → `Ok`.
-/// - VM observed in a terminal state before the file appears → `ExitedBeforeReady`
-///   with the broker's captured logs — turning the old 180s opaque timeout into a
-///   seconds-fast, self-explaining error for a stale/broken image.
-///
-/// The two checks run as *independent* concurrent pollers raced with `select!`,
-/// so the fast ready-file `stat` keeps its own `poll_interval` cadence and is
-/// never starved behind a slow `container inspect`: a broker that becomes ready
-/// while an inspect call is in flight is noticed immediately. `select!` is
-/// `biased` toward readiness so a broker that raced ready-then-exit is reported
-/// `Ok`, not as a crash.
-///
-/// Both pollers loop until they conclude; the caller wraps this in
-/// `tokio::time::timeout(ready_timeout, …)`, which yields `ReadyTimeout` on a
-/// healthy-but-slow VM and — via `kill_on_drop` — bounds a wedged `inspect`.
+/// Wait for the ready file or an early exit. If we observe both at once the
+/// ready file takes priority.
 async fn wait_for_ready_or_exit(
     plan: &BrokerVmPlan,
     ready_file: &Path,
@@ -198,8 +159,8 @@ async fn wait_for_ready_or_exit(
     }
 }
 
-/// Poll `ready_file` every `poll_interval` until it appears (→ `Ok`). Runs on
-/// its own cadence, independent of any `inspect` latency.
+/// Check for the ready file independently so a slow `inspect` can’t delay the
+/// next check.
 async fn poll_ready_file(
     ready_file: &Path,
     poll_interval: Duration,
@@ -212,13 +173,9 @@ async fn poll_ready_file(
     }
 }
 
-/// Poll the broker VM's lifecycle via `container inspect` every `poll_interval`;
-/// return `ExitedBeforeReady` (with captured logs) the first time it is observed
-/// terminal without the ready file present. A failure to run or parse `inspect`
-/// (e.g. the VM is not yet created) is benign — it degrades to "not terminal"
-/// and we keep polling. Never returns `Ok` on its own; readiness is the
-/// [`poll_ready_file`] branch's job. `kill_on_drop` in the bounded runner means a
-/// wedged inspect is killed when the caller's outer timeout drops this future.
+/// Report a definite exit before the ready file appears, including recent
+/// logs if available. Keep polling through missing or malformed inspection
+/// results until the caller’s timeout.
 async fn poll_broker_liveness(
     plan: &BrokerVmPlan,
     ready_file: &Path,
@@ -254,18 +211,8 @@ fn ready_file_exists(path: &Path) -> Result<bool, BrokerVmLaunchError> {
         })
 }
 
-/// Read the broker's ready file into a `String`, treating it as untrusted input
-/// because it lives on the broker-controlled mount:
-///
-/// - `O_NOFOLLOW` refuses a symlink at `open`, so a compromised broker cannot
-///   point `ready` at a host-readable file and leak its bytes through a parse
-///   error.
-/// - `O_NONBLOCK` means opening a FIFO returns immediately instead of blocking
-///   the daemon forever waiting for a writer.
-/// - The opened fd is `fstat`-checked to be a regular file before any read, so
-///   a FIFO/socket/device is rejected rather than read.
-/// - The read itself is capped at [`BROKER_READY_DOC_MAX_BYTES`]; an oversize
-///   file is rejected rather than slurped.
+/// Read a bounded UTF-8 ready file. The guest controls this path, so accept
+/// only a regular file and refuse symlinks.
 fn read_ready_file_bounded(ready_file: &Path) -> Result<String, BrokerVmLaunchError> {
     use std::io::Read as _;
     use std::os::unix::fs::OpenOptionsExt as _;
@@ -306,11 +253,8 @@ fn read_ready_file_bounded(ready_file: &Path) -> Result<String, BrokerVmLaunchEr
     })
 }
 
-/// Read and validate the broker's ready document once it has appeared: the
-/// broker's protocol version must match this host's (a mismatch means a stale
-/// broker image), and the port it bound must be the one the host assigned. A
-/// legacy bare-port ready file from a pre-handshake image parses as protocol
-/// version 0, so it too fails the version gate with an actionable error.
+/// Check the broker’s protocol version and port before letting the agent use
+/// it.
 fn gate_ready_doc(ready_file: &Path, expected_port: BrokerPort) -> Result<(), BrokerVmLaunchError> {
     let contents = read_ready_file_bounded(ready_file)?;
     let doc =
@@ -333,11 +277,8 @@ fn gate_ready_doc(ready_file: &Path, expected_port: BrokerPort) -> Result<(), Br
     Ok(())
 }
 
-/// Best-effort capture of the broker VM's log tail for diagnostics; never fails
-/// the launch — if `container logs` is unavailable or slow we substitute a short
-/// note so the error still explains what happened. The broker VM is already
-/// known to have exited, so this is bounded by [`BROKER_LOG_CAPTURE_TIMEOUT`]:
-/// a wedged `container logs` must not stall the fast crash path.
+/// Try to retrieve recent broker output without delaying the original error
+/// indefinitely.
 async fn capture_broker_logs(plan: &BrokerVmPlan) -> String {
     let logs = plan.logs_invocation();
     // `run_capturing_merged_tail` keeps the *newest* bytes, so when a chatty

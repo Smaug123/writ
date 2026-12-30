@@ -1,24 +1,13 @@
-//! Properties of the plan transition relation.
-//!
-//! The suite is built around two reference implementations that
-//! never consult the thing they check:
-//!
-//! - [`write_note`] applies a stage's note write without knowing
-//!   anything about [`PlanState`], so walking the relation with it
-//!   checks [`PlanState::presence`] against
-//!   [`PlanStage::legal_predecessors`] — the module's two encodings of
-//!   the workflow's shape;
-//! - [`all_presences`] enumerates the full 24-element observation
-//!   space, so every "for all note sets" claim below is exhaustive
-//!   rather than sampled. Proptest would be strictly weaker here: the
-//!   space is small enough to test completely.
+//! Check the workflow rules against the histories they can produce. We start
+//! with an unused ID, simulate each allowed action by writing a note, and
+//! compare the results with all 48 possible combinations of notes and refs.
 
 use std::collections::BTreeSet;
 
 use super::*;
 
-/// Every possible observation: 2 ref × 2 submission × 3 decision × 2
-/// review × 2 implement.
+/// Each of the ref, submission, review and first attempt can be present or
+/// absent. The decision can be missing, accepted or rejected.
 fn all_presences() -> Vec<NotePresence> {
     let mut out = Vec::with_capacity(48);
     for ref_exists in [false, true] {
@@ -41,9 +30,8 @@ fn all_presences() -> Vec<NotePresence> {
     out
 }
 
-/// Apply a stage's note write. Knows only which note each stage
-/// attaches — nothing about states, predecessors, or presences — so
-/// the relation walk below is independent of what it checks.
+/// Record the effect of one action without consulting the state we expect it
+/// to produce.
 fn write_note(p: NotePresence, stage: PlanStage, outcome: Decision) -> NotePresence {
     match stage {
         // Attaching the first note is what brings the ref into being.
@@ -64,12 +52,8 @@ fn write_note(p: NotePresence, stage: PlanStage, outcome: Decision) -> NotePrese
     }
 }
 
-/// Every note set reachable from nothing by a legal sequence of
-/// stages, found by walking [`PlanStage::legal_predecessors`] and
-/// applying [`write_note`]. Also asserts the load-bearing invariant
-/// that a *legal* move never lands on `Corrupt` — if the relation
-/// permits a stage whose resulting note set has no `presence`, that is
-/// precisely the drift this module exists to prevent.
+/// Collect the histories we can reach by taking allowed actions. None should
+/// lead to a corrupt state.
 fn reachable_presences() -> BTreeSet<NotePresence> {
     let mut seen = BTreeSet::new();
     let mut frontier = vec![NotePresence::NONE];
@@ -80,9 +64,7 @@ fn reachable_presences() -> BTreeSet<NotePresence> {
             if !stage.legal_predecessors().contains(&state) {
                 continue;
             }
-            // `Decide` is the only stage whose write carries data, so
-            // it is the only one that branches. The others ignore the
-            // outcome argument.
+            // A decision has two possible outcomes. Follow both.
             let outcomes: &[Decision] = match stage {
                 PlanStage::Decide => &[Decision::Accepted, Decision::Rejected],
                 _ => &[Decision::Accepted],
@@ -104,11 +86,8 @@ fn reachable_presences() -> BTreeSet<NotePresence> {
     seen
 }
 
-/// The headline property: `Corrupt` means "no legal sequence of stages
-/// produces this note set", and nothing else. Bidirectional — a
-/// presence is reachable iff `derive` gives it a non-`Corrupt` state —
-/// so neither a state whose presence the relation cannot reach nor a
-/// reachable note set that `derive` calls corrupt survives.
+// A corrupt history must be unreachable, and every other history must be
+// reachable.
 #[test]
 fn reachable_presences_are_exactly_the_non_corrupt_states() {
     let reachable = reachable_presences();
@@ -122,10 +101,8 @@ fn reachable_presences_are_exactly_the_non_corrupt_states() {
     assert_eq!(reachable.len(), 6);
 }
 
-/// Binds the module's two encodings of the workflow shape: for every
-/// legal move, the note write lands exactly on the successor's
-/// declared `presence`, and every non-`Corrupt` state's presence is
-/// itself reachable.
+// Writing the next note should produce exactly the notes that the resulting
+// state describes.
 #[test]
 fn presence_agrees_with_the_transition_relation() {
     for &state in PlanState::ALL {
@@ -154,8 +131,6 @@ fn presence_agrees_with_the_transition_relation() {
     }
 }
 
-/// `derive` is defined on the whole observation space, and the states
-/// it can return are exactly those with a presence, plus `Corrupt`.
 #[test]
 fn derive_is_total_over_the_observation_space() {
     let produced: BTreeSet<PlanState> = all_presences().iter().map(derive_state).collect();
@@ -167,7 +142,6 @@ fn derive_is_total_over_the_observation_space() {
     assert_eq!(all_presences().len(), 48);
 }
 
-/// `allows` is total, and agrees with the relation it is defined from.
 #[test]
 fn allows_is_total_and_agrees_with_legal_predecessors() {
     for &state in PlanState::ALL {
@@ -187,10 +161,7 @@ fn allows_is_total_and_agrees_with_legal_predecessors() {
     }
 }
 
-/// A legal stage always moves the plan strictly forward: `Corrupt`
-/// permits nothing, and no stage is legal from the state it produces
-/// (which is what makes the machine subsume the old `AlreadyRecorded`
-/// pre-RPC gates rather than merely coexist with them).
+// Submission, review and decision can each happen only once.
 #[test]
 fn legal_stages_except_implement_never_repeat_from_the_state_they_produce() {
     for &state in PlanState::ALL {
@@ -201,9 +172,7 @@ fn legal_stages_except_implement_never_repeat_from_the_state_they_produce() {
             if !stage.legal_predecessors().contains(&state) {
                 continue;
             }
-            // `Implement` is deliberately exempt — see
-            // `implement_is_the_one_repeatable_stage`, which pins that
-            // it is the *only* exemption.
+            // An implementer can run again on the same plan.
             if stage == PlanStage::Implement {
                 continue;
             }
@@ -258,13 +227,7 @@ fn implement_requires_an_accepted_verdict() {
     assert!(allows(PlanState::Implemented, PlanStage::Implement).is_ok());
 }
 
-/// `Implement` is the one stage that may run again from the state it
-/// produces, because fan-out is N implementer runs on one accepted
-/// plan. Every other stage stays one-shot.
-///
-/// Stated as an exact set rather than "implement is special", so a
-/// future stage that accidentally becomes repeatable fails here rather
-/// than quietly joining it.
+// An accepted plan can have several attempts. No other stage can repeat.
 #[test]
 fn implement_is_the_one_repeatable_stage() {
     let repeatable: Vec<PlanStage> = PlanStage::ALL
@@ -287,8 +250,7 @@ fn implement_is_the_one_repeatable_stage() {
     assert!(!PlanStage::Implement.already_passed_from(PlanState::Implemented));
 }
 
-/// `next_stage` is the remedy hint's source; pin the chain and the
-/// one terminal so an error message cannot start recommending nonsense.
+// The CLI uses this order to suggest what to run next.
 #[test]
 fn next_stage_follows_the_chain_and_stops_at_terminals() {
     assert_eq!(PlanState::Absent.next_stage(), Some(PlanStage::Submit));
@@ -296,20 +258,14 @@ fn next_stage_follows_the_chain_and_stops_at_terminals() {
     assert_eq!(PlanState::Reviewed.next_stage(), Some(PlanStage::Decide));
     assert_eq!(PlanState::Accepted.next_stage(), Some(PlanStage::Implement));
     assert_eq!(PlanState::Rejected.next_stage(), None);
-    // `Implemented` is not terminal: another implementer attempt may
-    // always run, which is what fan-out is.
-    // This is not "the plan is unfinished" — it is "more variants are
-    // available", and no error message consults it, because every
-    // stage illegal from `Implemented` is one the plan has already
-    // passed and so renders the fresh-plan remedy instead.
+    // Bailiff checks the attempt limit separately.
     assert_eq!(
         PlanState::Implemented.next_stage(),
         Some(PlanStage::Implement),
     );
 }
 
-/// Pins the lowercase spellings the CLI renders. `bailiff plan list`
-/// output is a user-facing surface; these strings are its vocabulary.
+// Scripts and error messages use these spellings.
 #[test]
 fn state_and_stage_strings_are_stable() {
     assert_eq!(PlanState::Absent.as_str(), "absent");
@@ -333,9 +289,7 @@ fn state_and_stage_strings_are_stable() {
     assert_eq!(stages.len(), PlanStage::ALL.len());
 }
 
-/// The remedy text is generated from the relation, so a wrong hint
-/// means a wrong relation. Pin the two shapes an operator actually
-/// hits.
+// Check the actual advice given to the operator.
 #[test]
 fn illegal_transition_names_the_operators_next_step() {
     let err = allows(PlanState::Reviewed, PlanStage::Implement).unwrap_err();
@@ -352,12 +306,8 @@ fn illegal_transition_names_the_operators_next_step() {
     assert!(msg.contains("bailiff plan show"), "{msg}");
 }
 
-/// A repeated command must never be told to run a *later* stage:
-/// nothing downstream can make an already-passed stage legal again.
-///
-/// This is the guidance the per-verb "already recorded ... submit a
-/// fresh plan" messages carried before the transition relation
-/// replaced them; losing it was a real regression, caught in review.
+// If a review has already happened, a decision won’t make it possible to
+// review the same plan again.
 #[test]
 fn repeating_a_passed_stage_recommends_a_fresh_plan_not_a_later_stage() {
     for (state, stage) in [
@@ -382,8 +332,7 @@ fn repeating_a_passed_stage_recommends_a_fresh_plan_not_a_later_stage() {
     }
 }
 
-/// The converse: a stage that has simply not become legal *yet* keeps
-/// the actionable "run X first" hint.
+// If a step is missing, name the command that can run now.
 #[test]
 fn a_not_yet_reachable_stage_still_names_the_next_command() {
     for (state, stage, expected) in [
@@ -405,9 +354,7 @@ fn a_not_yet_reachable_stage_still_names_the_next_command() {
     }
 }
 
-/// `already_passed_from` is derived from `rank`, so the two must agree
-/// with the relation everywhere: a stage can never be both "already
-/// passed" and currently legal.
+// Check the rank comparison against the states each stage actually accepts.
 #[test]
 fn a_passed_stage_is_never_also_legal() {
     for &state in PlanState::ALL {
@@ -422,8 +369,7 @@ fn a_passed_stage_is_never_also_legal() {
     }
 }
 
-/// `rank` orders exactly the states the relation can reach, and
-/// `Corrupt` — which is not on the progression — has none.
+// Accepted and rejected are two outcomes of the same step.
 #[test]
 fn rank_is_defined_for_every_state_on_the_progression() {
     assert_eq!(PlanState::Corrupt.rank(), None);
@@ -446,14 +392,8 @@ fn rank_is_defined_for_every_state_on_the_progression() {
             };
             for outcome in [Decision::Accepted, Decision::Rejected] {
                 let next = derive_state(&write_note(presence, stage, outcome));
-                // There is exactly one self-loop: a repeated
-                // implementer attempt stays `Implemented`. Named as a
-                // pair rather than waved through as "implement is
-                // special", so any *other* move that stops advancing
-                // rank still fails here — which matters because
-                // `already_passed_from` is defined in terms of rank,
-                // and it is only meaningful while advancement holds
-                // everywhere else.
+                // Another implementation attempt adds a note without changing
+                // the state. Every other action must advance the plan.
                 let is_the_one_self_loop = stage == PlanStage::Implement
                     && state == PlanState::Implemented
                     && next == PlanState::Implemented;
@@ -469,14 +409,8 @@ fn rank_is_defined_for_every_state_on_the_progression() {
     }
 }
 
-/// A ref that exists but carries none of the four recognised notes —
-/// an empty notes commit from manual repair — is an anomaly, not a
-/// fresh plan id.
-///
-/// Collapsing the two would let `submit` run against a ref whose
-/// existing contents nobody has explained. A draft that modelled the
-/// observation as four booleans did exactly that; ref existence is in
-/// `NotePresence` to keep them apart.
+// A Git ref with no recognised notes may be left over from an incomplete
+// repair. Reusing its ID would hide the damage.
 #[test]
 fn an_existing_but_empty_ref_is_corrupt_not_absent() {
     let untouched = NotePresence::NONE;
@@ -497,9 +431,7 @@ fn an_existing_but_empty_ref_is_corrupt_not_absent() {
     }
 }
 
-/// Every state except `Absent` implies the ref exists — `Absent` is
-/// precisely "nothing on disk", and a stage write is what creates the
-/// ref.
+// Only an unused ID should let a planner start a new plan.
 #[test]
 fn only_absent_lacks_a_ref() {
     for &state in PlanState::ALL {

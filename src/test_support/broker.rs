@@ -1,3 +1,5 @@
+//! Run a local test broker with a mock GitHub App and a temporary Unix socket.
+
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -18,10 +20,8 @@ use super::{InMemorySecretStore, RSA_TEST_1_PEM, required_tool};
 /// The secret-store key every test registry stores its GitHub App key under.
 pub const GITHUB_APP_SECRET: &str = "gh-app-pk";
 
-/// One GitHub App for `agent` (app 42, installation 999) whose private key is
-/// [`RSA_TEST_1_PEM`] under [`GITHUB_APP_SECRET`] in `secrets`, minting
-/// against `api_base` (a wiremock server, normally) for repositories owned
-/// by `installation_owner`.
+/// Register a test App for `agent` and put the test key in `secrets`. The App uses
+/// `api_base` for requests on behalf of `installation_owner`.
 pub fn github_app(
     secrets: &InMemorySecretStore,
     agent: AgentKind,
@@ -83,11 +83,8 @@ pub fn claude_broker_state(
     broker_state(secrets, apps)
 }
 
-/// A host-spawn [`RunAgentSpawnConfig`] whose agent is `cat` (echoes its
-/// prompt as its output) and whose stream logs land under
-/// `tmp/agent-runs`. The directory is deliberately not created: the host arm
-/// creates run directories itself, and a test that finds streams there has
-/// also shown that.
+/// Run `cat` as the agent so its output echoes the prompt. The broker creates the
+/// log directory under `tmp/agent-runs`.
 pub fn cat_run_agent_spawn(tmp: &Path) -> RunAgentSpawnConfig {
     RunAgentSpawnConfig {
         command: required_tool("cat"),
@@ -99,11 +96,8 @@ pub fn cat_run_agent_spawn(tmp: &Path) -> RunAgentSpawnConfig {
     }
 }
 
-/// A broker serving `state` on a Unix socket for the life of the value.
-///
-/// The socket lives in its own `0700` tempdir (`prepare_broker_listener`
-/// refuses a group- or world-accessible directory) that is removed when this
-/// is dropped; the accept loop is aborted then too.
+/// A broker listening on a private temporary Unix socket. Dropping it aborts the
+/// listener and removes the temporary directory.
 pub struct SpawnedBroker {
     pub socket_path: std::path::PathBuf,
     task: tokio::task::JoinHandle<()>,
@@ -111,8 +105,7 @@ pub struct SpawnedBroker {
 }
 
 impl SpawnedBroker {
-    /// Serve `state` with no daemon-managed agent VM, as every host-spawn
-    /// production path does.
+    /// Serve the supplied broker state without a VM daemon.
     pub async fn start<S: SecretStore + Send + Sync + 'static>(state: Arc<BrokerState<S>>) -> Self {
         use std::os::unix::fs::PermissionsExt;
         let socket_dir = tempfile::tempdir().unwrap();
@@ -130,7 +123,7 @@ impl SpawnedBroker {
         }
     }
 
-    /// Stop the accept loop and wait for it to go.
+    /// Stop the listener and wait for it to exit.
     pub async fn stop(mut self) {
         self.task.abort();
         let _ = (&mut self.task).await;

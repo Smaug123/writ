@@ -1,5 +1,7 @@
-//! Shared bearer-token syntax checks for the VM broker boundary.
+//! Which characters Writ accepts in a VM's bearer token.
 
+/// Accept ASCII letters, digits, `-`, `.`, `_` and `~`. This checks one byte of the
+/// token, so callers must check its length and identity separately.
 pub fn is_bearer_token_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~')
 }

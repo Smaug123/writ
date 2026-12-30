@@ -1,7 +1,6 @@
-//! Git push: serves the per-session VM-facing `POST /v1/git/push` endpoint
-//! by persisting the agent's git bundle and metadata to a host-local
-//! staging area for human review. The broker does *not* contact GitHub
-//! during a VM push; promotion to the remote happens later, out of band.
+//! Stage a guest's Git bundle and metadata for human review. A successful `POST
+//! /v1/git/push` leaves the push on the broker. Publishing it to GitHub requires
+//! a separate approval.
 
 use std::sync::Arc;
 
@@ -24,6 +23,7 @@ use super::broker_effect::{
 };
 use super::{VmHttpDispatch, VmHttpRequest, VmHttpResponse, VmHttpSession, VmHttpStatus};
 
+/// Accepts push requests and stores them for later review.
 pub struct VmHttpGitPushService<S: SecretStore> {
     broker_state: Arc<BrokerState<S>>,
     staging_store: Arc<GitPushStagingStore>,
@@ -31,6 +31,8 @@ pub struct VmHttpGitPushService<S: SecretStore> {
 }
 
 impl<S: SecretStore> VmHttpGitPushService<S> {
+    /// Use `staging_store` for pending pushes and enforce `body_limits` on guest
+    /// uploads.
     pub fn new(
         broker_state: Arc<BrokerState<S>>,
         staging_store: Arc<GitPushStagingStore>,
@@ -43,12 +45,12 @@ impl<S: SecretStore> VmHttpGitPushService<S> {
         }
     }
 
+    /// Maximum sizes allowed for the push request.
     pub(super) fn body_limits(&self) -> VmGitPushBodyLimits {
         self.body_limits
     }
 
-    /// The audit log this service records into — the `broker_effect` driver's
-    /// `begin_effect`/`complete` receiver.
+    /// Where to record this request and its outcome.
     pub(super) fn audit(&self) -> &Arc<AuditLog> {
         &self.broker_state.audit
     }
@@ -73,10 +75,12 @@ impl<S: SecretStore> std::fmt::Debug for VmHttpGitPushService<S> {
     }
 }
 
+/// Does this target name the push endpoint?
 pub(super) fn is_git_push_target(target: &str) -> bool {
     target == VM_GIT_PUSH_PATH
 }
 
+/// Handle a guest request to stage a push. Only `POST` is supported.
 pub(super) async fn route_git_push_request<S: SecretStore + Send + Sync + 'static>(
     session: &VmHttpSession,
     request: &VmHttpRequest,
@@ -89,21 +93,16 @@ pub(super) async fn route_git_push_request<S: SecretStore + Send + Sync + 'stati
     handle_git_push_dispatch(session, body, service).await
 }
 
-/// Drive a git-push VM-stage request through the `broker_effect` guard: the
-/// driver begins the request row, [`GitPushEffect::perform`] stages the bundle,
-/// and the driver completes the `Staged`/`Denied` outcome — or, on a staging-IO
-/// failure that has no truthful outcome, the effect *abandons* the guard, leaving
-/// the request row dangling for boot recovery (`reconcile_orphaned_staged_carriers`
-/// recovers an on-disk carrier; `reconcile_unpaired_effect_rows` flags a
-/// genuinely-stuck row).
+/// Record a valid push request before staging the bundle. A staging I/O error can
+/// leave an incomplete audit entry. Startup recovery checks for a saved bundle
+/// before deciding whether the push was staged.
 async fn handle_git_push_dispatch<S: SecretStore + Send + Sync + 'static>(
     session: &VmHttpSession,
     body: Vec<u8>,
     service: VmHttpGitPushService<S>,
 ) -> VmHttpDispatch {
-    // Reject-before-begin: a malformed body or a failed correlation read returns
-    // a client response and records *no* audit row (the driver begins the request
-    // row only for a well-formed request).
+    // No request row is needed if we cannot parse the body or look up the related
+    // run.
     let effect = match GitPushEffect::new(session, body, &service) {
         Ok(effect) => effect,
         Err(response) => return response.into(),
@@ -928,13 +927,9 @@ mod tests {
         );
     }
 
-    /// The invariant this whole fix protects: for a crash at *every*
-    /// durable-effect boundary in the push handler, running the boot
-    /// carrier sweep afterwards leaves the world in a resolvable state —
-    /// any carrier still on disk has a `staged` outcome row (so it is
-    /// both approvable and rejectable), and there is never a carrier
-    /// stuck without one. Uses the crash-injection harness's count-then-
-    /// sweep pattern so a newly-added point widens coverage automatically.
+    /// After a crash and restart, every bundle still on disk must have a `Staged`
+    /// outcome so a human can approve or reject it. Simulate a crash at each
+    /// point where the handler makes a durable change.
     #[tokio::test]
     async fn crash_between_effects_leaves_every_carrier_resolvable_after_sweep() {
         use crate::boot_reconcile::reconcile_orphaned_staged_carriers;
@@ -1020,24 +1015,12 @@ mod tests {
         );
     }
 
-    /// Part 1 (online repair): when the `Staged` outcome write fails while
-    /// the process is alive, the handler deletes the carrier before
-    /// returning failure, so no stuck carrier is left behind. The failure
-    /// is forced deterministically by pre-empting the outcome row (with a
-    /// terminal `Denied`) at the post-staging crash point, tripping the
-    /// primary key on the handler's own write.
-    /// Part 1: when the `Staged` outcome write fails while the process
-    /// is alive, the handler must leave the intact carrier on disk — it
-    /// must not delete it, because `delete` is a non-atomic
-    /// `remove_dir_all` whose interruption would tear the carrier and
-    /// make it unrecoverable. Leaving the complete carrier lets the boot
-    /// sweep recover it (that handoff — intact carrier, no outcome row →
-    /// `Staged` — is exercised by the crash oracle above and by
-    /// `boot_reconcile`'s `orphaned_carrier_is_recovered_to_staged`).
+    /// If writing the `Staged` outcome fails, keep the complete bundle and
+    /// metadata for recovery at startup. An interrupted recursive delete could
+    /// leave a partial directory that cannot be recovered.
     ///
-    /// The failure is forced deterministically by pre-empting the outcome
-    /// row at the post-staging crash point, tripping the primary key on
-    /// the handler's own write.
+    /// Force the write to fail by inserting a competing outcome after staging and
+    /// before the handler tries to record its own outcome.
     #[tokio::test]
     async fn outcome_write_failure_leaves_the_carrier_intact_for_recovery() {
         use crate::audit::GitPushOutcomeRecord;

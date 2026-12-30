@@ -1,26 +1,16 @@
-//! Pure-data launch plan for the per-session **broker VM** (the
-//! `broker_placement = vm` arm; see `docs/vmnet-accept-bug-and-broker-vm-plan.md`).
+//! Prepare a separate broker VM for one session. The agent and broker share
+//! an internal network. Only the broker also joins a network with outbound
+//! access, so it can reach GitHub, model providers and Nix caches on the
+//! agent’s behalf.
 //!
-//! This computes *descriptions* — the `container` invocations and the on-disk
-//! session material the broker VM consumes — without performing any IO beyond
-//! the explicit material writer. The daemon executor, `broker_vm_runner`, runs
-//! these invocations, discovers the broker VM's address, and points the agent VM at
-//! it. Keeping the plan pure makes the `container` argv unit-testable against the
-//! fake-`container` pattern and ties the material to the `writd broker` reader
-//! (`broker_entrypoint`) as its oracle.
+//! [`materialize_broker_vm_session`] prepares the files the broker needs and
+//! returns a [`BrokerVmPlan`]. The host chooses the port in advance. The
+//! runtime assigns the address, which
+//! [`launch_broker_vm`](crate::broker_vm_runner::launch_broker_vm) discovers
+//! after startup.
 //!
-//! **Topology (per session).** The agent VM and broker VM share one `--internal`
-//! network (no NAT ⇒ the agent has no egress by topology). The broker VM is also
-//! attached to a second, non-`--internal` network for its own egress (GitHub /
-//! Anthropic / nix upstream). Apple `container` has no `--ip` flag, so the broker
-//! VM's address on the internal network is *discovered* after start (via
-//! `container inspect`) rather than pinned here — the broker port, by contrast,
-//! is fixed by us (the broker binds it inside its own VM).
-//!
-//! **Verified against Apple `container` 1.0.0:** `--network` repeats for
-//! dual-homing; bind mounts use `--mount type=virtiofs,source=,target=[,readonly]`;
-//! egress is a network created *without* `--internal`. (Host-verify on a real
-//! image: the virtiofs mount `type` token and that a no-`--internal` network NATs.)
+//! The daemon currently refuses new sessions with this placement because it
+//! can’t guarantee IPv6 isolation between the two guests.
 
 use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
@@ -33,91 +23,52 @@ use crate::core::{AgentKind, BrokerPort, Ipv4Cidr, SessionId};
 use crate::secret::{FileSecretStore, SecretError, SecretKey, SecretStore};
 use crate::vm_http::{VmHttpBearerToken, VmHttpOpenAiProxyAuthKind};
 
-/// The `BrokerVmPlan` launch/teardown invocation builders live here; the struct
-/// stays in this module. Split out to keep `broker_vm.rs` readable.
 mod plan;
 
-/// Guest mount target for the per-session material directory (config, session
-/// spec, bearer token written by the host; ready file written by the broker).
-/// Mounted read-write so the broker can publish its ready file back to the host.
+/// Shared directory for the configuration, session description and bearer
+/// token. The broker writes its ready file and log here.
 pub const BROKER_VM_SESSION_DIR: &str = "/writ/session";
-/// Guest mount target for the host's file secret store (read-only: the broker
-/// only reads it, via `FileSecretStore::open`).
+/// The broker’s read-only copy of the secrets needed for this session.
 pub const BROKER_VM_SECRETS_DIR: &str = "/writ/secrets";
-/// Guest mount target for the durable audit directory (read-write). The audit
-/// DB *file* keeps the host's basename within this directory (see
-/// [`broker_config_json`]), so the broker opens the same SQLite file the host
-/// created the session row in.
-///
-/// Because this whole directory is mounted **read-write** into the broker VM,
-/// it must be dedicated to the audit DB (and its WAL/journal) — anything else in
-/// it (the host secret store, a config file, an executable) would be reachable
-/// read-write here, bypassing the scoped read-only [`BROKER_VM_SECRETS_DIR`]
-/// export. The daemon enforces this at broker-VM mount time (and best-effort at
-/// startup); see [`crate::config::ensure_audit_dir_is_dedicated`].
+/// The broker’s writable mount of the host audit directory. The database
+/// keeps its original filename. Dedicate the directory to SQLite and its
+/// journal files because the broker can also write any other files kept
+/// there. See [`crate::config::ensure_audit_dir_is_dedicated`].
 pub const BROKER_VM_AUDIT_DIR: &str = "/writ/audit";
-/// Guest working root for the broker (on tmpfs inside the VM): clone scratch,
-/// bundle staging, the local nix-cache. Ephemeral per VM lifetime.
+/// Temporary space inside the VM for clones, bundles and the local Nix cache.
 pub const BROKER_VM_WORK_ROOT: &str = "/tmp/writ-broker-work";
-/// Guest mount target for the host's pre-warmed devShell-closure cache
-/// (read-only: the broker only reads it). Present only when the host config sets
-/// `nix_prewarm_cache_dir`; [`broker_config_json`] re-points the broker's
-/// `nix_prewarm_cache_dir` here (and [`BrokerVmPlan::with_prewarm_cache_mount`]
-/// bind-mounts the host dir), so the in-VM broker serves the pre-warm archive
-/// local-first exactly as the host broker does.
+/// Read-only mount for the host’s prebuilt Nix development environment, when
+/// available.
 pub const BROKER_VM_PREWARM_DIR: &str = "/writ/prewarm";
 
-// Guest executable paths the broker **image** must provide. The derived broker
-// config points the vm_http executables at these, since the host's own
-// git/nix/askpass paths (e.g. Homebrew git, a host libexec askpass) do not exist
-// in the VM, which mounts only session/secrets/audit.
-/// Guest `git` the broker spawns for clone/bundle.
+// The host’s executables aren’t mounted. The broker image supplies these
+// paths.
+/// Git executable in the broker image for clones and bundles.
 pub const BROKER_VM_GIT_PROGRAM: &str = "/bin/git";
-/// Guest `nix` (used by nix-dependent endpoints).
+/// Nix executable in the broker image.
 pub const BROKER_VM_NIX_PROGRAM: &str = "/bin/nix";
-/// Guest `GIT_ASKPASS` helper that echoes the minted token from
-/// [`BROKER_VM_GIT_TOKEN_ENV`]. The broker image must ship this (the host's
-/// libexec one is not mounted).
+/// Git’s credential helper inside the broker image.
 pub const BROKER_VM_ASKPASS_PROGRAM: &str = "/bin/writ-git-askpass";
-/// The env var the broker image's askpass reads the minted token from. The
-/// derived broker config pins `token_env` to this, since the image's askpass is
-/// fixed (a custom host token_env would otherwise break authenticated clones).
+/// Environment variable the broker’s Git helper reads.
 pub const BROKER_VM_GIT_TOKEN_ENV: &str = "WRIT_GIT_TOKEN";
 
 const SESSION_SPEC_FILE: &str = "session-spec.json";
 const BEARER_TOKEN_FILE: &str = "bearer-token";
 const CONFIG_FILE: &str = "config.json";
 const READY_FILE: &str = "ready";
-/// Filename (within [`BROKER_VM_SESSION_DIR`]) the broker mirrors its JSON
-/// tracing to; the host daemon tails the host-side end of the session mount
-/// (see the host-side `broker_log_forwarder`). Public so the daemon can build
-/// the host-side path without re-deriving the name.
+/// Name of the JSON log file under [`BROKER_VM_SESSION_DIR`].
 pub const BROKER_VM_LOG_FILE: &str = "broker.log.jsonl";
 
-/// How many trailing log lines the host requests from `container logs` when
-/// salvaging a crashed broker's output. Requesting a bounded tail from the
-/// container tool (rather than capturing the whole log and truncating after the
-/// fact) keeps a chatty crash path from buffering an unbounded amount on the
-/// host. A crash reason (clap error, config failure, panic) fits comfortably.
+/// How many recent lines to request when diagnosing a failed launch.
 const BROKER_LOG_TAIL_LINES: u32 = 200;
 
-/// Conventional writable scratch dirs the broker image expects as per-session
-/// tmpfs (mirrors the agent VM's set).
+/// Temporary directories where the broker needs write access.
 const BROKER_VM_TMPFS_MOUNTS: &[&str] = &["/tmp", "/run", "/var/tmp"];
 
-/// Guest prologue that runs before `writd broker` to keep the broker's default
-/// route on the **egress** interface. Apple `container` puts the default route on
-/// the first-attached network (so the plan attaches egress first); as
-/// defense-in-depth this also drops any default route still pinned to the
-/// no-egress `--internal` interface, identified by its on-link subnet (`$1`).
-///
-/// Deliberately uses **only `ip` and POSIX shell builtins** — no `awk`/`grep`/`sed`,
-/// which the production guest image forbids (see `productionForbiddenBins` in
-/// flake.nix); `ip` is a guaranteed guest binary. It also avoids `set -e`, so a
-/// missing route or no-match can't abort the script before `exec "$@"` — the
-/// route repair is best-effort, with egress-first ordering as the real guarantee.
-/// (`ip` must likewise be present in the broker image; host-verify the route
-/// behaviour on real hardware.)
+// Apple’s runtime uses the first attached network for the default route, so
+// we attach the outbound network first. Also try to remove any default route
+// on the internal network. Only `ip` and shell builtins are available here,
+// and a missing route shouldn’t prevent the broker from starting.
 const BROKER_VM_ROUTE_FIX_SCRIPT: &str = concat!(
     "internal_cidr=\"$1\"\n",
     "shift\n",
@@ -136,9 +87,8 @@ const BROKER_VM_ROUTE_FIX_SCRIPT: &str = concat!(
     "exec \"$@\"",
 );
 
-/// The container/network names for one session's broker VM. The *internal*
-/// network is owned by the agent-VM plan and shared; only the broker VM and its
-/// egress network are named here.
+/// Names for a session’s broker VM and its outbound network. The agent’s plan
+/// supplies the shared internal network name.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BrokerVmNames {
     vm: String,
@@ -146,6 +96,7 @@ pub struct BrokerVmNames {
 }
 
 impl BrokerVmNames {
+    /// Derive both names from the session ID so cleanup can reconstruct them.
     pub fn for_session(session_id: SessionId) -> Self {
         Self {
             vm: format!("writ-broker-vm-{session_id}"),
@@ -153,16 +104,18 @@ impl BrokerVmNames {
         }
     }
 
+    /// The container name of this broker.
     pub fn vm(&self) -> &str {
         &self.vm
     }
 
+    /// The network that gives the broker outbound access.
     pub fn egress_network(&self) -> &str {
         &self.egress_network
     }
 }
 
-/// A host→guest bind mount for the broker VM.
+/// A directory on the host mounted inside the broker VM.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BrokerVmMount {
     source: PathBuf,
@@ -185,28 +138,25 @@ impl BrokerVmMount {
     }
 }
 
-/// The pure-data plan for launching one session's broker VM.
+/// The settings and commands for launching one broker VM. Building the plan
+/// runs no commands.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BrokerVmPlan {
     names: BrokerVmNames,
     image: ContainerImage,
-    /// The shared `--internal` network (owned by the agent-VM plan).
+    /// The internal network shared with the agent.
     internal_network: String,
-    /// The shared internal subnet, so the route-fix prologue can identify (and
-    /// demote) the no-egress interface.
+    /// The subnet used to identify the internal network interface.
     internal_cidr: Ipv4Cidr,
     resources: AgentVmResources,
     container_tool: PathBuf,
     mounts: Vec<BrokerVmMount>,
 }
 
-/// The destructive teardown commands for one session's broker VM, in order:
-/// force-remove the broker VM, remove its egress network, then the shared
-/// internal network (only free once the agent VM has also been stopped). No
-/// launch parameters are needed, so the daemon's persisted-state cleanup and
-/// `managed-stop --dry-run` reconstruct exactly the commands the real stop runs.
-/// The stop path wraps each with an absence probe; these are the side-effecting
-/// commands, mirroring the agent VM's removal-invocation list.
+/// Build the cleanup commands in order. First remove the broker VM, then its
+/// outbound network, then the shared internal network. Stop the agent before
+/// removing the shared network. The caller checks which resources still exist
+/// before running the commands.
 pub fn broker_vm_removal_invocations(
     container_tool: &Path,
     names: &BrokerVmNames,
@@ -236,52 +186,47 @@ pub fn broker_vm_removal_invocations(
     ]
 }
 
-/// Host directory layout for one session's broker-VM material, all under a single
-/// per-session directory (`<root>/<session_id>`). The daemon writes the staging +
-/// secret mounts here at start and removes the whole directory at teardown, so a
-/// stopped session leaves no derived config, session spec, bearer token, or
-/// copied secrets behind. The durable audit directory lives elsewhere and is
-/// never part of this.
+/// Host directories for the files one session needs. Cleanup removes the
+/// session directory, including copied secrets. Keep the durable audit
+/// database elsewhere.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BrokerVmSessionPaths {
     session_dir: PathBuf,
 }
 
 impl BrokerVmSessionPaths {
-    /// `root` is the daemon's broker-material root (e.g. `<state_dir>/broker-vm`);
-    /// each session's material lives in a `<session_id>` subdirectory of it.
+    /// Use `<root>/<session_id>` for this session.
     pub fn new(root: &Path, session_id: SessionId) -> Self {
         Self {
             session_dir: root.join(session_id.to_string()),
         }
     }
 
-    /// The per-session directory holding all of this session's broker material;
-    /// removing it is the teardown.
+    /// The host directory to remove when the session ends.
     pub fn session_dir(&self) -> &Path {
         &self.session_dir
     }
 
-    /// Read-write staging mount (derived config, session spec, bearer token in;
-    /// ready file out). Consumed by the start arm's materializer.
+    /// The writable directory for session files, including the ready file and
+    /// log.
     pub fn staging_dir(&self) -> PathBuf {
         self.session_dir.join("session")
     }
 
-    /// Read-only secret-store mount (the ephemeral copied-secret export).
-    /// Consumed by the start arm's materializer.
+    /// The directory mounted read-only in the broker VM for this session’s
+    /// secrets.
     pub fn secrets_dir(&self) -> PathBuf {
         self.session_dir.join("secrets")
     }
 }
 
-/// The agent VM reaches the broker at this URL. The IP is discovered from the
-/// broker VM's internal-network interface after it starts; the port is the fixed
-/// port the broker binds inside its own VM.
+/// Build the URL the agent uses to contact the broker on their shared
+/// network.
 pub fn broker_url(broker_ipv4: Ipv4Addr, broker_port: BrokerPort) -> String {
     format!("http://{broker_ipv4}:{}/", broker_port.get())
 }
 
+/// Why the host configuration couldn’t be adapted to run in a VM.
 #[derive(Debug, thiserror::Error)]
 pub enum BrokerConfigError {
     #[error("host config is not valid JSON: {0}")]
@@ -294,46 +239,26 @@ pub enum BrokerConfigError {
     Serialize(serde_json::Error),
 }
 
-/// Optional `vm_http` features whose backing directories live on the *host* and
-/// would be meaningless (or wrong) inside the broker VM, so they are dropped —
-/// each then defaults under the guest `work_root` (or stays disabled).
-///
-/// `flake_mirror_cache_dir` is deliberately *not* here: it is re-pointed at the
-/// guest work_root (see [`broker_config_json`]) to enable flake-input
-/// provisioning, which the no-egress agent VM depends on. `flake_input_cache_dir`
-/// and `flake_materialize_scratch_dir` stay dropped because they auto-default
-/// under work_root once provisioning is on. `nix_prewarm_cache_dir` is *also* not
-/// here: like the mirror cache it is re-pointed (at [`BROKER_VM_PREWARM_DIR`],
-/// the read-only mount [`BrokerVmPlan::with_prewarm_cache_mount`] provides), so
-/// the in-VM broker serves the operator's pre-warmed closure exactly as the host
-/// broker does. `git_push_staging_root` stays disabled: the v1 broker serves no
-/// git-push routes.
+// Remove paths that exist only on the host. In the VM, Nix scratch and input
+// caches default to the temporary work directory. Git push staging stays
+// disabled.
 const BROKER_DROPPED_VM_HTTP_KEYS: &[&str] = &[
     "flake_input_cache_dir",
     "flake_materialize_scratch_dir",
     "git_push_staging_root",
 ];
 
-/// Top-level host paths that mean nothing inside the broker VM. `agent_run_log_root`
-/// names a host directory that is not mounted into the guest, and the v1 broker
-/// serves no agent-run routes — `prepare_broker` builds only the `vm_http` slice,
-/// so nothing in the guest reads or creates it.
+// The broker VM doesn’t run agents or have access to their host log
+// directory.
 const BROKER_DROPPED_TOP_LEVEL_KEYS: &[&str] = &["agent_run_log_root"];
 
-/// Derive the broker VM's daemon config from the host daemon config: keep
-/// github_apps / policy / proxy settings, but rewrite the secret store, audit DB,
-/// and `vm_http` working root to the mounted guest locations and pin the broker
-/// port. Operates on the raw JSON so every operator setting the broker reads is
-/// preserved without depending on the (deserialize-only) typed config.
+/// Build the daemon configuration the broker reads inside its VM. Keep the
+/// host’s GitHub Apps, policy and proxy settings, use guest paths for files
+/// and executables and restrict the broker to the requested port.
 ///
-/// `work_root` is a parameter (not the [`BROKER_VM_WORK_ROOT`] constant) so tests
-/// can point `vm_http.to_runtime_config()` — the oracle that this config is one
-/// the broker accepts — at a temp dir instead of materialising the guest path.
-///
-/// `host_audit_db` is the host's **effective** audit DB path (after the
-/// `--audit-db` CLI override and the default are applied — *not* just the config
-/// field), so the broker opens the same SQLite file through the mounted audit
-/// directory that the host created the open session row in.
+/// Supply the effective `host_audit_db` path after applying defaults and any
+/// `--audit-db` override. The broker must open the same database where the
+/// host recorded the session.
 pub fn broker_config_json(
     host_config_json: &str,
     broker_port: BrokerPort,
@@ -371,9 +296,8 @@ pub fn broker_config_json(
         "work_root".to_string(),
         serde_json::Value::String(work_root.to_string()),
     );
-    // Pin the broker to exactly the fixed port (min == max), so the session
-    // spec's port is the only one in range — the broker entrypoint range-checks
-    // the spec against this.
+    // The session file must name exactly this port to pass the broker’s range
+    // check.
     vm_http.insert(
         "broker_port_min".to_string(),
         serde_json::json!(broker_port.get()),
@@ -382,9 +306,7 @@ pub fn broker_config_json(
         "broker_port_max".to_string(),
         serde_json::json!(broker_port.get()),
     );
-    // Point the executables at the broker image's guest paths; the host's own
-    // git/nix/askpass paths are not mounted into the VM. (`git_clone_base_url` is
-    // not a path, so it carries over unchanged.)
+    // Executable paths must point into the broker image.
     vm_http.insert(
         "git_program".to_string(),
         serde_json::Value::String(BROKER_VM_GIT_PROGRAM.to_string()),
@@ -397,31 +319,21 @@ pub fn broker_config_json(
         "askpass_program".to_string(),
         serde_json::Value::String(BROKER_VM_ASKPASS_PROGRAM.to_string()),
     );
-    // Pin token_env to the variable the broker image's askpass reads. The image's
-    // /bin/writ-git-askpass is fixed, so a custom host token_env would otherwise
-    // leave git without a password and break authenticated clones.
+    // The helper in the image reads a fixed variable even if the host uses a
+    // different one.
     vm_http.insert(
         "token_env".to_string(),
         serde_json::Value::String(BROKER_VM_GIT_TOKEN_ENV.to_string()),
     );
-    // Enable flake-input provisioning in the broker VM by pointing the mirror
-    // cache (which both backs the /v1/nix/flake/provision endpoint and is retained
-    // by the clone handler) at the guest work_root. The no-egress agent VM gets its
-    // locked flake inputs from the broker, so this is always on for vm placement —
-    // independent of whether the host broker configured it. The input-cache and
-    // materialize-scratch dirs auto-default under work_root, so they stay dropped.
+    // The agent depends on the broker for flake inputs. Enable the mirror
+    // inside the VM even if the host has no local mirror configured.
     vm_http.insert(
         "flake_mirror_cache_dir".to_string(),
         serde_json::Value::String(format!("{work_root}/flake-mirror")),
     );
-    // Re-point the pre-warm cache dir at its read-only guest mount
-    // ([`BROKER_VM_PREWARM_DIR`], provided by `with_prewarm_cache_mount`) exactly
-    // when the host configured one, so the in-VM broker serves the pre-warmed
-    // closure local-first. A present string is rewritten; a `null` or absent value
-    // is removed, leaving the broker with no pre-warm archive (identical to
-    // before, and consistent with no mount being added). The guest path is absent
-    // on the host but `validate_nix_prewarm_cache_dir` tolerates a missing dir, so
-    // this config is accepted whether validated on the host or in the VM.
+    // Use the read-only mount only if the host configured an archive. A
+    // configured directory that hasn’t been populated yet counts as an empty
+    // cache.
     match vm_http.get("nix_prewarm_cache_dir") {
         Some(value) if value.is_string() => {
             vm_http.insert(
@@ -437,7 +349,6 @@ pub fn broker_config_json(
         vm_http.remove(*key);
     }
 
-    // Re-borrow the top level: the `vm_http` borrow above is exclusive.
     let obj = config.as_object_mut().ok_or(BrokerConfigError::NotObject)?;
     for key in BROKER_DROPPED_TOP_LEVEL_KEYS {
         obj.remove(*key);
@@ -446,6 +357,7 @@ pub fn broker_config_json(
     serde_json::to_string_pretty(&config).map_err(BrokerConfigError::Serialize)
 }
 
+/// Why the broker’s temporary secret store couldn’t be prepared.
 #[derive(Debug, thiserror::Error)]
 pub enum BrokerSecretExportError {
     #[error("cannot reset the ephemeral broker secret store at {path}: {source}")]
@@ -476,6 +388,7 @@ pub enum BrokerSecretExportError {
     },
 }
 
+/// Why the selected authentication method can’t be used in a broker VM.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum BrokerSecretSelectionError {
     #[error(
@@ -486,16 +399,12 @@ pub enum BrokerSecretSelectionError {
     ChatgptOauthUnsupported,
 }
 
-/// The secret-store keys a broker VM needs for a session with this `agent_kind`:
-/// that agent's GitHub App private key (the minter selects the app by the
-/// session's `agent_kind`, so only that one is reachable) and that agent's proxy
-/// auth secret (claude → `claude_proxy`, codex → `openai_proxy`). Scoped to the
-/// session so unrelated agents' keys never enter the VM, and a missing *other*
-/// agent's key can't block this session.
+/// Choose the secret keys for this session’s agent. Include its configured
+/// GitHub App key and proxy credentials. The signing key and other agents’
+/// credentials stay on the host.
 ///
-/// The signing key is excluded — the v1 broker has no agent-run/git-push route.
-/// `chatgpt_oauth` is rejected: it mutates the secret store at runtime, which the
-/// read-only ephemeral export cannot support (see [`BrokerSecretSelectionError`]).
+/// The VM’s copy is read-only. A Codex session using `chatgpt_oauth` would
+/// need to save refreshed tokens, so that configuration is rejected.
 pub fn broker_secret_keys(
     config: &DaemonConfig,
     agent_kind: AgentKind,
@@ -533,17 +442,12 @@ pub fn broker_secret_keys(
     Ok(keys)
 }
 
-/// Inject the broker's secrets into a fresh **file** secret store at `dest_dir`,
-/// reading each from the host store (whatever its backend — keychain or file).
-/// This is what lets a keyring host serve `broker_placement = vm`: the host reads
-/// the keychain once and writes an ephemeral file store to mount into the broker
-/// VM (the executor removes it on teardown). A missing key is fatal — the broker
-/// would fail later — so it is surfaced here.
+/// Replace `dest_dir` with a temporary file store containing just `keys` from
+/// the host store. Use a dedicated directory because any existing contents
+/// will be removed.
 ///
-/// `dest_dir` ends up either a **complete** store or **absent**, never stale or
-/// partial: it is cleared first (a retried launch must not keep secrets the
-/// broker no longer needs) and removed again if any read/write fails (so a
-/// half-populated store is never left to be mounted).
+/// A missing key or failed write aborts the export. Cleanup on failure is
+/// best effort. Only mount the directory after success.
 pub fn export_broker_secrets(
     host_store: &dyn SecretStore,
     keys: &[SecretKey],
@@ -592,6 +496,8 @@ fn write_broker_secret_store(
     Ok(())
 }
 
+/// Why the broker’s address couldn’t be read from the runtime’s inspection
+/// report.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum BrokerInspectError {
     #[error("container inspect output is not valid JSON: {0}")]
@@ -613,33 +519,22 @@ pub enum BrokerInspectError {
     },
 }
 
-/// Extract the broker VM's IPv4 address on `network_name` from `container inspect`
-/// JSON, so the agent's `WRIT_BROKER_URL` can point at it (Apple `container` has
-/// no `--ip`, so the address is only known after the VM starts).
-///
-/// The address lives at `[0].status.networks[]` where `.network == network_name`,
-/// as `.ipv4Address` in `addr/prefix` form. Verified against Apple `container`
-/// 1.0.0 (`status.networks` is empty until the container is running, which
-/// surfaces here as [`BrokerInspectError::NetworkNotFound`]).
-/// The broker VM's lifecycle state, as classified from `container inspect`.
-///
-/// Only definitively-terminal states (the container has stopped and will never
-/// become ready) are `Terminal`; everything else — a still-`running` VM, a
-/// not-yet-created one, a transient `creating`/`stopping`, or unparseable JSON —
-/// is `Running`/`Unknown`, which the readiness wait keeps polling through. Being
-/// conservative here means an unrecognised terminal string degrades to the old
-/// timeout behaviour rather than a false "the broker crashed".
+/// What the host can tell about a broker VM while waiting for it to become
+/// ready.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BrokerVmState {
+    /// The VM is running. The broker may still be starting.
     Running,
+    /// The VM stopped, exited or failed. The string is the state reported by
+    /// the runtime.
     Terminal(String),
+    /// The response is missing, malformed or inconclusive. Keep waiting up to
+    /// the deadline.
     Unknown,
 }
 
-/// Classify the broker VM's state from `container inspect` JSON. The state lives
-/// at `[0].status.state` (a sibling of the `networks` array
-/// [`parse_broker_ipv4_on_network`] reads). Verified against Apple `container`
-/// 1.0.0, whose stopped containers report `"state": "stopped"`.
+/// Read the first container’s state from `container inspect` JSON. Only a
+/// definite exit lets the caller stop waiting early.
 pub fn parse_broker_state(inspect_json: &str) -> BrokerVmState {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(inspect_json) else {
         return BrokerVmState::Unknown;
@@ -659,6 +554,9 @@ pub fn parse_broker_state(inspect_json: &str) -> BrokerVmState {
     }
 }
 
+/// Find the IPv4 address the runtime assigned to the first container on
+/// `network_name`. A container that hasn’t started yet may have no reported
+/// networks.
 pub fn parse_broker_ipv4_on_network(
     inspect_json: &str,
     network_name: &str,
@@ -697,17 +595,9 @@ pub fn parse_broker_ipv4_on_network(
         })
 }
 
-/// Write the per-session material the broker VM reads (the session spec and the
-/// bearer token) into `staging_dir`, each `0600`, in a `0700` directory. The
-/// broker's config file is written by the executor (it needs the full daemon
-/// config); this writes the two pieces the host owns directly.
-///
-/// Safe to call on a **reused** staging directory (a retried launch): any stale
-/// `ready` marker is cleared first — otherwise the host, which watches that
-/// mounted file to decide the broker is serving, could read a previous run's
-/// marker before the new `writd broker` binds — and material files are forced to
-/// `0600` even when overwriting a pre-existing inode. Round-trips through the
-/// `writd broker` readers (see tests).
+/// Write the session description and bearer token into `staging_dir`. The
+/// directory has mode `0700` and the two files have mode `0600`. On a retry
+/// this also removes the old ready file so the host waits for the new broker.
 pub fn write_session_material(
     staging_dir: &Path,
     spec: &BrokerSessionSpec,
@@ -731,49 +621,42 @@ pub fn write_session_material(
     Ok(())
 }
 
-/// The host-side, **non-secret** facts needed to bring up one session's broker
-/// VM, gathered as pure data (dependency rejection: the daemon supplies these;
-/// this module reads nothing from daemon state). The two secrets — the bearer
-/// token and the host secret store — are passed separately to
-/// [`materialize_broker_vm_session`] so this descriptor stays safe to `Debug`.
+/// The session, VM settings and host paths for
+/// [`materialize_broker_vm_session`]. Pass the bearer token and secret store
+/// separately.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BrokerVmSessionRequest {
-    /// The session this broker serves.
+    /// The open session this broker serves.
     pub session_id: SessionId,
-    /// Selects which GitHub App key and proxy secret the broker may use — hence
-    /// which secrets are exported into its read-only store (see
-    /// [`broker_secret_keys`]).
+    /// Which agent’s GitHub App and proxy credentials to supply.
     pub agent_kind: AgentKind,
-    /// The broker VM guest image (ships `writd` + git/nix/askpass at the
-    /// well-known guest paths).
+    /// The image containing `writd`, Git, Nix and the Git credential helper.
     pub image: ContainerImage,
-    /// The `container` CLI the executor runs.
+    /// The host’s Apple `container` executable.
     pub container_tool: PathBuf,
-    /// The shared `--internal` network the broker creates and the agent joins.
+    /// The internal network the agent and broker share.
     pub internal_network: String,
-    /// That network's subnet — also the agent subnet recorded in the session
-    /// spec, and what the route-fix prologue uses to demote the no-egress link.
+    /// The shared network’s IPv4 subnet.
     pub agent_subnet: Ipv4Cidr,
-    /// The address the broker binds inside its own VM (the `vm_http` bind addr,
-    /// which the daemon constrains to `0.0.0.0`).
+    /// The address the broker listens on inside the VM.
     pub bind_addr: Ipv4Addr,
-    /// The fixed port the broker binds; the derived broker config pins the
-    /// allowed range to exactly this port.
+    /// The only port the broker is allowed to bind.
     pub broker_port: BrokerPort,
-    /// CPU/memory for the broker VM.
+    /// CPU and memory allocated to the broker.
     pub resources: AgentVmResources,
-    /// The host's **effective** audit DB path; the broker reopens the same file
-    /// through the mounted audit directory (keeping the basename).
+    /// The host audit database path after applying defaults and overrides.
     pub host_audit_db: PathBuf,
-    /// Host directory mounted read-write at the guest session dir (config,
-    /// session spec, bearer token in; ready file out).
+    /// Writable host directory for temporary session files.
     pub staging_dir: PathBuf,
-    /// Host directory mounted read-only as the broker's file secret store.
+    /// Temporary copy of this session’s secrets on the host, mounted
+    /// read-only.
     pub secrets_dir: PathBuf,
-    /// Host directory mounted read-write as the durable audit directory.
+    /// Dedicated host audit directory, mounted read-write and kept after
+    /// cleanup.
     pub audit_dir: PathBuf,
 }
 
+/// Why writ couldn’t prepare a broker VM session.
 #[derive(Debug, thiserror::Error)]
 pub enum BrokerVmSessionError {
     #[error("the host config is not valid JSON: {0}")]
@@ -792,10 +675,8 @@ pub enum BrokerVmSessionError {
     SecretExport(#[from] BrokerSecretExportError),
 }
 
-/// Write the broker VM's staging material: the session spec + bearer token (via
-/// [`write_session_material`]) and the derived config.json (`0600`). Grouped so
-/// [`materialize_broker_vm_session`] treats the staging write as one step (its
-/// caller clears the dir on any failure).
+/// Write the broker configuration, session description and bearer token on
+/// the host.
 fn write_broker_staging(
     staging_dir: &Path,
     spec: &BrokerSessionSpec,
@@ -806,29 +687,23 @@ fn write_broker_staging(
     writ_core::private_fs::write_0600(&staging_dir.join(CONFIG_FILE), config_json.as_bytes())
 }
 
-/// Best-effort removal of a per-session path, whether it is a directory tree or a
-/// single file (a non-directory left by a prior attempt). Used to clear the
-/// staging + secret dirs on a failed materialization. A missing path is a no-op.
+/// Try to clear a path left by a previous attempt, whether it’s a directory
+/// or a file.
 fn remove_path_all(path: &Path) {
     if std::fs::remove_dir_all(path).is_err() {
         let _ = std::fs::remove_file(path);
     }
 }
 
-/// Materialise everything one broker VM reads — its derived config, the session
-/// spec, the bearer token, and an ephemeral file secret store — into the
-/// request's host directories, and return the [`BrokerVmPlan`] that launches it.
-/// The caller hands that plan to [`crate::broker_vm_runner::launch_broker_vm`];
-/// this runs no `container` commands itself (functional core, imperative shell).
+/// Write the files the broker VM needs and return its launch plan. To execute
+/// the plan, call
+/// [`launch_broker_vm`](crate::broker_vm_runner::launch_broker_vm).
 ///
-/// **All-or-nothing.** On success the staging + secret dirs hold complete
-/// material; on *any* failure they are cleared, so an aborted or rejected launch
-/// leaves nothing to be mounted — even on a retry over a previous attempt's
-/// directories, where an early validation rejection (e.g. a config now using
-/// chatgpt_oauth) would otherwise leave stale config/bearer/secrets behind. The
-/// durable, host-shared audit dir is never touched. Safe to re-run on the same
-/// directories: a successful run resets the secret store, clears any stale
-/// `ready` marker, and re-forces material to `0600` (see [`write_session_material`]).
+/// Use dedicated staging and secrets directories for each session. A retry
+/// replaces the secret store and clears stale readiness information. Any
+/// failure triggers best-effort removal of both directories, even if
+/// validation failed before any files were written. The shared audit
+/// directory is left alone.
 pub fn materialize_broker_vm_session(
     request: &BrokerVmSessionRequest,
     host_config_json: &str,
@@ -838,24 +713,21 @@ pub fn materialize_broker_vm_session(
     let outcome =
         materialize_broker_vm_session_inner(request, host_config_json, bearer, host_store);
     if outcome.is_err() {
-        // Any failure leaves nothing to mount: clear the per-session staging +
-        // secret dirs (which this function owns) — but never the durable audit dir.
+        // A retry may still have files from the previous attempt, even if
+        // this attempt failed during validation.
         remove_path_all(&request.secrets_dir);
         remove_path_all(&request.staging_dir);
     }
     outcome
 }
 
-/// Guest path of the ready file the broker atomically creates once it is
-/// serving; the host watches the host-mount side of the session dir for it. Now
-/// carried in the session spec rather than on the argv.
+/// Where the broker publishes its ready file inside the guest.
 fn broker_guest_ready_file() -> GuestAbsPath {
     GuestAbsPath::new(format!("{BROKER_VM_SESSION_DIR}/{READY_FILE}"))
         .expect("broker guest ready-file path is absolute")
 }
 
-/// Guest path the broker mirrors its JSON tracing to, for the host daemon to
-/// tail (see `broker_log_forwarder`). Also carried in the spec, not the argv.
+/// Where the broker writes logs for the host to read.
 fn broker_guest_log_file() -> GuestAbsPath {
     GuestAbsPath::new(format!("{BROKER_VM_SESSION_DIR}/{BROKER_VM_LOG_FILE}"))
         .expect("broker guest log-file path is absolute")

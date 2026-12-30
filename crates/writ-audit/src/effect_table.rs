@@ -1,20 +1,13 @@
-//! The generic two-phase audit-pair guard.
+//! Record what the broker is about to do and how it turned out.
 //!
-//! [`EffectAuditTable`] generalises `proxy_table`'s `ProxyAuditTable` from "the
-//! three structurally-identical proxy tables" to *any* `(request, outcome)` audit
-//! pair: each effect table names its own row types, key, and column serialisers,
-//! and the machinery here owns the **sequencing** — a session-open-checked
-//! request-row insert, then the matching outcome-row insert — so no effect can be
-//! recorded with only one half of the pair.
+//! When a request could grant authority, commit the request with
+//! [`AuditLog::begin_effect`] before acting. Record the result with
+//! [`RecordedRequest::complete`]. A crash between the two writes leaves evidence of
+//! the attempt.
 //!
-//! The public surface is two operations, and each writes *both halves or
-//! refuses*:
-//! - [`AuditLog::begin_effect`] records the request row and returns a
-//!   [`RecordedRequest`] guard that must be discharged with
-//!   [`RecordedRequest::complete`] (the two-phase path: request row durable
-//!   before the effect, outcome row after);
-//! - [`AuditLog::record_effect_coalesced`] writes both rows in one transaction
-//!   (the authority-free single-fsync path, e.g. the Nix-cache serve).
+//! When no authority is at stake, [`AuditLog::record_effect_coalesced`] can save
+//! both rows together. For example, the broker can reject an unsupported proxy
+//! route locally and record the request and response in one transaction.
 use std::marker::PhantomData;
 use std::sync::Arc;
 
@@ -24,78 +17,57 @@ use super::validation::check_session_open;
 use super::{AuditError, AuditLog};
 use writ_core::core::SessionId;
 
-/// Sealing module: `EffectAuditTable` can only be implemented by this crate's own
-/// DAO markers. `insert_request`/`insert_outcome` receive the live `Connection`,
-/// so an external implementation could run arbitrary SQL inside the guard's
-/// transaction and bypass the typed append-only DAOs. `pub(crate)` (not private)
-/// so the per-DAO modules across the crate can implement it, but downstream
-/// crates cannot name it.
+// Only implementations in this crate may run SQL on the guard's connection.
+// Exposing Sealed outside the crate would let other writers bypass the append-only
+// API.
 pub(crate) mod sealed {
     pub trait Sealed {}
 }
 
-/// A `(request, outcome)` audit-table pair whose two rows join on one key column.
+/// The records and shared key for one kind of broker operation. Choose the
+/// corresponding table when calling [`AuditLog::begin_effect`]. For example,
+/// [`crate::HostMintAuditTable`] matches a request for a credential with the grant,
+/// denial or mint failure that followed.
 ///
-/// Sealed (via the crate-private `sealed` supertrait). Implementors supply the
-/// per-table row types and their column serialisers; the guard supplies the
-/// transaction sequencing and the invariants (session-open on the request,
-/// request↔outcome key agreement).
-///
-/// `pub` so the VM-HTTP `broker_effect` driver in the `writ` crate can name it
-/// as the `BrokeredEffect::Table` bound and drive `begin_effect`/`complete` over
-/// it. It stays sealed: `sealed::Sealed` is crate-private, so no downstream type
-/// can implement it — only this crate's own DAO markers. `#[allow(private_bounds)]`
-/// silences the "private supertrait on a public trait" lint that the seal
-/// necessarily produces; the seal is the point.
+/// Only this crate can define new tables. The log checks that the session is open
+/// when it records the request and that the outcome belongs to the same request.
 #[allow(private_bounds)]
 pub trait EffectAuditTable: sealed::Sealed + 'static {
-    /// Borrow-friendly request-row payload (columns are per-table).
+    /// Details available before the broker acts. Fields may borrow from the
+    /// request.
     type RequestRow<'a>;
-    /// Borrow-friendly outcome-row payload.
+    /// Details available when the broker finishes. Fields may borrow from the
+    /// result.
     type OutcomeRow<'a>;
-    /// The identity column both rows share (`RequestId`, `PushRequestId`,
-    /// `AgentRunId`, …). `Eq` so [`RecordedRequest::complete`] can bind an outcome
-    /// to its request; these are distinct newtypes with no implicit conversion,
-    /// which is why the guard is generic over the key rather than fixing it.
+    /// The ID common to both records, such as a request ID or an agent run ID.
     type Key: Clone + Eq + Send + 'static;
 
-    /// `*_request` / `*_outcome` table names. Compile-time constants: the DAOs
-    /// interpolate them into SQL, so a runtime value would be an injection vector.
+    /// Name of the table that records requests.
     const REQUEST_TABLE: &'static str;
+    /// Name of the table or view used to look up outcomes.
     const OUTCOME_TABLE: &'static str;
-    /// Diagnostic label for tracing and asserts; never enters SQL.
+    /// Name of the operation in diagnostics.
     const LABEL: &'static str;
 
-    /// Insert (and validate) one request row. Runs inside the guard's transaction,
-    /// after the session-open check.
+    /// Validate and insert the request after the log has checked the session in the
+    /// same transaction.
     fn insert_request(conn: &Connection, row: &Self::RequestRow<'_>) -> Result<(), AuditError>;
-    /// Insert (and validate) one outcome row. Runs inside a transaction.
+    /// Validate and insert the outcome in the current transaction.
     fn insert_outcome(conn: &Connection, row: &Self::OutcomeRow<'_>) -> Result<(), AuditError>;
-    /// The session a request row is scoped to (checked for open-ness before insert).
+    /// Which session must still be open when the request is recorded?
     fn session_id(row: &Self::RequestRow<'_>) -> SessionId;
-    /// The key carried by a request row; populates the guard.
+    /// Return the ID the log will keep in the guard.
     fn request_key(row: &Self::RequestRow<'_>) -> Self::Key;
-    /// The key carried by an outcome row; checked against the guard in `complete`.
+    /// Return the ID that must match the guard when recording this outcome.
     fn outcome_key(row: &Self::OutcomeRow<'_>) -> Self::Key;
 }
 
-/// Opt-in marker for effect tables whose guard may be *abandoned* — discharged
-/// with no outcome, deliberately leaving a dangling request row for
-/// reconciliation (see [`RecordedRequest::abandon`]).
+/// An operation that might have to leave its request open for later investigation.
 ///
-/// This is a deliberately narrow escape from the "complete or fail-fast"
-/// contract. Most effects can *always* express a truthful outcome (a proxy
-/// always has an HTTP status), so their pairing must stay airtight — and it does,
-/// because `abandon` is a **compile error** unless the table opts in here. Only a
-/// table whose effect can genuinely reach a state with no truthful outcome
-/// (git-push's staging-IO failure) implements this.
-///
-/// Sealed transitively: [`EffectAuditTable`] is sealed via its crate-private
-/// `sealed::Sealed` supertrait, so only this crate's own DAO markers can satisfy
-/// this bound, and no downstream type can widen the escape hatch.
-///
-/// A proxy guard cannot be abandoned — `ClaudeProxyAuditTable` does not implement
-/// `AbandonableEffect`, so the method does not exist for it (E0599):
+/// Use [`RecordedRequest::abandon`] only if none of the possible outcomes describes
+/// what happened. For example, an I/O error while staging a push can leave its
+/// status unknown. A proxy always has an HTTP status to record, so trying to
+/// abandon a proxy request fails to compile.
 ///
 /// ```compile_fail,E0599
 /// fn cannot_abandon_a_proxy(
@@ -106,18 +78,14 @@ pub trait EffectAuditTable: sealed::Sealed + 'static {
 /// ```
 pub trait AbandonableEffect: EffectAuditTable {}
 
-/// Opt-in marker for effect tables with the *outcome-only* durability shape: the
-/// request row is minted by an **earlier lifecycle event**, and only the outcome
-/// arrives at the endpoint that records it. Agent runs are the case — the
-/// `agent_run` row is written when the run is *launched*, and the guest POSTs its
-/// outcome much later — so that endpoint must [`resume`](AuditLog::resume_effect)
-/// the existing row rather than begin a second one.
+/// An operation whose result arrives separately from its request.
 ///
-/// Sealed transitively through [`EffectAuditTable`], so only this crate's own DAO
-/// markers can opt in. A two-phase effect must not be resumable: `begin_effect`
-/// is what makes its request row durable *before* the effect, and resuming would
-/// let an effect run with no request row at all. The bound is what enforces that
-/// — `resume_effect` on a proxy table does not compile:
+/// For example, the broker records an agent run when it launches the agent. When
+/// the guest reports the result, call [`AuditLog::resume_effect`] with the run ID
+/// to finish that record.
+///
+/// A proxy handles the request and response together and must begin a fresh
+/// request. Trying to resume a proxy request fails to compile.
 ///
 /// ```compile_fail,E0277
 /// # use std::sync::Arc;
@@ -129,45 +97,28 @@ pub trait AbandonableEffect: EffectAuditTable {}
 /// }
 /// ```
 pub trait OutcomeOnlyEffect: EffectAuditTable {
-    /// Whether the request row for `key` is present. Owned by the DAO (like
-    /// `insert_request`) so the generic guard never interpolates a key column
-    /// name into SQL.
+    /// Check whether the broker has recorded a request with this ID.
     fn request_row_exists(conn: &Connection, key: &Self::Key) -> Result<bool, AuditError>;
 
-    /// Whether the outcome row for `key` is already present — i.e. the pair is
-    /// complete and there is nothing left to resume.
+    /// Check whether the broker has already recorded the result.
     fn outcome_row_exists(conn: &Connection, key: &Self::Key) -> Result<bool, AuditError>;
 
-    /// A textual form of `key` used to claim it while a guard is live.
-    ///
-    /// **Must be injective**: two distinct keys must never produce the same
-    /// token, or one effect's claim would block another's. Implementors' keys
-    /// are UUID newtypes, whose `Display` satisfies this.
+    /// Identify this key while a caller holds it. Distinct keys in the same table
+    /// must produce distinct strings or one request could block another.
     fn claim_token(key: &Self::Key) -> String;
 }
 
-/// Why [`AuditLog::resume_effect`] refused to hand out a guard. Three distinct
-/// dispositions, because the caller answers each differently: a client error, a
-/// concurrency conflict, and a genuine audit fault.
+/// Why [`AuditLog::resume_effect`] could not return a guard for the requested ID.
 #[derive(Debug)]
 pub enum ResumeEffectError {
-    /// No request row exists for this key — the effect was never begun by its
-    /// earlier lifecycle event. Recording an outcome for it would leave an
-    /// orphan, so no guard is issued.
+    /// The log has no request with this ID.
     NotBegun,
-    /// The pair is already complete: an outcome row exists, so there is nothing
-    /// to resume. Detected *under the claim*, which is what makes it reliable —
-    /// a caller that checked for an outcome before claiming could otherwise have
-    /// its answer invalidated by a holder completing in between, and would learn
-    /// of the collision only from the outcome row's primary key, after
-    /// performing the effect.
+    /// The log already has an outcome for this ID. Do not repeat the operation.
     AlreadyCompleted,
-    /// Another live guard already holds this key: a concurrent attempt to record
-    /// the same effect's outcome. Exactly one may proceed, so this one is
-    /// refused *before* it does any work — the loser neither duplicates the
-    /// effect's IO nor races the winner to the outcome row's primary key.
+    /// Another caller holds a guard for this ID on the same log. Let that caller
+    /// finish before trying again.
     AlreadyClaimed,
-    /// The existence check itself failed.
+    /// The log could not check the request or outcome.
     Audit(AuditError),
 }
 
@@ -186,21 +137,15 @@ impl std::fmt::Display for ResumeEffectError {
 
 impl std::error::Error for ResumeEffectError {}
 
-/// The process-wide set of effect keys with a live resumed guard, held per
-/// [`AuditLog`] (the claim protects rows in *that* database).
-///
-/// Entries are `(table label, claim token)`; the token is injective per
-/// [`OutcomeOnlyEffect::claim_token`], and the label keeps two tables' keys
-/// apart. A claim is taken by [`AuditLog::resume_effect`] and released by the
-/// guard's `Drop` — so it is released on *every* path, including a completion, an
-/// abandon, a panic, and an interruption.
+// Keys currently held by resumed guards on this log. Including the table label lets
+// two tables use the same ID independently.
 #[derive(Debug, Default)]
 pub(crate) struct EffectClaims {
     held: std::sync::Mutex<std::collections::HashSet<(&'static str, String)>>,
 }
 
 impl EffectClaims {
-    /// Take the claim, returning whether it was free.
+    /// Claim the key if it is free. Returns `true` when the caller gets the claim.
     fn claim(&self, label: &'static str, token: String) -> bool {
         self.held
             .lock()
@@ -216,26 +161,22 @@ impl EffectClaims {
     }
 }
 
-/// A request row that has been durably recorded and awaits its outcome.
+/// A request that the broker has committed and still needs to finish.
 ///
-/// The only way to obtain one is [`AuditLog::begin_effect`]. It is discharged
-/// with [`RecordedRequest::complete`] (records the paired outcome — the ordinary
-/// path) or, for the narrow case where no *truthful* outcome exists,
-/// [`RecordedRequest::abandon`] (deliberately leaves the row dangling for
-/// reconciliation). Dropping it without discharging is a bug (see the `Drop`
-/// impl) — "an effect performed without its outcome row", the exact thing this
-/// design exists to make unrepresentable.
+/// Obtain a guard from [`AuditLog::begin_effect`] or [`AuditLog::resume_effect`].
+/// Call [`Self::complete`] with the outcome, even if the operation failed. Only
+/// some operations allow [`Self::abandon`].
+///
+/// Dropping an unfinished guard leaves the request in the log with no outcome. In
+/// debug builds this also panics unless the thread is already unwinding or a test
+/// is simulating an interruption.
 #[must_use = "a begun effect must be completed (or explicitly abandoned), or it is unaudited"]
 pub struct RecordedRequest<T: EffectAuditTable> {
     audit: Arc<AuditLog>,
     key: T::Key,
-    /// Set the instant an outcome is *submitted* (see `complete`), not when the
-    /// write succeeds — so a rejected or failed completion surfaces to the caller
-    /// rather than also tripping the `Drop` backstop as an un-attempted effect.
+    // An explicit attempt to complete the guard counts even if the write fails.
     discharged: bool,
-    /// `Some` iff this guard was [resumed](AuditLog::resume_effect): the claim
-    /// token to release when the guard goes away. Released in `Drop`, so every
-    /// path releases it — completion, abandon, panic, or interruption.
+    // Only resumed guards hold a claim. Drop releases it on every exit path.
     claim: Option<String>,
     _table: PhantomData<fn() -> T>,
 }
@@ -251,20 +192,19 @@ impl<T: EffectAuditTable> std::fmt::Debug for RecordedRequest<T> {
 }
 
 impl<T: EffectAuditTable> RecordedRequest<T> {
-    /// The key of the request row this guard was begun with.
+    /// The ID to put in the outcome for this request.
     pub fn key(&self) -> &T::Key {
         &self.key
     }
 
-    /// Record the outcome row that pairs with this request, consuming the guard.
+    /// Record the result for this request. The outcome must carry [`Self::key`]. An
+    /// error consumes the guard and leaves the original request in the log.
     pub fn complete(mut self, outcome: &T::OutcomeRow<'_>) -> Result<(), AuditError> {
-        // Discharge BEFORE any early return: an outcome was submitted, so a
-        // rejection or a write failure is surfaced to the caller and must not also
-        // be re-recorded by `Drop` as an un-attempted effect.
+        // Report a failed write to the caller once. Drop should only flag a missing
+        // attempt.
         self.discharged = true;
-        // Bind the outcome to THIS request: refuse an outcome keyed to a different
-        // live guard for the same table, which the foreign key alone would not
-        // catch (both keys reference the same table; the FK sees a valid parent).
+        // A foreign key would also accept the ID of a different request in this
+        // table.
         if T::outcome_key(outcome) != self.key {
             return Err(AuditError::Invariant(
                 "outcome key does not match the guard's request",
@@ -275,49 +215,20 @@ impl<T: EffectAuditTable> RecordedRequest<T> {
 }
 
 impl<T: AbandonableEffect> RecordedRequest<T> {
-    /// Discharge the guard *without* recording an outcome, deliberately leaving
-    /// the request row dangling for reconciliation.
+    /// Leave this request without an outcome so it can be investigated or retried.
+    /// Use [`Self::complete`] whenever the outcome is known.
     ///
-    /// Gated on [`AbandonableEffect`], so it is a *compile error* for any effect
-    /// that has not explicitly opted in — the proxies (which always have an HTTP
-    /// status to record) cannot reach this, keeping their pairing airtight.
-    ///
-    /// This is the narrow escape hatch for an effect that performed IO but cannot
-    /// express a *truthful* outcome — e.g. git-push's staging-IO failure, where no
-    /// `GitPushOutcomeResult` variant honestly describes "the host errored
-    /// mid-stage". Fabricating an outcome would corrupt the log worse than a
-    /// missing one (the same reasoning as the [`Drop`](Self::drop) backstop and
-    /// the coalesced writer), so the dangling row is left instead — to be flagged
-    /// by the boot-time unpaired-row scan
-    /// ([`AuditLog::scan_unpaired_effect_rows`]) and resolved by the table's own
-    /// recovery (or an operator).
-    ///
-    /// Marking the guard discharged is what distinguishes a *deliberate* dangling
-    /// row from the `Drop` backstop's *accidental* one: `abandon` asserts the
-    /// caller meant to leave no outcome, so it does not fail-fast. Prefer
-    /// [`complete`](Self::complete) wherever a truthful outcome exists — a handler
-    /// that abandons a path it could have completed leaves a spurious dangling row,
-    /// which the Stage-0 audit-pair oracle catches in tests.
+    /// For example, a host I/O error during staging can leave a push in an unknown
+    /// state. Abandoning it lets [`AuditLog::scan_unpaired_effect_rows`] flag the
+    /// request at startup. For an agent run, abandoning a rejected upload lets the
+    /// guest try again.
     pub fn abandon(mut self) {
         self.discharged = true;
     }
 }
 
-/// The modeled-*interruption* sink for the [`RecordedRequest`] `Drop` backstop.
-///
-/// An undischarged guard drop has two causes that are indistinguishable at the
-/// `Drop` site: a *bug* (a handler forgot to `complete`/`abandon` on a normal
-/// path), or an *interruption* (the handler future was aborted mid-effect — a
-/// crash, or a shutdown-drain abort). The interruption is a legitimate outcome
-/// (the request row is left dangling for the boot scan), not a bug — but it was
-/// never expressed, so the backstop conflated the two.
-///
-/// This models it: inside an [`expect_guard_interruptions`] scope, an
-/// undischarged drop records its table label here — the observable interruption —
-/// and the backstop stays silent. Outside such a scope it is a bug and still
-/// fails fast. Crash-injection harnesses (and any future shutdown-drain path)
-/// activate the scope while aborting a mid-effect future; everything else keeps
-/// the airtight "complete or fail-fast" contract.
+// A crash test aborts a handler while it still holds a guard. Record these drops so
+// the test can check which operations it interrupted.
 #[cfg(any(test, feature = "test-support"))]
 mod interruption {
     use std::cell::RefCell;
@@ -326,8 +237,8 @@ mod interruption {
         static SINK: RefCell<Option<Vec<&'static str>>> = const { RefCell::new(None) };
     }
 
-    /// Record an interruption for `label` if a scope is active; returns whether
-    /// one was (the backstop stays silent iff `true`).
+    /// Record `label` and return `true` if this thread is simulating an
+    /// interruption.
     pub(super) fn note(label: &'static str) -> bool {
         SINK.with(|cell| match cell.borrow_mut().as_mut() {
             Some(sink) => {
@@ -338,10 +249,13 @@ mod interruption {
         })
     }
 
-    /// Run `f` with guard-interruption recording active, returning `f`'s result
-    /// and the table labels of every guard dropped undischarged during it. Scopes
-    /// must not nest. The sink is cleared on exit even if `f` panics, so a later
-    /// bug-drop is never silently absorbed.
+    /// Run `f` and collect the table labels of guards dropped unfinished on this
+    /// thread. The result includes both the return value of `f` and the labels.
+    /// Normal checks resume when `f` returns or panics.
+    ///
+    /// # Panics
+    ///
+    /// Panics if another call to this function is active on the same thread.
     pub fn expect_guard_interruptions<R>(f: impl FnOnce() -> R) -> (R, Vec<&'static str>) {
         struct ClearOnExit;
         impl Drop for ClearOnExit {
@@ -369,31 +283,23 @@ pub use interruption::expect_guard_interruptions;
 
 impl<T: EffectAuditTable> Drop for RecordedRequest<T> {
     fn drop(&mut self) {
-        // Release the key claim FIRST, before any early return: a resumed guard
-        // that is completed, abandoned, dropped by a bug, or interrupted must all
-        // free the key, or the effect's outcome could never be recorded again.
+        // A rejected upload can be retried only once the previous guard releases
+        // its key. Release it even when the handler panics.
         if let Some(token) = self.claim.take() {
             self.audit.effect_claims.release(T::LABEL, &token);
         }
         if self.discharged {
             return;
         }
-        // An undischarged guard is a *bug* (a handler forgot to complete/abandon)
-        // or an *interruption* (the future was aborted mid-effect). Under an
-        // `expect_guard_interruptions` scope the interruption is modeled — recorded
-        // there — and the request row is left dangling for the boot-time
-        // unpaired-row scan; we do NOT fabricate an outcome (no table can always
-        // express a truthful "incomplete" one, and a fabricated row corrupts the
-        // log worse than a missing one).
+        // In crash tests the missing outcome is deliberate. Leave the request as
+        // evidence of the interrupted operation.
         #[cfg(any(test, feature = "test-support"))]
         if interruption::note(T::LABEL) {
             return;
         }
-        // Otherwise it is a bug: fail fast in tests — but never while already
-        // unwinding, or the second panic would abort the process and bury the
-        // original diagnostic. (This crate has no `tracing` dependency by design —
-        // the shell that owns completion, and emits `AUDIT_WRITE_FAILURE_TARGET`,
-        // is the `writ` crate.)
+        // A second panic during unwinding would abort the process and hide the
+        // first failure. The broker reports audit errors through
+        // AUDIT_WRITE_FAILURE_TARGET.
         if !std::thread::panicking() {
             debug_assert!(
                 false,
@@ -405,10 +311,12 @@ impl<T: EffectAuditTable> Drop for RecordedRequest<T> {
 }
 
 impl AuditLog {
-    /// Begin a two-phase effect: record its request row (session-open-checked, in
-    /// its own committed transaction — the durability point that makes the request
-    /// durable *before* the effect) and return a guard that must be completed with
-    /// the matching outcome via [`RecordedRequest::complete`].
+    /// Record the request before doing any work on the caller's behalf. This
+    /// requires an open session. If this returns an error, do not perform the
+    /// operation.
+    ///
+    /// On success, the request is committed. Use [`RecordedRequest::complete`] to
+    /// record the result, even if the session closes while the operation runs.
     pub fn begin_effect<T: EffectAuditTable>(
         self: &Arc<Self>,
         row: &T::RequestRow<'_>,
@@ -424,10 +332,8 @@ impl AuditLog {
         })
     }
 
-    /// The request half of [`begin_effect`](Self::begin_effect): the
-    /// session-open check and the request-row insert, in one committed
-    /// transaction. Private so the only production route to a request row is
-    /// the guard.
+    /// Check the session and insert the request in one transaction so a concurrent
+    /// close cannot get between the two steps.
     fn record_effect_request<T: EffectAuditTable>(
         &self,
         row: &T::RequestRow<'_>,
@@ -441,38 +347,16 @@ impl AuditLog {
         })
     }
 
-    /// Resume a guard for a request row written by an **earlier lifecycle
-    /// event** — the outcome-only durability shape. `/v1/agent-runs/{id}/outcome`
-    /// is the case: the `agent_run` request row is minted at run *launch*, and
-    /// only its outcome arrives at that endpoint.
+    /// Obtain a guard to finish a request that the broker has already recorded. For
+    /// example, when a guest posts a result to `/v1/agent-runs/{id}/outcome`,
+    /// resume the request made at launch using the run ID.
     ///
-    /// Two things this gives that "write the outcome directly" did not:
+    /// The request must exist and have no outcome. While you hold this guard, other
+    /// calls to resume the same key on this log return
+    /// [`ResumeEffectError::AlreadyClaimed`]. Share one `Arc<AuditLog>` between
+    /// handlers to get this protection. The guard releases the key when dropped.
     ///
-    /// * **No orphan or duplicate outcomes.** The request row must already exist
-    ///   ([`ResumeEffectError::NotBegun`] otherwise) and must not already be
-    ///   paired ([`ResumeEffectError::AlreadyCompleted`]), and no row is
-    ///   inserted here — so the endpoint can neither record an outcome for an
-    ///   effect that was never begun, nor double-insert the request row, nor
-    ///   perform the effect a second time for an outcome that already landed.
-    /// * **At most one live guard per key.** The key is *claimed* for the
-    ///   guard's lifetime, so two concurrent attempts to record the same
-    ///   effect's outcome cannot both proceed: the loser is refused
-    ///   ([`ResumeEffectError::AlreadyClaimed`]) *before* performing the effect's
-    ///   IO, rather than discovering the collision at the outcome row's primary
-    ///   key after the work is done. The claim is released when the guard drops,
-    ///   whatever discharged it.
-    ///
-    /// The two checks run **under the claim**, which is what makes them
-    /// load-bearing rather than advisory: an outcome row can only appear while
-    /// some caller holds the claim, so while we hold it the observed state
-    /// cannot change beneath us. A caller that checked for an outcome *before*
-    /// claiming would race — the holder can complete and release in between —
-    /// and would learn of the collision only from the primary key, after doing
-    /// the work.
-    ///
-    /// Gated on [`OutcomeOnlyEffect`]: a two-phase effect must go through
-    /// [`begin_effect`](Self::begin_effect), whose request-row insert is what
-    /// makes the attempt durable before the effect happens.
+    /// Use [`Self::begin_effect`] for a new request.
     pub fn resume_effect<T: OutcomeOnlyEffect>(
         self: &Arc<Self>,
         key: T::Key,
@@ -481,8 +365,10 @@ impl AuditLog {
         if !self.effect_claims.claim(T::LABEL, token.clone()) {
             return Err(ResumeEffectError::AlreadyClaimed);
         }
-        // Claim held from here: every refusal below must release it, and every
-        // success hands it to the guard, whose `Drop` releases it.
+        // Check both rows while holding the claim. Otherwise another caller could
+        // finish between the check and the claim, and we might repeat the work
+        // before discovering the duplicate outcome. On failure release the claim
+        // here. On success the guard takes it.
         let refusal = match self.with_conn(|c| {
             Ok((
                 T::request_row_exists(c, &key)?,
@@ -507,9 +393,7 @@ impl AuditLog {
         })
     }
 
-    /// Append an outcome row for a previously-begun request. Behind
-    /// [`RecordedRequest::complete`]; `pub(crate)` so it cannot be reached without
-    /// a guard.
+    /// Write the outcome after the guard has checked its key.
     pub(crate) fn record_effect_outcome<T: EffectAuditTable>(
         &self,
         outcome: &T::OutcomeRow<'_>,
@@ -522,47 +406,31 @@ impl AuditLog {
         })
     }
 
-    /// Write a request row and its outcome row in a *single* transaction — one
-    /// commit, one `fsync` — for paths where the request row need not be durable
-    /// before the action, because the action confers no authority. Two callers:
-    /// the authority-free Nix-cache serve (below), and a locally-generated proxy
-    /// response (an auth denial, an unsupported route), which performs no action
-    /// at all and so has nothing a pre-durable request row could describe.
+    /// Record a request and its outcome together. Both rows must have the same key
+    /// and the session must still be open. If either check or write fails, neither
+    /// row is committed.
     ///
-    /// This is the throughput lever for those high-volume rows. The two-phase
-    /// [`begin_effect`](AuditLog::begin_effect) + [`complete`](RecordedRequest::complete)
-    /// pays two fsync'd commits per request; on the broker-VM audit DB (a virtiofs
-    /// mount, where every `fsync` round-trips to the host) that serialized
-    /// double-commit dominated agent-VM provisioning. Coalescing halves it, and —
-    /// because both rows share one transaction — a request row never lands without
-    /// its outcome. It is deliberately *not* used for writes that record granted
-    /// authority: grants/mints keep the two-phase split so the request is durable
-    /// before the action.
+    /// Use this for operations that grant no authority, such as serving a Nix cache
+    /// entry or refusing a proxy request locally. A session could close during a
+    /// cache fetch, in which case the log will have no record of that read. The
+    /// caller must refuse the response and report the audit error.
     ///
-    /// One consequence is explicit and accepted: if the session **closes during
-    /// the fetch**, this coalesced write is refused (the session-open check below,
-    /// belt-and-braces with the `*_request_requires_open_session` trigger), and —
-    /// unlike the two-phase path, whose pre-fetch request row survives a mid-fetch
-    /// close — there is no earlier row to fall back on, so that cache read goes
-    /// unrecorded as a structured row. It is bounded and benign: these paths grant
-    /// no authority, the caller fails closed, and because the refusal is an
-    /// `AuditError` the caller still emits an
-    /// [`AUDIT_WRITE_FAILURE_TARGET`](crate::AUDIT_WRITE_FAILURE_TARGET) event.
-    ///
-    /// Refuses rows whose keys disagree (an outcome for an older request must
-    /// never land beside a fresh dangling request).
+    /// For operations such as minting a credential, call [`Self::begin_effect`]
+    /// before acting so the log retains the request even if the outcome write
+    /// fails.
     pub fn record_effect_coalesced<T: EffectAuditTable>(
         &self,
         request: &T::RequestRow<'_>,
         outcome: &T::OutcomeRow<'_>,
     ) -> Result<(), AuditError> {
-        // Enforced at runtime, not just debug: a stripped assert could otherwise
-        // commit the outcome against the wrong request in a release build.
+        // A foreign key alone could attach this outcome to an older request.
         if T::request_key(request) != T::outcome_key(outcome) {
             return Err(AuditError::Invariant(
                 "coalesced audit rows must share a key",
             ));
         }
+        // One transaction saves a second fsync. On a VM's virtiofs mount each fsync
+        // requires a round trip to the host.
         self.with_conn_mut(|c| {
             let tx = c.transaction()?;
             check_session_open(&tx, T::session_id(request))?;
@@ -574,13 +442,8 @@ impl AuditLog {
     }
 }
 
-/// The guard's two halves, exposed to this crate's tests only.
-///
-/// Every production write goes through [`AuditLog::begin_effect`] +
-/// [`RecordedRequest::complete`] or [`AuditLog::record_effect_coalesced`]. Tests
-/// need the halves on their own for two things: seeding an *unpaired* row to
-/// prove the boot-time scan and the audit-pair oracle catch one, and asserting a
-/// single row's own invariants (a DAO's validation) without a guard in the way.
+// Tests insert one row at a time to check validation and simulate crashes between
+// the two writes.
 #[cfg(test)]
 impl AuditLog {
     pub(crate) fn seed_effect_request<T: EffectAuditTable>(
@@ -784,8 +647,7 @@ CREATE TABLE scratch_outcome (
         assert_eq!(dump_outcome(&log), vec![(key.as_uuid().to_string(), 200)]);
     }
 
-    /// The outcome-only shape: the request row was minted earlier, so resuming
-    /// completes the pair without inserting a second request row.
+    // An agent run already has a request when the outcome arrives.
     #[test]
     fn resume_completes_the_pair_without_reinserting_the_request_row() {
         let (log, s) = open_log();
@@ -806,8 +668,7 @@ CREATE TABLE scratch_outcome (
         assert_eq!(dump_outcome(&log), vec![(key.as_uuid().to_string(), 200)]);
     }
 
-    /// An outcome for an effect that was never begun would be an orphan, so no
-    /// guard is issued and nothing is written.
+    // An outcome needs a matching request.
     #[test]
     fn resume_refuses_a_key_with_no_request_row() {
         let (log, _s) = open_log();
@@ -821,9 +682,7 @@ CREATE TABLE scratch_outcome (
         assert!(dump_outcome(&log).is_empty());
     }
 
-    /// At most one live guard per key: a second concurrent attempt to record the
-    /// same effect's outcome is refused *before* it does any work, and the claim
-    /// is released when the holder goes away — whatever discharged it.
+    // Only the current guard may finish this request.
     #[test]
     fn resume_claims_the_key_for_the_lifetime_of_the_guard() {
         let (log, s) = open_log();
@@ -860,12 +719,8 @@ CREATE TABLE scratch_outcome (
         ));
     }
 
-    /// The completed-pair check runs *under* the claim, which is what makes it
-    /// load-bearing: a caller that checked for an outcome before claiming could
-    /// have its answer invalidated by a holder completing in between, and would
-    /// then perform the effect and only discover the collision at the outcome
-    /// row's primary key. Refusing here means the effect is never performed
-    /// twice — and the refusal releases the claim, so it does not wedge the key.
+    // A second attempt must stop before repeating the work. Check twice to catch a
+    // refusal that forgets to release its claim.
     #[test]
     fn resume_refuses_a_pair_that_is_already_complete() {
         let (log, s) = open_log();
@@ -886,8 +741,7 @@ CREATE TABLE scratch_outcome (
         assert_eq!(dump_outcome(&log), vec![(key.as_uuid().to_string(), 200)]);
     }
 
-    /// Every refusal releases the claim it took, so a transient refusal cannot
-    /// wedge a key for the life of the process.
+    // A caller may have tried to resume a request before it was recorded.
     #[test]
     fn a_refused_resume_does_not_hold_the_claim() {
         let (log, s) = open_log();
@@ -909,8 +763,7 @@ CREATE TABLE scratch_outcome (
         log.resume_effect::<ScratchTable>(absent).unwrap().abandon();
     }
 
-    /// Two logs are independent: a claim protects rows in *its* database, so one
-    /// log's live guard cannot block another's.
+    // Two logs can use the same ID independently.
     #[test]
     fn claims_do_not_leak_between_audit_logs() {
         let (first_log, first_session) = open_log();

@@ -1,10 +1,4 @@
-//! Nix cache audit DAOs and row parsing.
-//!
-//! The write side delegates to [`super::proxy_table`]; the read side
-//! (the public `list_nix_cache_requests_for_session` and the row
-//! parser) stays here because it returns the richer
-//! `NixCacheAuditEntry` shape rather than the trimmed test-helper
-//! projection.
+//! Record which Nix cache entries a VM requested and the responses it received.
 
 use rusqlite::{Row, params};
 
@@ -15,11 +9,16 @@ use super::validation::u16_from_sql_status;
 use super::{AuditError, AuditLog};
 use writ_core::core::{RequestId, SessionId, UnixMillis};
 
+/// Which part of the Nix binary cache the VM tried to read.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum NixCacheAuditRoute {
+    /// Information about the cache itself.
     CacheInfo,
+    /// Metadata for a store path.
     NarInfo,
+    /// The archive containing the store path's contents.
     Nar,
+    /// The request matched no supported cache route.
     Unsupported,
 }
 
@@ -44,8 +43,7 @@ impl ProxyAuditRoute for NixCacheAuditRoute {
     }
 }
 
-/// Zero-sized table descriptor selecting the `nix_cache_request` /
-/// `nix_cache_outcome` pair.
+/// The tables used to record a VM's Nix cache reads.
 pub(super) struct NixCacheAuditTable;
 
 impl ProxyAuditTable for NixCacheAuditTable {
@@ -55,14 +53,15 @@ impl ProxyAuditTable for NixCacheAuditTable {
     const LABEL: &'static str = "Nix cache";
 }
 
+/// Whether the broker allowed this cache request.
 pub type NixCacheAuditDecision = ProxyAuditDecision;
+/// The cache request and the broker's decision.
 pub type NixCacheRequestRecord<'a> = ProxyRequestRecord<'a, NixCacheAuditRoute>;
+/// The cache response and any upstream status or error.
 pub type NixCacheOutcomeRecord<'a> = ProxyOutcomeRecord<'a>;
 
-/// Fully-hydrated row returned by
-/// [`AuditLog::list_nix_cache_requests_for_session`]. Includes both
-/// request and outcome columns; `outcome`-side fields are `None` when
-/// the request was recorded but no matching outcome row exists.
+/// A cache request and its recorded result. If `completed_at` is `None`, there is
+/// no outcome in the log and all the response fields are absent.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NixCacheAuditEntry {
     pub request_id: RequestId,
@@ -73,22 +72,19 @@ pub struct NixCacheAuditEntry {
     pub route: NixCacheAuditRoute,
     pub decision: NixCacheAuditDecision,
     pub completed_at: Option<UnixMillis>,
+    /// HTTP status returned to the VM.
     pub http_status: Option<u16>,
     pub upstream_url: Option<String>,
+    /// HTTP status from the upstream cache, if it sent a response.
     pub upstream_status: Option<u16>,
     pub response_bytes: Option<u64>,
     pub error: Option<String>,
 }
 
 impl AuditLog {
-    /// Persist a VM Nix cache request row and its outcome row in a single
-    /// commit. The Nix cache serve path grants no authority, so — unlike a
-    /// grant/mint — the request row need not be durable before the fetch; one
-    /// commit instead of two takes the audit-write `fsync` tax off the agent-VM
-    /// provisioning hot path. Delegates to the shared crate-internal coalesced
-    /// guard writer `record_effect_coalesced` (see `effect_table`), which
-    /// documents the durability tradeoff in full and enforces request↔outcome
-    /// key agreement.
+    /// Save a cache request and its outcome in one transaction. The IDs must match
+    /// and the session must still be open. If the session closed during the fetch,
+    /// neither row is saved. See [`Self::record_effect_coalesced`].
     pub fn record_nix_cache_request_and_outcome(
         &self,
         request: &NixCacheRequestRecord<'_>,
@@ -97,6 +93,8 @@ impl AuditLog {
         self.record_effect_coalesced::<NixCacheAuditTable>(request, outcome)
     }
 
+    /// List cache requests for this session in the order received, including
+    /// requests with no recorded outcome.
     pub fn list_nix_cache_requests_for_session(
         &self,
         id: SessionId,

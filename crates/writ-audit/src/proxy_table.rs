@@ -1,18 +1,6 @@
-//! Shared DAO for the structurally-identical broker-proxy audit tables.
-//!
-//! The Claude proxy, OpenAI proxy, and Nix cache audit tables are
-//! `(*_request, *_outcome)` pairs with the same column shape: a request
-//! row carrying `(method, target, route, decision, deny_reason)` and an
-//! outcome row carrying `(http_status, upstream_url, upstream_status,
-//! response_bytes, error)`. The only per-backend variation is the table
-//! names, the route enum, and the diagnostic label that prefixes
-//! validation errors. This module captures that shape once: a
-//! [`ProxyAuditTable`] descriptor selects the table names, route
-//! enum, and label, and `impl_effect_table_for_proxy!` wires each
-//! descriptor into the generic [`EffectAuditTable`](crate::EffectAuditTable)
-//! guard with the shared SQL and validation. Per-backend modules are
-//! thin shims that nominate a descriptor and re-export the generic
-//! record types under the per-backend names.
+//! The Claude, OpenAI and Nix cache proxies all record what a VM asked for, whether
+//! the broker allowed it and the HTTP response it returned. Each proxy supplies its
+//! own routes and table names.
 
 #[cfg(any(test, feature = "test-support"))]
 use rusqlite::OptionalExtension;
@@ -22,71 +10,71 @@ use super::validation::{check_session_open, labeled_invariant};
 use super::{AuditError, AuditLog};
 use writ_core::core::{RequestId, SessionId, UnixMillis};
 
-/// Per-backend route enum projected into the audit row's `route`
-/// column.
+/// Convert a proxy's routes to and from the names in the audit log.
 pub trait ProxyAuditRoute: Copy + 'static {
-    /// Wire form stored in SQLite. Must match the per-backend
-    /// `route IN (...)` CHECK constraint declared in the schema
-    /// migrations.
+    /// Return the spelling accepted by the table's `CHECK` constraint.
     fn as_str(self) -> &'static str;
 
-    /// Inverse of [`Self::as_str`]. `None` for any value not produced
-    /// by [`Self::as_str`]; callers reading from prod tables should
-    /// translate `None` into an `AuditError::Invariant`, callers in
-    /// test helpers may panic.
+    /// Read a stored route name. Treat `None` as an invalid record when reading
+    /// production data.
     fn from_str(raw: &str) -> Option<Self>;
 }
 
-/// Selector for one of the structurally-identical proxy audit table
-/// pairs. Implemented by zero-sized markers in the per-backend modules
-/// (e.g., `ClaudeProxyAuditTable`).
+/// The tables, route type and diagnostic label for one proxy.
 pub trait ProxyAuditTable: 'static {
     type Route: ProxyAuditRoute;
-    /// `*_request` table name. Must be a compile-time constant: the
-    /// generic DAO interpolates it into SQL via `format!`, so a value
-    /// derived from runtime input would be a SQL-injection vector.
+    /// The request table. Use a fixed name because the writer includes it directly
+    /// in SQL.
     const REQUEST_TABLE: &'static str;
     /// `*_outcome` table name. Same constraint as [`Self::REQUEST_TABLE`].
     const OUTCOME_TABLE: &'static str;
-    /// Diagnostic label prefixed onto every validation error message
-    /// (e.g., `"Claude proxy"`, `"OpenAI proxy"`, `"Nix cache"`). Used
-    /// only for `AuditError::LabeledInvariant` formatting; never goes
-    /// into SQL.
+    /// Name to include in validation errors, for example `Claude proxy`.
     const LABEL: &'static str;
 }
 
-/// Allow/deny attached to a proxy request audit row. Owned form; the
-/// borrow-friendly mirror used by the VM HTTP orchestration layer
-/// lives in `vm_http::proxy_common::ProxyAuditDecisionRef`.
+/// Whether the broker let the request through. The HTTP status records what
+/// happened afterwards.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ProxyAuditDecision {
+    /// The broker allowed the request. The upstream service may still fail.
     Allow,
+    /// The broker refused to forward the request for the given reason.
     Deny { reason: String },
 }
 
+/// What the VM asked the proxy to do. Each proxy has its own route type `R`.
 #[derive(Debug)]
 pub struct ProxyRequestRecord<'a, R> {
     pub request_id: RequestId,
     pub session_id: SessionId,
     pub received_at: UnixMillis,
     pub method: &'a str,
+    /// The HTTP request target, for example `/v1/messages`.
     pub target: &'a str,
+    /// How the proxy classified the target, including unsupported routes.
     pub route: R,
     pub decision: &'a ProxyAuditDecision,
 }
 
+/// What the proxy reported to the VM and what it received from the upstream
+/// service. A local refusal can have an HTTP status without any upstream response.
 #[derive(Debug)]
 pub struct ProxyOutcomeRecord<'a> {
+    /// Use the same ID as the corresponding [`ProxyRequestRecord`].
     pub request_id: RequestId,
     pub completed_at: UnixMillis,
+    /// Status the proxy returned to the VM.
     pub http_status: u16,
+    /// Address of the upstream request, if recorded.
     pub upstream_url: Option<&'a str>,
+    /// Status returned by the upstream service, if it sent a response.
     pub upstream_status: Option<u16>,
     pub response_bytes: u64,
+    /// Explanation of a failure. Use `None` when there is no error message.
     pub error: Option<&'a str>,
 }
 
-/// Field validation for a proxy request row, run before any transaction opens.
+/// Check the request fields before inserting them.
 fn validate_proxy_request<T: ProxyAuditTable>(
     r: &ProxyRequestRecord<'_, T::Route>,
 ) -> Result<(), AuditError> {
@@ -107,7 +95,7 @@ fn validate_proxy_request<T: ProxyAuditTable>(
     Ok(())
 }
 
-/// Field validation for a proxy outcome row, run before any transaction opens.
+/// Check status codes, error text and response size before inserting the outcome.
 fn validate_proxy_outcome<T: ProxyAuditTable>(
     r: &ProxyOutcomeRecord<'_>,
 ) -> Result<(), AuditError> {
@@ -214,13 +202,9 @@ fn insert_proxy_outcome_row<T: ProxyAuditTable>(
     Ok(())
 }
 
-/// Every proxy-shaped table is an [`EffectAuditTable`](crate::EffectAuditTable)
-/// (`RequestRow` = [`ProxyRequestRecord`], `OutcomeRow` = [`ProxyOutcomeRecord`],
-/// key = `RequestId`), so they flow through the generic two-phase guard and the
-/// coalesced writer. This is *not* a blanket `impl<T: ProxyAuditTable>`: that
-/// would collide with the direct impls the hand-rolled tables (flake, git-push)
-/// need, because Rust cannot prove a local type will never also implement
-/// `ProxyAuditTable`. So each marker is wired explicitly via this macro.
+// Implement the common request and outcome writes separately for each proxy. A
+// blanket implementation could overlap with the specialised writers for Git pushes
+// and flake provisioning.
 macro_rules! impl_effect_table_for_proxy {
     ($marker:ty) => {
         impl crate::effect_table::sealed::Sealed for $marker {}
@@ -264,11 +248,10 @@ impl_effect_table_for_proxy!(crate::openai_proxy::OpenAiProxyAuditTable);
 impl_effect_table_for_proxy!(crate::nix_cache::NixCacheAuditTable);
 
 impl AuditLog {
-    /// Read-only check that a session exists and is open. Lets a caller that has
-    /// deferred its audit row write (coalescing request+outcome into one commit
-    /// after the action) still refuse work against a closed or unknown session
-    /// *before* doing it, rather than only when the deferred write lands. Adds
-    /// no commit — it is a single indexed `SELECT`.
+    /// Check that the session is open before starting work. For example, call this
+    /// before fetching a cache entry if you plan to record the request and result
+    /// together afterwards. A session can close during the fetch, so the write
+    /// checks again.
     pub fn require_session_open(&self, session_id: SessionId) -> Result<(), AuditError> {
         self.with_conn(|c| check_session_open(c, session_id))
     }
@@ -276,10 +259,7 @@ impl AuditLog {
 
 #[cfg(any(test, feature = "test-support"))]
 impl AuditLog {
-    /// Test-only helper: read back the `(http_status, response_bytes,
-    /// error)` triple for a recorded outcome row. Generic over the
-    /// table descriptor so each per-backend test module can call it
-    /// against its own table.
+    /// Return the status, byte count and error for this test request.
     pub(crate) fn proxy_outcome_for_test<T: ProxyAuditTable>(
         &self,
         request_id: RequestId,
@@ -302,11 +282,8 @@ impl AuditLog {
         })
     }
 
-    /// Test-only helper: list the `(route, decision, http_status)`
-    /// projection for every proxy request-row attached to a session.
-    /// Panics if the persisted route or decision strings are
-    /// unrecognised; that's a schema-violation in test fixtures, not a
-    /// production code path.
+    /// List routes, decisions and response statuses in request order. Unexpected
+    /// routes or decisions in a test fixture cause a panic.
     #[allow(clippy::type_complexity)]
     pub(crate) fn list_proxy_requests_for_session_for_test<T: ProxyAuditTable>(
         &self,
@@ -531,9 +508,7 @@ END;
         .unwrap()
     }
 
-    /// The coalesced writer must reject a closed session exactly as the
-    /// two-phase writer does, and — because both rows share one transaction —
-    /// leave *neither* row behind on rejection.
+    // Combining the writes must preserve the session check.
     #[test]
     fn request_and_outcome_rejects_closed_session_without_writing() {
         let log = AuditLog::open_in_memory().unwrap();
@@ -572,10 +547,7 @@ END;
         );
     }
 
-    /// Request and outcome rows that disagree on `request_id` are a programming
-    /// error that must be refused at *runtime* — not merely a debug assert —
-    /// writing nothing, so a release build can never commit an outcome attached
-    /// to the wrong request while its own request row is left without one.
+    // An outcome for another request must leave both tables unchanged.
     #[test]
     fn request_and_outcome_rejects_mismatched_request_ids_without_writing() {
         let log = AuditLog::open_in_memory().unwrap();

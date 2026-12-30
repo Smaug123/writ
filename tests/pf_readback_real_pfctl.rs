@@ -1,16 +1,11 @@
-//! The readback grammar against the real `pfctl`.
+//! Check that [`writ::core::render_pf_readback`] predicts how macOS prints a
+//! session's firewall rules. For each generated ruleset, `pfctl -nvf` parses and
+//! prints the rules without loading them. Expect the macro line followed by the
+//! predicted rules.
 //!
-//! `writ::core::render_pf_readback` claims to print a session ruleset exactly
-//! as `pfctl -sr` will after loading it. The only authority on that is pfctl
-//! itself, so this test renders generated rulesets with `render_pf`, hands each
-//! to `pfctl -nvf` (parse and echo the normalised rules, load nothing, no root
-//! needed), and requires the echo to be the macro line followed by exactly the
-//! rendered readback.
-//!
-//! Ignored by default because CI runs on Linux, which has no pfctl; run it on
-//! macOS with `cargo test --test pf_readback_real_pfctl -- --ignored`. It
-//! fails, not skips, if `/sbin/pfctl` is missing, so it cannot pass vacuously
-//! where it is meant to run.
+//! Run on macOS with `cargo test -p writ --test pf_readback_real_pfctl --
+//! --ignored`. The test requires `/sbin/pfctl` and runs without root privileges.
+//! Linux CI skips it.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::process::{Command, Stdio};

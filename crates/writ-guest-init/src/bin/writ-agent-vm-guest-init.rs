@@ -1,28 +1,15 @@
-//! The agent VM initializer: PID 1 under the `ipv4_only_locked_v1` profile.
+//! Start the workload as an unprivileged user inside a locked Linux VM.
 //!
-//! It carries out the one-way privilege handoff described as data in
-//! [`writ_guest_init::handoff`], then hands control to the workload. The whole
-//! sequence, in order:
+//! Launch `writ-agent-vm-guest-init <program> [args...]` as PID 1. It blocks
+//! `SIGUSR1` and follows the plan in [`writ_guest_init::handoff`]. If a step
+//! fails, it writes a single `handoff-failed` record and exits without starting
+//! the program.
 //!
-//! 1. Block `SIGUSR1` before anything else, so the release wait is armed for
-//!    the entire handoff. A signal sent before the wait is entered is held
-//!    pending and consumed by it, never lost and never fatal.
-//! 2. Enumerate the guest's interfaces and build the canonical handoff plan.
-//! 3. Perform each step in order, stopping at the first failure. On failure it
-//!    writes one bounded [`writ_guest_init::record::GuestInitRecord::HandoffFailed`]
-//!    line and exits without ever starting the workload.
-//! 4. On success, write the single
-//!    [`writ_guest_init::record::GuestInitRecord::SecurityReady`] line. The
-//!    host reads it, reads PID 1's `/proc/1/status` (which must now match
-//!    [`writ_guest_init::proc_status::LockedAwaitingRelease`], `SIGUSR1`
-//!    blocked), and only then sends `SIGUSR1`.
-//! 5. Wait for `SIGUSR1` (via a `signalfd`, which keeps it visibly blocked
-//!    while parked), unblock `SIGUSR1` so the workload does not inherit a
-//!    blocked signal, and `exec` the workload.
+//! After giving up its privileges, PID 1 prints `security-ready`. The host checks
+//! `/proc/1/status` before sending `SIGUSR1`. PID 1 consumes this signal,
+//! unblocks it and replaces itself with the requested program.
 //!
-//! Everything effectful lives here; the library it drives performs no effect.
-//! The real body is Linux-only. On any other target the binary is a stub that
-//! refuses to run, so a host build compiles but cannot mistake it for usable.
+//! On other operating systems this binary refuses to run.
 
 #[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
@@ -52,8 +39,8 @@ mod linux {
     use writ_guest_init::record::{BoundedMessage, GuestInitRecord, ISOLATION_ABI_VERSION};
     use writ_guest_init::{LOCKED_GID, LOCKED_UID};
 
-    // prctl operations not all spelled out in libc's older releases; named here
-    // from <linux/prctl.h> so the code reads against the kernel's names.
+    // Use the names from <linux/prctl.h>. Some libc releases omit these
+    // constants.
     const PR_CAPBSET_DROP: libc::c_int = 24;
     const PR_SET_NO_NEW_PRIVS: libc::c_int = 38;
     const PR_CAP_AMBIENT: libc::c_int = 47;
@@ -82,7 +69,6 @@ mod linux {
     }
 
     pub fn run() -> ExitCode {
-        // The workload to hand off to is this process's argv tail.
         let workload: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
         if workload.is_empty() {
             eprintln!(
@@ -92,9 +78,9 @@ mod linux {
             return ExitCode::from(2);
         }
 
-        // 1. Arm the release wait before doing anything that could take time.
+        // Block SIGUSR1 first. If it arrives during setup, Linux keeps it pending
+        // until the wait consumes it.
         if let Err(reason) = arm_sigusr1() {
-            // Nothing has changed yet; report and refuse to continue.
             emit(&GuestInitRecord::HandoffFailed {
                 step_index: 0,
                 message: BoundedMessage::new(&reason),
@@ -102,11 +88,9 @@ mod linux {
             return ExitCode::FAILURE;
         }
 
-        // 2. Build the canonical plan for the interfaces that exist now.
         let interfaces = enumerate_interfaces();
         let plan = handoff_plan(&interfaces);
 
-        // 3. Perform each step, stopping at the first failure.
         for (index, step) in plan.iter().enumerate() {
             if let Err(reason) = perform(step) {
                 emit(&GuestInitRecord::HandoffFailed {
@@ -117,18 +101,14 @@ mod linux {
             }
         }
 
-        // 4. Announce readiness. The wait is already armed (step 1), so the
-        //    host may send SIGUSR1 the instant it reads this line.
+        // The host may signal us as soon as it sees this line.
         emit(&GuestInitRecord::SecurityReady {
             abi: ISOLATION_ABI_VERSION,
         });
 
-        // 5. Wait for release, unblock the signal, and hand off.
         if let Err(reason) = wait_for_release() {
-            // Post-readiness: the record is already out and authority is gone.
-            // There is nothing to do but die loudly; the host times out and
-            // cleans up. This is not a HandoffFailed record (the handoff
-            // succeeded), just a diagnostic.
+            // We already sent the ready record. Report the failed wait on stderr
+            // so the host never sees two records.
             eprintln!("writ-agent-vm-guest-init: {reason}");
             return ExitCode::FAILURE;
         }
@@ -145,23 +125,19 @@ mod linux {
         ExitCode::from(127)
     }
 
-    /// Write a record to stdout as one line and flush, so the host's bounded
-    /// log read sees it promptly.
+    /// Write and flush one line so the host can see it in the container log.
     fn emit(record: &GuestInitRecord) {
         let mut stdout = std::io::stdout().lock();
         let _ = writeln!(stdout, "{}", record.render());
         let _ = stdout.flush();
     }
 
-    /// The interfaces present, as valid [`InterfaceName`]s, sorted for
-    /// determinism. Read from `/proc/net/dev` rather than `/sys/class/net`: it
-    /// reflects the reading process's network namespace directly (no sysfs
-    /// mount required, and a fresh netns shows only `lo`), which matches how
-    /// the per-interface IPv6 sysctls under `/proc/sys/net` are scoped. Its
-    /// format is two header lines, then `  <name>: <counters>`. Anything that
-    /// is not a valid interface name is skipped rather than failing the
-    /// handoff.
+    /// Return sorted, distinct interface names. Skip invalid names and return an
+    /// empty list if the interface table cannot be read.
     fn enumerate_interfaces() -> Vec<InterfaceName> {
+        // Like the IPv6 settings under /proc/sys/net, /proc/net/dev reflects our
+        // network namespace. It needs no sysfs mount. Each data row begins with
+        // an interface name and a colon.
         let text = match std::fs::read_to_string("/proc/net/dev") {
             Ok(text) => text,
             Err(_) => return Vec::new(),
@@ -176,11 +152,9 @@ mod linux {
         names
     }
 
-    /// Map a named directory onto its path. The official image fixes these;
-    /// each is overridable by environment variable so a test (or a differently
-    /// laid-out image) can point the interpreter at real, chownable paths
-    /// without changing what is guarded. The identity handoff itself has no
-    /// such knob.
+    /// Look up a directory in the environment, defaulting to the official image’s
+    /// path. This lets tests use temporary directories with the same fixed user
+    /// and group IDs.
     fn owned_directory_path(dir: OwnedDirectory) -> PathBuf {
         let var = match dir {
             OwnedDirectory::Runtime => "WRIT_GUEST_INIT_RUNTIME_DIR",
@@ -193,8 +167,7 @@ mod linux {
             .unwrap_or_else(|| PathBuf::from(dir.official_image_path()))
     }
 
-    /// Perform one handoff step. Returns a human reason on failure; the caller
-    /// bounds it into the failure record.
+    /// Perform one step or return a diagnostic for the failure record.
     fn perform(step: &HandoffStep) -> Result<(), String> {
         match step {
             HandoffStep::PrepareOwnedDirectory(dir) => prepare_owned_directory(*dir),
@@ -216,8 +189,8 @@ mod linux {
         chown_recursive(&path)
     }
 
-    /// `chown -R LOCKED_UID:LOCKED_GID`, not following symlinks. Depth-first so
-    /// a failure names the offending path.
+    /// Give this tree to the workload. Change ownership of symlinks themselves
+    /// without following them.
     fn chown_recursive(path: &std::path::Path) -> Result<(), String> {
         let metadata =
             std::fs::symlink_metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
@@ -242,31 +215,27 @@ mod linux {
         match std::fs::write(&path, sysctl.locked_value()) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && !sysctl.must_exist() => {
-                // An optional acquisition sysctl this kernel/scope does not
-                // expose: not a failure, per the plan.
+                // Some kernels omit optional settings for individual interfaces.
                 Ok(())
             }
             Err(e) => Err(format!("write {path}={}: {e}", sysctl.locked_value())),
         }
     }
 
-    /// Assert no non-loopback IPv6 address and no live IPv6 route survives.
-    /// This is [`HandoffStep::VerifyNoIpv6`]'s contract: disabling IPv6 empties
-    /// the addresses, but a route (a nexthop-backed one especially) can outlive
-    /// the address it was reached through, so both must be checked before
-    /// readiness.
+    /// Check that IPv6 has no remaining addresses or live routes beyond loopback.
     fn verify_no_ipv6() -> Result<(), String> {
         verify_no_ipv6_addresses()?;
+        // A route can outlive its address, particularly when the route uses a
+        // separate next-hop object.
         verify_no_ipv6_routes()
     }
 
-    /// No non-loopback IPv6 address. Loopback (`::1`, scope host) is tolerated;
-    /// anything else means IPv6 is still live.
+    /// Reject IPv6 addresses outside host scope on interfaces other than `lo`.
     fn verify_no_ipv6_addresses() -> Result<(), String> {
         // /proc/net/if_inet6 columns: address ifindex prefixlen scope flags name.
         let text = match std::fs::read_to_string("/proc/net/if_inet6") {
             Ok(text) => text,
-            // Absent means the IPv6 module is not loaded at all: no addresses.
+            // The kernel can omit this file when the IPv6 module is absent.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(format!("read /proc/net/if_inet6: {e}")),
         };
@@ -277,7 +246,7 @@ mod linux {
             }
             let scope = fields[3];
             let device = fields[5];
-            // Scope 0x10 is host (loopback ::1). Tolerate only that.
+            // Allow host scope (0x10) and the loopback interface.
             if scope.eq_ignore_ascii_case("10") || device == "lo" {
                 continue;
             }
@@ -289,14 +258,7 @@ mod linux {
         Ok(())
     }
 
-    /// No *live* IPv6 route. `/proc/net/ipv6_route` columns are, in order:
-    /// destination (32 hex), destination prefix length (hex), source, source
-    /// prefix length, next hop, metric, refcount, use count, flags (hex), and
-    /// device. A disabled stack still lists the kernel's unreachable/reject
-    /// fallbacks (`RTF_REJECT`, not `RTF_UP` — they drop traffic) and possibly
-    /// the loopback host route to `::1`; those are tolerated. Any route that is
-    /// up, is not a reject, and does not lead to `::1` is a surviving path and
-    /// fails the handoff.
+    /// Reject any active route that can carry IPv6 traffic beyond loopback.
     fn verify_no_ipv6_routes() -> Result<(), String> {
         const RTF_UP: u32 = 0x0001;
         const RTF_REJECT: u32 = 0x0200;
@@ -313,9 +275,14 @@ mod linux {
             if fields.len() < 10 {
                 continue;
             }
+            // /proc/net/ipv6_route lists the destination and prefix length,
+            // source and prefix length, next hop, metric, reference count, use
+            // count, flags and device, in that order.
             let (dest, dest_prefix, flags_hex, device) =
                 (fields[0], fields[1], fields[8], fields[9]);
             let flags = u32::from_str_radix(flags_hex, 16).unwrap_or(0);
+            // Linux can retain fallback routes that drop traffic even after IPv6
+            // is disabled.
             if flags & RTF_UP == 0 || flags & RTF_REJECT != 0 {
                 continue;
             }
@@ -340,8 +307,7 @@ mod linux {
         Ok(())
     }
 
-    /// `/proc/sys/kernel/cap_last_cap`, or a conservative fallback covering all
-    /// capabilities defined at time of writing.
+    /// The kernel’s highest capability number, defaulting to 40 if unavailable.
     fn cap_last_cap() -> u32 {
         std::fs::read_to_string("/proc/sys/kernel/cap_last_cap")
             .ok()
@@ -350,8 +316,8 @@ mod linux {
     }
 
     fn clear_inheritable_and_ambient() -> Result<(), String> {
-        // Ambient first: it is masked by inheritable, so clearing inheritable
-        // after leaves nothing to raise.
+        // Each ambient capability must also be inheritable. Empty both sets so
+        // the workload cannot raise it again.
         let rc = unsafe { libc::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) };
         if rc != 0 {
             return Err(os_err("prctl(PR_CAP_AMBIENT_CLEAR_ALL)"));
@@ -423,8 +389,7 @@ mod linux {
         let text = std::fs::read_to_string("/proc/self/status")
             .map_err(|e| format!("read /proc/self/status: {e}"))?;
         let status = ProcStatus::parse(&text).map_err(|e| format!("parse status: {e}"))?;
-        // SIGUSR1 was blocked in step 1, so the awaiting-release shape — the
-        // exact state the host will read from PID 1 — must hold now.
+        // Check the same status the host expects before sending SIGUSR1.
         LockedAwaitingRelease::verify(&status).map_err(|violations| {
             let mut reasons: Vec<String> = violations.iter().map(|v| v.to_string()).collect();
             reasons.sort();
@@ -433,11 +398,7 @@ mod linux {
         Ok(())
     }
 
-    /// Block `SIGUSR1` so the release wait can be armed for the whole handoff.
-    /// The previous mask is deliberately not saved: the workload must run with
-    /// `SIGUSR1` *unblocked* whatever the launcher's mask was, so release
-    /// unblocks it explicitly (see [`wait_for_release`]) rather than restoring
-    /// an inherited mask that might have had it blocked.
+    /// Block `SIGUSR1` until [`wait_for_release`] consumes it.
     fn arm_sigusr1() -> Result<(), String> {
         unsafe {
             let mut set: libc::sigset_t = std::mem::zeroed();
@@ -454,29 +415,15 @@ mod linux {
         Ok(())
     }
 
-    /// Wait for `SIGUSR1` via a `signalfd`, then unblock it so the workload
-    /// does not inherit a blocked signal — regardless of whether the launcher
-    /// started PID 1 with it already blocked (`SIG_UNBLOCK` a single-signal
-    /// set, not a restore of the inherited mask, which could leave it blocked
-    /// and fail [`LockedReleased`](writ_guest_init::proc_status::LockedReleased)).
-    ///
-    /// `signalfd`, not `sigwait`/`rt_sigtimedwait`: the latter temporarily
-    /// clears the waited signal from the thread's *visible* blocked mask for
-    /// the duration of the wait, so `/proc/self/status` reads `SigBlk` without
-    /// `SIGUSR1` while parked. The host reads exactly that field from PID 1
-    /// after `security-ready` and requires `SIGUSR1` blocked
-    /// ([`LockedAwaitingRelease`]); a `sigwait`-parked initializer would be
-    /// rejected as `Usr1NotBlocked`. `signalfd` leaves the signal blocked in
-    /// the mask — visibly so — and dequeues it through the descriptor, which is
-    /// the contract the host relies on. (Verified on Linux 6.18: `SigBlk` reads
-    /// `0x200` throughout a `signalfd` wait, `0x0` throughout a `sigwait`.)
+    /// Wait for the host’s `SIGUSR1` and unblock it before the workload starts.
     fn wait_for_release() -> Result<(), String> {
         unsafe {
             let mut set: libc::sigset_t = std::mem::zeroed();
             libc::sigemptyset(&mut set);
             libc::sigaddset(&mut set, libc::SIGUSR1);
-            // SIGUSR1 is already blocked (armed at startup); signalfd consumes
-            // it from the pending set without unblocking it.
+            // The host checks SigBlk while PID 1 waits. On Linux 6.18, sigwait
+            // temporarily hides SIGUSR1 from that mask (0x0). Reading signalfd
+            // leaves it visibly blocked (0x200) until we explicitly unblock it.
             let fd = libc::signalfd(-1, &set, libc::SFD_CLOEXEC);
             if fd < 0 {
                 return Err(os_err("signalfd(SIGUSR1)"));
@@ -495,11 +442,11 @@ mod linux {
                     libc::close(fd);
                     return Err(format!("read(signalfd for SIGUSR1): {err}"));
                 }
-                // A short read cannot deliver a whole siginfo; keep waiting.
+                // Keep waiting until we have a complete siginfo.
             }
             libc::close(fd);
-            // Unblock SIGUSR1 for the workload, whatever the launcher's mask
-            // was. LockedReleased requires it clear.
+            // The launcher may already have blocked SIGUSR1, so restoring the
+            // inherited mask could leave it blocked in the workload.
             if libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut()) != 0 {
                 return Err(os_err("pthread_sigmask(SIG_UNBLOCK, SIGUSR1)"));
             }

@@ -1,8 +1,11 @@
-//! Key=value writers for `bailiff plan` subcommands.
+//! Write the output of `bailiff plan list`, `show` and `dossier`. The caller
+//! supplies the plan data and any verification results.
 //!
-//! Moved out of `writ::cli::output` together with the bailiff plan
-//! types: only the `bailiff` binary renders these, so they live with
-//! the rest of the bailiff product.
+//! Scalar values occupy one `key=value` line each. An unquoted `<none>` means
+//! the value is absent. A literal `<none>` appears as `"<none>"`. Text
+//! containing a backslash, double quote, newline or carriage return is
+//! double-quoted, with those characters escaped as `\\`, `\"`, `\n` and `\r`.
+//! The dossier also contains raw bytes.
 
 use std::io::Write;
 
@@ -13,33 +16,13 @@ use crate::bailiff_plan_view::{
 };
 use writ::protocol::SignedRunMetadata;
 
-/// Render the `bailiff plan list` output. Empty slice emits a single
-/// `no plans` line so an operator sees an explicit signal rather than
-/// silent zero-byte output. Non-empty slices render each plan as a
-/// key=value block separated by blank lines. Per-plan keys:
+/// Write a summary for each plan, with a blank line between plans. An empty
+/// list produces the single line `no plans`.
 ///
-/// - `plan_id` — UUID.
-/// - `state` — derived [`crate::bailiff_plan_state::PlanState`].
-/// - `purpose` / `submitted_at` — submission projection (or `<none>`
-///   when no submission has been recorded, the
-///   [`crate::bailiff_plan_state::PlanState::Corrupt`] case).
-/// - `decision_outcome` / `decision_decider` / `decided_at` — decision
-///   projection (or `<none>` when no decision has been recorded).
-/// - `reviewed_at` / `implemented_at` — timestamps from the matching
-///   notes (or `<none>` when absent).
-///
-/// `<none>` is emitted unconditionally for absent fields rather than
-/// silently elided so operators can distinguish "key missing because
-/// no value" from "key missing because the formatter regressed."
-///
-/// `purpose` and `decision_decider` are free-form text — `--purpose`
-/// accepts arbitrary strings, and `Decider::try_new` rejects only
-/// embedded NUL. Both are routed through an inline-escape helper
-/// that emits a bare token when the value is safe and a double-
-/// quoted, backslash-escaped token when it contains newlines,
-/// carriage returns, backslashes, double quotes, or matches the
-/// literal `<none>` sentinel. This keeps each plan block parseable
-/// as one line per key even when persisted metadata is adversarial.
+/// Each block gives the plan ID, state, submission purpose, decision and the
+/// time of each stage in milliseconds since the Unix epoch. For plans with
+/// several implementation attempts, `implemented_at` is the time the first
+/// one finished.
 pub fn write_bailiff_plan_list(
     out: &mut dyn Write,
     plans: &[BailiffPlanSummary],
@@ -90,34 +73,19 @@ pub fn write_bailiff_plan_list(
     Ok(())
 }
 
-/// Render the `bailiff plan dossier` output: the approved plan body
-/// once, then one block per implementer attempt carrying that run's
-/// verbatim stdout.
+/// Write the plan body once, followed by the output of each implementation
+/// attempt. Pass the result of
+/// [`read_dossier`](crate::bailiff_plan_read::read_dossier). If verification
+/// failed for a section, this writes the error and omits that section’s raw
+/// bytes.
 ///
-/// # Why this format carries raw bytes
+/// Read `plan_body_bytes=<n>` and `stdout_bytes=<n>` as byte counts. For
+/// example, after the line `stdout_bytes=12`, read exactly 12 bytes and then
+/// one newline. The 12 bytes can include newlines, apparent headers or
+/// invalid UTF-8.
 ///
-/// Every other writer here promises one line per key and escapes
-/// free-form text onto one line. Agent stdout is arbitrary multi-line
-/// bytes, possibly not UTF-8, and a dossier exists to be *read* —
-/// escaping a hundred lines of implementer output onto one is a
-/// document nobody can use. Emitting it raw would break the
-/// one-line-per-key contract every consumer of this module relies on.
-///
-/// So the bytes travel **length-prefixed**: a `stdout_bytes=<n>` line,
-/// then exactly `n` bytes verbatim, then a newline. A parser reads the
-/// count and takes that many bytes without interpreting them; a human
-/// reads the output as the agent wrote it. A length prefix rather than
-/// a delimiter specifically because the payload is *agent-controlled*:
-/// an implementer can emit a convincing delimiter on purpose, and no
-/// escaping scheme survives that as cleanly as a byte count.
-///
-/// This is the first place bailiff's output format carries
-/// agent-controlled bytes, so the choice is written down rather than
-/// defaulted into.
-///
-/// An attempt whose envelope did not verify emits `verification=` with
-/// the reason and **no `stdout_bytes` block at all**. Unverified agent
-/// output is never rendered beside verified output.
+/// Write to a file or a parser. The output may contain terminal control
+/// sequences that rewrite earlier lines, even when the signature verifies.
 pub fn write_bailiff_plan_dossier(
     out: &mut dyn Write,
     dossier: &PlanDossier,
@@ -134,9 +102,8 @@ pub fn write_bailiff_plan_dossier(
         }
         Some(Ok(body)) => {
             writeln!(out, "verification=verified")?;
-            // Truncation is rendered, never elided. A captured prefix
-            // shown as the whole approved plan is the one way this
-            // section can mislead while every signature checks out.
+            // A signed prefix of a plan can look complete. Show where writ
+            // stopped capturing it.
             match body.stdout_truncated_at {
                 Some(at) => writeln!(out, "plan_body_truncated_at={at}")?,
                 None => writeln!(out, "plan_body_truncated_at=<none>")?,
@@ -179,30 +146,16 @@ pub fn write_bailiff_plan_dossier(
     Ok(())
 }
 
-/// Emit `key=<len>` then exactly `len` bytes verbatim, then a newline.
-///
-/// The trailing newline is *not* counted, so a parser that reads `len`
-/// bytes and then expects `\n` is correct, and a human sees the next
-/// key on its own line even when the payload does not end in one.
+/// Write the byte count, payload and a final newline. Only the payload counts
+/// towards the length.
 fn write_length_prefixed(out: &mut dyn Write, key: &str, bytes: &[u8]) -> std::io::Result<()> {
     writeln!(out, "{key}={}", bytes.len())?;
     out.write_all(bytes)?;
     writeln!(out)
 }
 
-/// Inline writer for free-form text values that share a line with their
-/// `key=` prefix. Writes a single line terminated by `\n`.
-///
-/// Bare form: emit the raw value verbatim when it is a single line free
-/// of backslashes, double quotes, and not equal to the `<none>`
-/// sentinel. This keeps validated/well-behaved values readable.
-///
-/// Quoted form: when the value would otherwise break the one-line-per-
-/// key invariant or collide with `<none>`, wrap in double quotes and
-/// backslash-escape `\`, `"`, `\n`, `\r`. The leading `"` is the
-/// unambiguous marker that the value is escaped; consumers can detect
-/// the quoted form by inspecting the first byte after `=` and reverse
-/// the escapes if they need the original string.
+/// Finish a `key=` line. Quote values that could start a new line, look like
+/// an absent value or be mistaken for escaped text.
 fn write_inline_value(out: &mut dyn Write, value: &str) -> std::io::Result<()> {
     let needs_quoting = value == "<none>"
         || value
@@ -224,50 +177,15 @@ fn write_inline_value(out: &mut dyn Write, value: &str) -> std::io::Result<()> {
     writeln!(out, "\"")
 }
 
-/// Render the `bailiff plan show` output. Emits a top-level
-/// `plan_id=<uuid>` line followed by four section blocks
-/// (`-- plan --`, `-- decision --`, `-- review --`, `-- implement --`),
-/// each separated from the previous by a blank line. Every section is
-/// emitted unconditionally — an absent signed section surfaces as
-/// `verification=<none>`, an absent decision surfaces as
-/// `outcome=<none>`.
+/// Write the plan ID and sections for the submission, decision, review and
+/// each implementation attempt, in that order. A missing note produces
+/// `verification=<none>`, or `outcome=<none>` for a missing decision.
 ///
-/// For each signed section the `verification` key carries one of:
-///
-/// - `verified` — envelope present at the writ output OID, decoded,
-///   end-to-end verified, and the note's persisted `signed_metadata`
-///   / `signature` match the envelope's. The metadata fields
-///   (`run_id`, `session_id`, …) are projected from the envelope
-///   (which agrees with the note in this state).
-/// - `note_envelope_mismatch` — envelope verifies on its own but the
-///   note's persisted metadata diverges from the envelope's. Both
-///   sides render: the envelope's values as the unprefixed keys
-///   (the cryptographic truth) and the note's values with a `note_`
-///   prefix, so an operator can diff the two without re-reading
-///   either source. The divergence itself is the trust violation;
-///   the renderer's job is to surface it, not to choose which side
-///   is "right."
-/// - `writ_envelope_missing` — bailiff's local copy of writ's notes
-///   ref has no annotation at the note's `writ_output_oid`. The
-///   note's metadata is rendered (operator can compare against
-///   writ's authoritative copy after a fetch). Recoverable by
-///   re-running the relevant `submit*` verb to pull the envelope
-///   across.
-/// - `envelope_malformed` — an envelope body exists at the OID but
-///   does not decode as `SignedRunEnvelope`. The note's metadata
-///   is rendered plus a quoted `envelope_error=` line carrying the
-///   underlying decode message.
-/// - `signature_failure` — envelope decoded but the verifier
-///   rejected it. The note's metadata is rendered plus a quoted
-///   `verify_error=` line naming the specific check that failed.
-///
-/// `purpose` and the wrapped error strings are routed through the
-/// same `write_inline_value` helper that [`write_bailiff_plan_list`]
-/// uses — newlines, backslashes, embedded quotes, and the literal
-/// `<none>` sentinel are double-quoted and escaped so the
-/// one-line-per-key invariant survives even adversarial agent
-/// output (the verify error chain may quote bytes from writ's
-/// signed metadata).
+/// Check `verification` before relying on a section’s metadata. If writ’s
+/// signed result disagrees with the note, the unprefixed metadata comes from
+/// writ and the `note_` fields come from bailiff. If writ’s record is
+/// missing, malformed or fails verification, the metadata comes from the note
+/// alone.
 pub fn write_bailiff_plan_show(out: &mut dyn Write, view: &PlanFullView) -> std::io::Result<()> {
     writeln!(out, "plan_id={}", view.plan_id)?;
     writeln!(out)?;
@@ -279,10 +197,7 @@ pub fn write_bailiff_plan_show(out: &mut dyn Write, view: &PlanFullView) -> std:
     writeln!(out)?;
     writeln!(out, "-- review --")?;
     write_signed_section(out, view.review.as_ref())?;
-    // One section per implementer attempt. A plan may carry several,
-    // since `implement` is repeatable; a plan with none still prints a
-    // single `verification=<none>` section, so the shape an operator
-    // (or a script) sees for the common case is unchanged.
+    // Keep a section for implementation even if the plan has no attempts yet.
     if view.implement.is_empty() {
         writeln!(out)?;
         writeln!(out, "-- implement --")?;
@@ -296,11 +211,7 @@ pub fn write_bailiff_plan_show(out: &mut dyn Write, view: &PlanFullView) -> std:
     Ok(())
 }
 
-/// Render one signed section's body — the lines that follow the
-/// `-- plan --` / `-- review --` / `-- implement --` header in
-/// [`write_bailiff_plan_show`]. `None` surfaces as
-/// `verification=<none>`; the five [`VerifiedSection`] variants each
-/// pick the metadata projection appropriate to their trust state.
+/// Write the verification result and metadata for one agent run.
 fn write_signed_section<T: SignedBailiffNote>(
     out: &mut dyn Write,
     section: Option<&VerifiedSection<T>>,
@@ -319,16 +230,9 @@ fn write_signed_section<T: SignedBailiffNote>(
             write_signed_note_common(out, note)?;
             write_envelope_metadata(out, &envelope.metadata, "")?;
             write_envelope_metadata(out, note.signed_metadata(), "note_")?;
-            // Without these two digest lines, a signature-only
-            // divergence (metadata byte-equal, signature differs) is
-            // invisible — the two metadata projections render
-            // identically and the operator sees
-            // `verification=note_envelope_mismatch` with no
-            // differing field. Dumping the full PEM-armoured
-            // signature here would flood the page; a SHA-256 of the
-            // signature string is enough to confirm "differ vs
-            // identical" at a glance, and the operator can `git
-            // notes show` the relevant ref if they need the body.
+            // Two copies can have identical metadata but different
+            // signatures. Show the digests so that difference is visible
+            // without printing both signatures in full.
             writeln!(
                 out,
                 "signature_sha256={}",
@@ -363,10 +267,7 @@ fn write_signed_section<T: SignedBailiffNote>(
     Ok(())
 }
 
-/// Render the note-side scalar lines (`purpose`, `writ_output_oid`).
-/// Shared across every [`VerifiedSection`] variant: those fields are
-/// bailiff-owned and present in every signed-note state, regardless of
-/// what happened to the writ-side envelope.
+/// Write the purpose and object ID recorded by bailiff.
 fn write_signed_note_common<T: SignedBailiffNote>(
     out: &mut dyn Write,
     note: &T,
@@ -377,20 +278,8 @@ fn write_signed_note_common<T: SignedBailiffNote>(
     Ok(())
 }
 
-/// Render the eight [`SignedRunMetadata`] scalar lines under the
-/// supplied `prefix`. Used three ways: unprefixed for the cryptographic
-/// truth (envelope-side in `Verified` / `NoteEnvelopeMismatch`, or
-/// note-side in the failure variants where there is no trusted
-/// envelope); prefixed `note_` only in `NoteEnvelopeMismatch`, where
-/// the note's stored copy diverged from the envelope and the operator
-/// needs to see both.
-///
-/// `capabilities` is emitted as one `{prefix}capability=` line per
-/// entry: the wire shape is a list, and a single key with a
-/// comma-joined value would collide with `RepoRef`'s `owner/name`
-/// separator if a future capability ever embedded a list-of-repos.
-/// One line per element also keeps each value short enough that no
-/// quoting is required.
+/// Write one run’s metadata, prefixing each key so a reader can compare two
+/// copies in the same section.
 fn write_envelope_metadata(
     out: &mut dyn Write,
     metadata: &SignedRunMetadata,
@@ -421,23 +310,14 @@ fn write_envelope_metadata(
     )?;
     for capability in &metadata.capabilities {
         write!(out, "{prefix}capability=")?;
-        // Route the inline projection through `write_inline_value`:
-        // `RepoRef::from_str` only rejects empty parts and embedded
-        // '/', so a tampered envelope can still carry a `RepoRef`
-        // whose owner or name contains a newline / CR. Without
-        // quoting, that byte would break the one-key-per-line
-        // invariant `bailiff plan show` promises and could forge
-        // additional lines under any later key.
-        // `write_inline_value` emits its own terminating newline.
+        // A repository name from a stored note can contain a newline. Quote
+        // it to prevent it from starting another field.
         write_inline_value(out, &capability_inline(capability))?;
     }
     Ok(())
 }
 
-/// One-line projection of a [`CapabilitySet`] variant for the show
-/// formatter. Inline form: `<kind>:<owner>/<name>`. Each variant has
-/// exactly one repo field today, so the projection is total; a future
-/// list-of-repos variant would shift to multi-line.
+/// Format a permission as `<kind>:<owner>/<name>`.
 fn capability_inline(capability: &writ::core::CapabilitySet) -> String {
     use writ::core::CapabilitySet;
     match capability {
@@ -446,11 +326,8 @@ fn capability_inline(capability: &writ::core::CapabilitySet) -> String {
     }
 }
 
-/// Render the decision-section body. `outcome=<none>` when absent,
-/// three key=value lines otherwise. `decider` is free-form (today
-/// `cli:<USER>` / `agent:<run_id>`) so it is routed through
-/// [`write_inline_value`] for injection-safety, parallel with the
-/// list verb's handling.
+/// Write the decision, who made it and when, or `outcome=<none>` if no
+/// decision was recorded.
 fn write_decision_section(
     out: &mut dyn Write,
     decision: Option<&DecisionNote>,
@@ -467,10 +344,8 @@ fn write_decision_section(
 
 #[cfg(test)]
 mod dossier_format_tests {
-    //! The dossier is the one place this module emits bytes it did not
-    //! choose. These tests make the "parseable *and* verbatim" claim
-    //! checkable rather than asserted in a docstring, and pin the one
-    //! thing the renderer must never do.
+    // Agents control their own output. Check that readers can recover its
+    // exact bytes and that failed attempts contribute no raw output.
 
     use super::*;
     use crate::bailiff_plan_note::{ImplementAttempt, PlanId};
@@ -481,10 +356,7 @@ mod dossier_format_tests {
     use writ::agent_run::AgentRunId;
     use writ::core::{SessionId, Sha256Hex, SshKeyFingerprint, UnixMillis};
 
-    /// Parse `key=<n>\n<n bytes>\n` back out the way a consumer would.
-    /// A deliberate re-implementation of the reader half: if the
-    /// writer and this disagree, the format is not parseable, which is
-    /// exactly what these tests are for.
+    // Read as a consumer would, independently of the writer.
     fn parse_length_prefixed<'a>(rendered: &'a [u8], key: &str) -> Option<&'a [u8]> {
         let needle = format!("\n{key}=");
         let at = rendered
@@ -527,14 +399,8 @@ mod dossier_format_tests {
         out
     }
 
-    /// **An attempt that failed verification emits no bytes at all.**
-    ///
-    /// The renderer half of the security property; the reader half is
-    /// `an_unverifiable_attempt_contributes_no_bytes`. Both are needed:
-    /// a reader that correctly withholds bytes and a renderer that
-    /// prints them anyway would leave the promise broken, and a
-    /// mutation that made the renderer emit a `stdout_bytes` block on
-    /// the failure arm passed every other test in this crate.
+    // A verification failure should be visible without revealing any of that
+    // attempt’s stdout.
     #[test]
     fn a_failed_attempt_emits_no_stdout_block() {
         let dossier = PlanDossier {
@@ -559,8 +425,6 @@ mod dossier_format_tests {
         );
     }
 
-    /// A verified attempt's bytes come back byte-for-byte, and the
-    /// count names them.
     #[test]
     fn a_verified_attempt_emits_its_bytes_verbatim() {
         let dossier = PlanDossier {
@@ -591,15 +455,8 @@ mod dossier_format_tests {
     }
 
     proptest! {
-        /// For **any** payload — newlines, NULs, non-UTF-8, embedded
-        /// `stdout_bytes=` lookalikes — the declared length matches
-        /// what follows, and reading that many bytes recovers the
-        /// payload exactly.
-        ///
-        /// The adversarial cases are the point: stdout is
-        /// agent-controlled, so an implementer can emit a convincing
-        /// `\nstdout_bytes=5\n` on purpose. A length-prefixed reader is
-        /// immune; a delimiter-scanning one would not be.
+        // Even arbitrary binary output can contain lines that look like
+        // headers. Only the byte count tells us where the block ends.
         #[test]
         fn a_length_prefixed_payload_round_trips(
             payload in prop::collection::vec(any::<u8>(), 0..512),
@@ -614,10 +471,8 @@ mod dossier_format_tests {
             prop_assert_eq!(recovered, payload.as_slice());
         }
 
-        /// The byte after the payload is always a newline, and the
-        /// block's total size is exactly prefix + payload + 1 — so a
-        /// consumer that reads `n` bytes and then expects a line break
-        /// is correct even when the payload does not end in one.
+        // A payload might end in a newline of its own. There must be one more
+        // after it.
         #[test]
         fn a_payload_is_always_followed_by_a_newline(
             payload in prop::collection::vec(any::<u8>(), 0..256),
@@ -638,9 +493,6 @@ mod tests {
     use super::*;
     use writ::core::UnixMillis;
 
-    /// `bailiff plan list` with no plans prints a single `no plans`
-    /// line so an operator sees an explicit zero-result signal rather
-    /// than silent zero-byte output. Pins the empty-case contract.
     #[test]
     fn bailiff_plan_list_empty_prints_no_plans_marker() {
         let mut out = Vec::new();
@@ -648,9 +500,6 @@ mod tests {
         assert_eq!(String::from_utf8(out).unwrap(), "no plans\n");
     }
 
-    /// A plan in the `Implemented` state — every field set — renders
-    /// all keys with concrete values and no `<none>` markers. Pins the
-    /// full-fidelity rendering shape.
     #[test]
     fn bailiff_plan_list_renders_full_fidelity_implemented_row() {
         use crate::bailiff_decision::{Decider, Decision};
@@ -691,10 +540,6 @@ mod tests {
         );
     }
 
-    /// A submission-only plan renders the submission block but `<none>`
-    /// for every later-stage field. Pins the absence-signaling shape
-    /// — silent omission would let a formatter regression hide missing
-    /// keys from operators.
     #[test]
     fn bailiff_plan_list_renders_none_markers_for_unset_fields() {
         use crate::bailiff_plan_note::PlanId;
@@ -730,10 +575,6 @@ mod tests {
         );
     }
 
-    /// Multiple plans render as key=value blocks separated by a single
-    /// blank line. Pins the separator contract — a regression that
-    /// switched to no separator or to a multi-blank-line gap would
-    /// break scripts that split on `\n\n` to enumerate plans.
     #[test]
     fn bailiff_plan_list_separates_multiple_plans_with_blank_line() {
         use crate::bailiff_plan_note::PlanId;
@@ -774,15 +615,8 @@ mod tests {
         assert!(rendered.contains("\nplan_id=22222222-"));
     }
 
-    /// `purpose` accepts arbitrary `--purpose` input, and `Decider`
-    /// rejects only embedded NUL — neither restricts newlines or the
-    /// literal `<none>` sentinel. Without escaping, a purpose
-    /// containing `\npurpose=injected\nplan_id=fake-id` would forge a
-    /// new key=value block and split one plan row into two, and a
-    /// decider literally equal to `<none>` would be indistinguishable
-    /// from absence. Pins the quoted-form output so a regression that
-    /// reverted to bare `key=value` for free-form text would surface
-    /// here.
+    // Even if someone edits the stored purpose to include a newline, we must
+    // still emit just one line per key.
     #[test]
     fn bailiff_plan_list_quotes_purpose_and_decider_with_injection_characters() {
         use crate::bailiff_decision::{Decider, Decision};
@@ -830,9 +664,6 @@ mod tests {
         assert_eq!(plan_id_line_count, 1, "got: {rendered}");
     }
 
-    /// A purpose containing characters that need quoting — backslash,
-    /// double quote, carriage return — round-trips through the escape
-    /// table. Pins each escape so the quoted form is reversible.
     #[test]
     fn bailiff_plan_list_escapes_backslash_quote_and_carriage_return() {
         use crate::bailiff_plan_note::PlanId;
@@ -858,11 +689,7 @@ mod tests {
         );
     }
 
-    /// The `Corrupt` state — submission missing but other notes
-    /// present — renders `state=corrupt` and `purpose=<none>`. Pins
-    /// the operator-visible anomaly signal so a regression that
-    /// silently dropped corrupt rows or rendered an empty state would
-    /// surface here.
+    // A missing submission mustn’t hide the other notes.
     #[test]
     fn bailiff_plan_list_renders_corrupt_state_when_submission_missing() {
         use crate::bailiff_decision::{Decider, Decision};
@@ -999,11 +826,6 @@ mod tests {
             String::from_utf8(out).unwrap()
         }
 
-        /// An empty view (no notes attached under the plan ref — the
-        /// "lookup hit nothing" case) still renders the canonical
-        /// four-section frame, every section showing `<none>`. Pins
-        /// the always-emit-headers contract so a regression that
-        /// silently skipped absent sections surfaces here.
         #[test]
         fn show_renders_all_four_section_headers_with_none_when_empty() {
             let rendered = render(&empty_view());
@@ -1027,12 +849,6 @@ mod tests {
             );
         }
 
-        /// A `Verified` plan section renders the unified metadata
-        /// projection: note-side scalars (`purpose`, `writ_output_oid`)
-        /// plus envelope-side metadata. No `note_` prefixes appear
-        /// because note and envelope agree in this variant. Pins the
-        /// concrete shape so an operator scripting against the output
-        /// has a stable contract.
         #[test]
         fn show_renders_verified_plan_section_with_full_metadata_projection() {
             let view = PlanFullView {
@@ -1067,12 +883,8 @@ mod tests {
             );
         }
 
-        /// A `NoteEnvelopeMismatch` plan section renders both the
-        /// envelope's metadata (unprefixed; the cryptographic truth)
-        /// and the note's metadata (prefixed `note_`). Pins the
-        /// dual-projection that lets operators diff the two without
-        /// re-reading either source — the divergence is the trust
-        /// violation.
+        // Show the signed metadata and the conflicting local copy together so
+        // the operator can spot the difference.
         #[test]
         fn show_renders_note_envelope_mismatch_with_both_projections() {
             // Make the note's metadata visibly divergent from the
@@ -1117,12 +929,8 @@ mod tests {
             );
         }
 
-        /// When only the signature differs (metadata byte-equal), the
-        /// `signature_sha256` / `note_signature_sha256` lines must hash the two
-        /// signatures separately so the operator sees the
-        /// divergence at a glance — full PEM-armoured signatures
-        /// would flood the page, but a digest pin is enough to
-        /// confirm "the two differ."
+        // When just the signatures differ, their digests must explain the
+        // mismatch.
         #[test]
         fn show_signature_only_mismatch_renders_distinct_signature_digests() {
             // Note and envelope share metadata but carry distinct
@@ -1165,10 +973,6 @@ mod tests {
             );
         }
 
-        /// `WritEnvelopeMissing` projects the note's metadata as the
-        /// best available view (envelope is absent). The verification
-        /// line names the variant so an operator can re-run the
-        /// relevant `submit*` verb to recover.
         #[test]
         fn show_renders_writ_envelope_missing_with_note_metadata() {
             let view = PlanFullView {
@@ -1191,11 +995,6 @@ mod tests {
             assert!(!rendered.contains("note_run_id="), "{rendered}");
         }
 
-        /// `EnvelopeMalformed` projects the note's metadata plus a
-        /// quoted `envelope_error=` line carrying the decode failure
-        /// message. The error string is routed through
-        /// [`write_inline_value`] so a serde error containing a
-        /// newline cannot inject a fake key=value line downstream.
         #[test]
         fn show_renders_envelope_malformed_with_quoted_decode_error() {
             // Synthesise a `serde_json::Error` whose `Display` form
@@ -1241,10 +1040,6 @@ mod tests {
             );
         }
 
-        /// `SignatureFailure` projects the note's metadata plus a
-        /// quoted `verify_error=` line naming the specific check that
-        /// failed. Pin the error projection here so a regression that
-        /// dropped the failure detail surfaces.
         #[test]
         fn show_renders_signature_failure_with_verify_error_line() {
             let view = PlanFullView {
@@ -1269,9 +1064,6 @@ mod tests {
             );
         }
 
-        /// A populated decision section renders three key=value lines.
-        /// Pins the shape; an absent decision (covered above) renders
-        /// `outcome=<none>`.
         #[test]
         fn show_renders_decision_block_with_outcome_decider_and_decided_at() {
             let view = PlanFullView {
@@ -1296,11 +1088,6 @@ mod tests {
             assert!(rendered.contains(block), "got: {rendered}");
         }
 
-        /// An adversarial purpose carrying a newline survives the
-        /// inline-quote pass — it cannot inject a fake `verification=`
-        /// or `outcome=` line downstream. Pins the injection-safety
-        /// contract for free-form text fields, parallel with the list
-        /// verb's `bailiff_plan_list_quotes_purpose_and_decider_with_injection_characters`.
         #[test]
         fn show_quotes_purpose_with_embedded_newline() {
             let mut hostile_note = sample_plan_note();
@@ -1332,9 +1119,6 @@ mod tests {
             assert_eq!(count, 3, "got: {rendered}");
         }
 
-        /// An adversarial decider equal to the literal `<none>`
-        /// sentinel renders in quoted form so it is distinguishable
-        /// from absence. Parallel with the list verb's pin.
         #[test]
         fn show_quotes_decider_when_equal_to_none_sentinel() {
             let view = PlanFullView {
@@ -1356,9 +1140,6 @@ mod tests {
             );
         }
 
-        /// Section ordering is `plan` → `decision` → `review` →
-        /// `implement`. A regression to a different order would break
-        /// scripts that parse positionally; pin the contract.
         #[test]
         fn show_emits_sections_in_canonical_order() {
             let view = PlanFullView {
@@ -1392,10 +1173,6 @@ mod tests {
             assert!(review_at < implement_at);
         }
 
-        /// Multiple capabilities render as one `capability=` line per
-        /// entry, in input order. Pins the per-entry shape so a
-        /// future capability variant carrying a list-of-repos doesn't
-        /// regress the per-line invariant.
         #[test]
         fn show_renders_one_capability_line_per_entry_in_input_order() {
             let mut metadata = sample_metadata();
@@ -1441,13 +1218,8 @@ mod tests {
             );
         }
 
-        /// A capability whose `RepoRef` carries a newline (which
-        /// `RepoRef::from_str` does not reject; a tampered envelope
-        /// can still deserialize one) must be quoted, not emitted
-        /// raw. The unquoted form would break the one-key-per-line
-        /// invariant and could forge additional lines under any
-        /// later key. Pins that `capability=` routes through
-        /// `write_inline_value`.
+        // An edited repository name could otherwise insert an extra key in
+        // the output.
         #[test]
         fn show_quotes_capability_with_embedded_newline() {
             let mut metadata = sample_metadata();

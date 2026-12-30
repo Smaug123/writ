@@ -1,34 +1,14 @@
-//! Pure orchestrator for promoting an approved staged push.
+//! Prepare an approved push and publish it on GitHub.
 //!
-//! The `approve_staged_push` handler in `server::staged_push` is responsible
-//! for the audit/mint ceremony around an `ApproveStagedPush` RPC: validate
-//! the operator, look up the staged entry,
-//! mint a credential under the grant-log discipline, write the resolution
-//! row, and delete the staging directory. This module does the part in
-//! between — given an already-minted GitHub installation token and the
-//! payload from the staged entry, it stands up an isolated bare staging
-//! repo, fetches the prerequisite commit, ingests the bundle, plans the
-//! per-commit walk, and runs [`prepare_fast_forward_plan`] against the
-//! GitHub Git Data API.
+//! The caller checks the operator’s authority, reads the staged bundle and
+//! supplies a GitHub installation token. [`prepare_approve`] can upload objects
+//! but cannot move the branch. If it fails, the caller can record a failed
+//! attempt without wondering whether the branch moved.
 //!
-//! It is deliberately in two halves, split at the only step that can
-//! move a branch on GitHub. [`prepare_approve`] does everything up to
-//! the `PATCH` and hands back a [`PreparedApprove`];
-//! [`PreparedApprove::commit`] re-verifies the lease one final time
-//! and issues the `PATCH`, and demands an [`UncertainAttempt`] to do
-//! it. The handler mints that witness from the audit log in between,
-//! so the durable "a PATCH may exist" record brackets the PATCH as
-//! tightly as it can — a crash during the fetch, plan or upload leaves
-//! an attempt that boot reconcile resolves on its own instead of one
-//! an operator has to reconcile by hand, and the time spent minting
-//! the witness sits outside the publish race because the lease is
-//! rechecked after it.
-//!
-//! All side effects happen against the `work_root` carried by the caller's
-//! [`PromoteRuntimeConfig`] plus the GitHub API base; nothing here touches
-//! the audit log, the secret store, or the staging store. Failures bubble
-//! up as [`RunApproveError`] so the handler can decide how to record them
-//! in the audit log.
+//! Before calling [`PreparedApprove::commit`], record the attempt as `Uncertain`
+//! in the audit log. This gives crash recovery a way to recognise an update that
+//! may have reached GitHub. The caller records the final result and handles the
+//! staged files.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -59,45 +39,29 @@ use crate::vm_git_bundle::GitSecretValue;
 /// nothing needs to configure it.
 const STAGING_REPO_MAX_OBJECT_BYTES: u64 = 256 << 20;
 
-/// Outcome of a successful approve walk.
-///
-/// Mirrors [`ExecuteOutcome`] but collapses the `Noop`/`Advanced` split:
-/// the operator-facing "new app tip" is the same SHA either way — the
-/// bundle's already-on-GitHub tip for the noop case, the walker's
-/// freshly-uploaded tip for the advanced case. The handler records the
-/// audit resolution against this single SHA without re-disambiguating.
+/// The branch tip confirmed by GitHub after approval, including a push that
+/// needed no update.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RunApproveOutcome {
     new_app_tip: GitObjectId,
 }
 
 impl RunApproveOutcome {
+    /// The branch tip GitHub confirmed at approval time.
     pub fn new_app_tip(&self) -> &GitObjectId {
         &self.new_app_tip
     }
 }
 
-/// Errors surfaced from [`prepare_approve`].
-///
-/// Each variant maps onto a specific stage of the orchestrator so the
-/// handler in B1e.2c can record a structured failure reason in the
-/// audit log without re-parsing the wrapped error string.
-///
-/// Every one of them is provably pre-PATCH: the branch on GitHub is
-/// untouched, so the attempt is retryable. The failure that is *not*
-/// retryable has its own type, [`CommitError::UpdateRef`], and can
-/// only come out of [`PreparedApprove::commit`].
+/// Which step of [`prepare_approve`] failed. No branch update was attempted.
 #[derive(Debug, thiserror::Error)]
 pub enum RunApproveError {
     #[error("staging repo preparation failed: {0}")]
     Prepare(#[from] PrepareStagingError),
     #[error("`git cat-file -t` against the staged bundle tip failed: {0}")]
     ResolveBundleTip(String),
-    /// The bundle's advertised tip is in the staging repo but is not a
-    /// `commit` — typically an annotated tag, tree, or blob. A hostile
-    /// VM that stages a tag-SHA tip would have its tag peeled by
-    /// `rev-list` and the wrong commit would be replayed; this gate
-    /// (a post-unbundle `cat-file -t == commit` invariant) prevents that.
+    /// The advertised object must itself be a commit. A tag pointing to a commit
+    /// is insufficient.
     #[error("bundle tip {sha} is not a commit object (actual type: {actual_type})")]
     BundleTipNotACommit {
         sha: GitObjectId,
@@ -111,13 +75,8 @@ pub enum RunApproveError {
     Execute(#[from] ExecuteError),
 }
 
-/// Errors that can fall out of [`prepare_staging_repo`].
-///
-/// Each `Git*` variant pins down which of the three subprocess steps
-/// failed (init, fetch, unbundle); the prepare layer's job is purely
-/// to assemble a staging repo whose state the planner can read, so
-/// these are reported separately even though they share a single
-/// [`CleanGitError`] cause type.
+/// Why the temporary repository could not be built. The Git errors distinguish
+/// initialisation, fetching the expected commit and unpacking the bundle.
 #[derive(Debug, thiserror::Error)]
 pub enum PrepareStagingError {
     #[error("approve staging dir already exists: {0}")]
@@ -142,22 +101,9 @@ pub enum PrepareStagingError {
     GitUnbundle(#[source] CleanGitError),
 }
 
-/// An approve pipeline that has run every step that provably cannot
-/// have moved the branch on GitHub, and is one `PATCH` away from
-/// publishing. Produced by [`prepare_approve`], consumed by
-/// [`PreparedApprove::commit`].
-///
-/// Holding this value means: the staging repo has been built, fetched,
-/// unbundled, planned and torn down again; the lease was checked before
-/// and after the walk; every object the push needs is uploaded to
-/// GitHub's object database, unreferenced. None of that is observable
-/// to anyone else and none of it can be a partial publish, so the
-/// caller's attempt row can still be in the cheap, auto-recoverable
-/// `Started` state.
-///
-/// The PATCH is the step past which the broker cannot prove whether
-/// GitHub moved — hence [`PreparedApprove::commit`] demands an
-/// [`UncertainAttempt`], which only the audit log can mint.
+/// A push ready for the final branch check and, if needed, an update. Obtain this
+/// from [`prepare_approve`]. No branch has moved as a result of preparing the
+/// push.
 #[derive(Debug)]
 pub struct PreparedApprove {
     client: GitDataClient,
@@ -168,27 +114,17 @@ pub struct PreparedApprove {
 }
 
 impl PreparedApprove {
-    /// Publish: re-verify the lease one last time, then issue the
-    /// single branch-moving call of the whole pipeline
-    /// (`PATCH /git/refs/heads/<branch>`) — or, on the noop path, no
-    /// branch-moving call at all, once the lease `GET` has confirmed
-    /// the branch still points at the staged tip. Either way the lease
-    /// re-verification runs: recording a noop as approved asserts the
-    /// branch is at that tip just as a PATCH asserts it moved there.
+    /// Check that the remote branch still points to the expected commit. If new
+    /// commits are ready, ask GitHub to advance the branch. Even a push with no
+    /// new commits must pass the final check.
     ///
-    /// `authority` is the audit log's proof that this attempt is
-    /// durably recorded as `Uncertain`, i.e. that a crash from here on
-    /// will be recognised as "a PATCH may have landed" rather than
-    /// silently retried. It is not decoration: without it there is no
-    /// way to call this function.
+    /// A failed check leaves the branch untouched by this attempt. On
+    /// [`CommitError::UpdateRef`], the branch may have moved. Reconcile the
+    /// outcome before retrying.
     ///
-    /// The failure type splits by proof — see [`CommitError`]. The
-    /// `FinalLease*` variants fire before any PATCH is sent (the
-    /// caller resolves them like a prepare failure: retryable, no
-    /// quarantine); only [`CommitError::UpdateRef`] proves a PATCH
-    /// reached GitHub without a confirmed response. Every *other* way
-    /// an approve can fail already happened, and failed, in
-    /// [`prepare_approve`].
+    /// # Panics
+    ///
+    /// Panics if `authority` belongs to a different approval attempt.
     pub async fn commit(
         self,
         authority: &UncertainAttempt,
@@ -209,36 +145,15 @@ impl PreparedApprove {
     }
 }
 
-/// Drive the approve pipeline up to (but not including) the publish.
+/// Prepare a staged bundle for publication using this attempt’s token and signing
+/// key. The bundle must advance the expected remote commit or name that same
+/// commit. Return a [`PreparedApprove`] for the caller to commit after recording
+/// the attempt as `Uncertain`.
 ///
-/// Inputs come from the audit/staging layer (the staged push receipt
-/// plus the bundle bytes) and from the handler's mint step (the
-/// `api_base` and `token` for the GitHub installation). The output is a
-/// [`PreparedApprove`]; call [`PreparedApprove::commit`] — with the
-/// attempt recorded `Uncertain` first — to actually move the branch.
-///
-/// On error the partially-populated staging dir is removed before
-/// returning; on success its removal is *spawned* rather than awaited.
-/// The final lease check lives inside the prepare, so on the success
-/// path every awaited millisecond between here and the caller's PATCH
-/// widens the window in which another actor can move the branch under
-/// a still-passing lease — and a 256 MiB staging repo can take real
-/// time to delete. The PATCH needs nothing from disk, so the deletion
-/// runs concurrently. Removal failures are logged via `tracing::warn`
-/// but never bubble up — a stale staging dir sits harmlessly at its
-/// per-attempt path (it can never collide with a retry) until swept,
-/// but a successful promote that returns Err to the operator would
-/// force the bailiff to retry against a branch that already moved.
-///
-/// `signing_key` is required (app-identity signing is pinned) and is
-/// forwarded as `Some(...)` to [`prepare_fast_forward_plan`]; the
-/// `Option` in the layer below exists for the `AlreadyAtExpected`
-/// short-circuit, where no commits are signed.
-// Each argument is a distinct concern (runtime config / GitHub
-// access / repo identity / branch / lease anchor / bundle payload /
-// signing identity / trailer set / attempt id).
-// Bundling them adds a struct layer without simplifying the call site,
-// so the flat shape matches `prepare_fast_forward_plan` precedent.
+/// The temporary repository is cleaned up separately on success. Cleanup errors
+/// are logged and do not change the result.
+// The approval handler already has the runtime settings, credentials, staged push
+// and audit ID separately.
 #[allow(clippy::too_many_arguments)]
 pub async fn prepare_approve(
     runtime: &PromoteRuntimeConfig,
@@ -264,11 +179,8 @@ pub async fn prepare_approve(
     )
     .await?;
 
-    // Bounded on every phase: an approve runs with the attempt row in
-    // flight, so a GitHub endpoint that black-holes or withholds must
-    // fail the attempt rather than park it forever. The bounds ride on
-    // the broker-wide `git_data` transport; only the freshly-minted
-    // credentials are per-approve.
+    // Reuse the broker’s connection pool and HTTP deadlines. Only the
+    // installation token belongs to this approval.
     let client = GitDataClient::new(git_data, api_base, token.as_str());
 
     let result = prepare_approve_with_staging_repo(
@@ -288,11 +200,9 @@ pub async fn prepare_approve(
     let staging_path = staging.path().to_path_buf();
     match &result {
         Ok(_) => {
-            // Success means the post-walk lease check has already run
-            // and the caller's next move is the PATCH. Nothing past
-            // this point may add latency to that window, so the
-            // deletion is fire-and-forget; the dir is per-attempt so
-            // a failure to delete strands only disk, never a retry.
+            // A large staging repository can take time to delete. The final check
+            // and update need no files, and each attempt has a unique directory,
+            // so cleanup can run concurrently.
             tokio::spawn(async move {
                 if let Err(err) = tokio::fs::remove_dir_all(&staging_path).await {
                     tracing::warn!(
@@ -319,18 +229,9 @@ pub async fn prepare_approve(
     result
 }
 
-/// HTTP-side half of the orchestrator. Public so wiremock tests can
-/// drive it against a pre-populated staging repo without paying the
-/// full prepare cost (real `git fetch` against a real origin is out
-/// of scope for fast unit tests).
-///
-/// Takes the [`GitDataClient`] rather than the `api_base`/`token` pair it
-/// would be built from. That is deliberate: building one requires a
-/// [`GitDataHttp`], whose construction parses the platform TLS root store
-/// (~80 ms steady-state, ~7 s cold) and starts a fresh connection pool, and
-/// this function runs once per approve. Receiving the client means the
-/// per-approve path *cannot* pay that cost — the transport is built once, at
-/// broker boot, and the only thing minted per approve is the token.
+/// Prepare the push using a repository that already contains the expected commit
+/// and the unpacked bundle. The caller manages the repository’s lifetime and
+/// supplies a client authenticated for this attempt.
 #[allow(clippy::too_many_arguments)]
 pub async fn prepare_approve_with_staging_repo(
     staging: &StagingRepo,
@@ -344,13 +245,8 @@ pub async fn prepare_approve_with_staging_repo(
     trailers: &[TrailerSource],
     attempt_id: ApproveAttemptId,
 ) -> Result<PreparedApprove, RunApproveError> {
-    // Enforce the commit-type gate: the bundle has been unbundled into
-    // the staging repo by this point;
-    // `cat-file -t <bundle_tip>` reports the object's *literal* type
-    // (`commit` / `tag` / `tree` / `blob`) without peeling, so a
-    // hostile VM that stages an annotated tag SHA as the bundle tip
-    // would be caught here instead of being silently peeled to its
-    // target commit by the later `rev-list` walk.
+    // Check the literal type first. rev-list would follow an annotated tag to its
+    // target and replay a different object from the one in the receipt.
     verify_bundle_tip_is_commit(runtime, staging.path(), bundle_tip).await?;
 
     let plan = plan_fast_forward_via_rev_list(
@@ -437,20 +333,15 @@ pub async fn prepare_approve_with_staging_repo(
     })
 }
 
-/// Owns the on-disk staging repo path for a single approve cycle.
-///
-/// The `Drop` impl deliberately does *not* `rm -rf` the path: the
-/// orchestrator runs cleanup explicitly on its own (success or error)
-/// so failures can be logged. Tests construct this directly via the
-/// `#[cfg(test)]`-only `from_path_for_test` constructor against a
-/// pre-populated repo so they can drive `prepare_approve_with_staging_repo`
-/// without the fetch.
+/// Temporary bare repository for one approval attempt. Dropping the handle leaves
+/// the directory on disk. The caller arranges cleanup.
 #[derive(Debug)]
 pub struct StagingRepo {
     path: PathBuf,
 }
 
 impl StagingRepo {
+    /// The path to the bare repository.
     pub fn path(&self) -> &std::path::Path {
         &self.path
     }
@@ -464,26 +355,10 @@ impl StagingRepo {
     }
 }
 
-/// Build a fresh bare staging repo at `<work_root>/approve/<attempt_id>`
-/// containing both the staged push's prerequisite (fetched from
-/// `clone_base_url`/`<owner>/<name>.git`) and the bundle's contents
-/// (unbundled from a temp file inside the same dir).
-///
-/// The dir is keyed by *attempt* id, not push-request id, and that
-/// choice is load-bearing for crash recovery: a broker that dies
-/// mid-prepare never runs its cleanup, and boot reconcile is
-/// deliberately filesystem-blind (the audit log is the system of
-/// record). Since every retry mints a fresh attempt id, the residue
-/// of a dead attempt can never collide with a new one — it just sits
-/// at the dead attempt's path until an operator sweeps it. Keying by
-/// request id would make the same residue block every retry of that
-/// push with `StagingDirExists`.
-///
-/// Refuses to proceed if the per-attempt dir already exists — the
-/// attempt_id is a fresh UUID per approve and the audit DAO refuses
-/// concurrent attempts, so the only ways to hit this are UUID
-/// collision or two brokers sharing a `work_root`. Refusing is the
-/// safest outcome for both.
+/// Build a bare repository at `<work_root>/approve/<attempt_id>` with the
+/// expected remote history and the contents of the bundle. Fail if that directory
+/// already exists. Use a fresh attempt ID on retry so a directory left by a crash
+/// cannot block the next attempt.
 pub async fn prepare_staging_repo(
     runtime: &PromoteRuntimeConfig,
     attempt_id: ApproveAttemptId,

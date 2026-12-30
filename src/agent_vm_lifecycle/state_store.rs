@@ -1,13 +1,7 @@
-//! Persistent session state for `agent_vm_lifecycle`: the in-memory
-//! `AgentVmSessionState` record, its on-disk `Persisted*` JSON schema and
-//! serde round-trip, and the `AgentVmSessionStateStore` that owns the
-//! state directory (atomic writes, a single store-wide file lock, and
-//! corruption-rejecting loads), plus default state-directory resolution.
-//!
-//! `super::*` re-exports the planning/domain types and private helpers
-//! (`AgentVmSessionPlan`, `AgentVmSessionStopPlan`, `derive_session_network`,
-//! the status enum, …) this layer reads; the explicit `use` covers the one
-//! `crate::core` type the parent module does not itself import.
+//! Save each session’s network, VM names and progress so the daemon can clean
+//! up after a restart. [`AgentVmSessionStateStore`] replaces files atomically
+//! and checks each record when loading it. Only one daemon can own the state
+//! directory.
 
 use super::*;
 use std::net::Ipv4Addr;
@@ -62,17 +56,13 @@ pub enum AgentVmSessionStateError {
     },
 }
 
-/// Which schema version a loaded record was written under.
-///
-/// Provenance, not a knob. A [`StateSchema::V2`] record was written by a
-/// daemon that had no phase model, so it carries everything teardown needs and
-/// nothing else — it can never be reported as locked, because there is no
-/// locked section in a v2 file to report. Loading one is how an operator who
-/// upgraded without draining gets their sessions cleaned up rather than a
-/// refusal; the intended upgrade drains first and so never sees one.
+/// Which version of the file format the daemon read. Drain version 3 sessions
+/// before rolling back to a daemon that only reads version 2.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum StateSchema {
+    /// An older record with enough information for cleanup only.
     V2,
+    /// The current format, which can also record a locked session’s progress.
     V3,
 }
 
@@ -83,27 +73,21 @@ impl StateSchema {
     }
 }
 
-/// What a record says about where its session got to.
-///
-/// Two profiles, two models. The shipped profiles have the coarse
-/// `Starting`/`Running` they have always had; `ipv4_only_locked_v1` has the
-/// ordered phases of [`crate::agent_vm_locked_lifecycle`], because its release
-/// step is a gate whose "was it sent?" the daemon must be able to answer after
-/// a crash. Keeping them as one DU rather than one struct with optional fields
-/// is what stops a legacy record carrying half a phase.
+/// The last stage of startup the daemon saved for this session.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SessionLifecycle {
+    /// An ordinary session records whether it is starting or running.
     Legacy(AgentVmSessionStateStatus),
+    /// A locked session records each step, including an attempt to release
+    /// the workload before the daemon knows whether the signal arrived.
     Locked(LockedLifecycle),
 }
 
 impl SessionLifecycle {
-    /// The coarse status, for listings and for the legacy transitions.
-    ///
-    /// A projection, not a second source of truth: a locked session is
-    /// `Running` exactly once its workload was released, and `Starting` before
-    /// that. Anything that needs to know *which* phase asks
-    /// [`AgentVmSessionState::locked_phase`].
+    /// The status shown in session listings. A locked session shows as
+    /// running only after the daemon records a successful release. Use
+    /// [`AgentVmSessionState::locked_phase`] to distinguish earlier steps,
+    /// including an attempted release.
     pub fn status(&self) -> AgentVmSessionStateStatus {
         match self {
             Self::Legacy(status) => *status,
@@ -118,6 +102,9 @@ impl SessionLifecycle {
     }
 }
 
+/// The settings and last recorded startup step for one managed session. Keep
+/// this record until the VM, firewall and other session resources have been
+/// removed.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AgentVmSessionState {
     lifecycle: SessionLifecycle,
@@ -146,18 +133,15 @@ pub struct AgentVmSessionState {
     resources: AgentVmResources,
 }
 
-/// Persistent record of which sessions exist and their lifecycle state.
+/// Store a record for each managed session.
 ///
-/// **Single-owner invariant:** a state directory has exactly one owner. Either
-/// a single `writd` runs against it, or ad-hoc CLI invocations
-/// (`writ-agent-vm-runner managed-start` / `managed-stop`) act on it — never
-/// both, and never two daemons. The store's internal file lock serialises
-/// individual operations, but the daemon's split start/stop forms release
-/// that lock between sub-steps for parallelism, so an external process
-/// touching the same `SessionId` mid-flight could remove a `Starting` record
-/// before the daemon's boot creates infrastructure to clean up, orphaning
-/// that infrastructure. We do not defend against this in code: the invariant
-/// is documented and operational.
+/// Give a state directory to one `writd` process or use it with the
+/// standalone runner. Never run both against the same directory or let two
+/// daemons share it. The caller must enforce this rule.
+///
+/// The file lock protects individual updates. The daemon releases it while a
+/// VM boots. Another process could then delete the record and leave the VM
+/// with no record to guide cleanup.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AgentVmSessionStateStore {
     dir: PathBuf,
@@ -236,24 +220,14 @@ struct PersistedLockedLifecycle {
 /// The schema this binary writes.
 const AGENT_VM_SESSION_STATE_VERSION: u32 = 3;
 
-/// The oldest schema this binary reads. A v2 record loads as
-/// [`StateSchema::V2`]: cleanup-only, never locked. Rolling *back* is what
-/// fails closed — a daemon that only knows v2 refuses a v3 record outright
-/// rather than reading a locked session as a legacy one, which is why the
-/// upgrade note says to drain v3 sessions before rolling back.
+/// Read version 2 for cleanup only. A daemon that reads only version 2
+/// rejects version 3 records.
 const AGENT_VM_SESSION_STATE_MIN_READ_VERSION: u32 = 2;
 
 impl AgentVmSessionState {
-    /// The record a start claims before it creates anything.
-    ///
-    /// A locked plan claims a *locked* record, at
-    /// [`LockedPhase::Claimed`] — the phase whose own docs say the session id
-    /// and subnet are allocated and nothing exists on the host, which is
-    /// exactly what a claim is. Every other profile claims a legacy record
-    /// carrying `status`. That dispatch is what makes the locked phases
-    /// reachable at all: `advance_locked` refuses a record that is not already
-    /// locked, so a locked session that claimed a legacy record could never
-    /// record a single phase.
+    /// Reserve the session ID and subnet before creating any resources. A
+    /// locked session begins at [`LockedPhase::Claimed`]. Other sessions use
+    /// `status`.
     pub(super) fn from_start_plan(
         plan: &AgentVmSessionPlan,
         status: AgentVmSessionStateStatus,
@@ -533,9 +507,9 @@ impl AgentVmSessionState {
         self.broker_placement
     }
 
+    /// Return one URL per broker port. Use the recorded address of a
+    /// dedicated broker VM if available, otherwise the subnet gateway.
     pub fn broker_urls(&self) -> Vec<BrokerUrl> {
-        // Host placement reaches the broker on the subnet gateway; vm placement on
-        // the broker VM's discovered IP (recorded at Running promotion).
         let broker_host = self
             .broker_ipv4
             .unwrap_or_else(|| self.network.ipv4_gateway());
@@ -546,6 +520,8 @@ impl AgentVmSessionState {
             .collect()
     }
 
+    /// Plan cleanup with the original network, names and broker placement,
+    /// even if the host configuration has changed.
     pub fn to_stop_plan(&self, tools: AgentVmToolPaths) -> AgentVmSessionStopPlan {
         AgentVmSessionStopPlan::from_validated_parts(
             self.session_id,
@@ -559,19 +535,13 @@ impl AgentVmSessionState {
     }
 }
 
-/// The `container kill --signal USR1` that releases a locked workload.
+/// The `USR1` command that releases a locked workload. Obtain it from
+/// [`AgentVmSessionStateStore::record_release_attempted`] after the guest and
+/// firewall checks pass.
 ///
-/// Minted only by [`AgentVmSessionStateStore::record_release_attempted`], and
-/// only once that call has persisted [`LockedPhase::ReleaseAttempted`]. There
-/// is no other constructor and the field is private to this module, so "the
-/// record is written before the signal is sent" is not a rule the release path
-/// has to remember — it is the only way to get hold of the thing to send.
-///
-/// Why it matters: the signal's outcome is not knowable. A `kill` that fails
-/// or times out does not prove the signal was not delivered, and the daemon
-/// can die between delivery and recording it. A record written afterwards
-/// would therefore be a record that can say "never released" of a workload
-/// that is running.
+/// Once the attempt is recorded, assume the workload might be running, even
+/// if sending the signal failed or timed out. A signal may arrive just before
+/// the daemon crashes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReleaseSignal(ProcessInvocation);
 
@@ -581,9 +551,8 @@ impl ReleaseSignal {
     }
 }
 
-/// What [`AgentVmSessionStateStore::record_release_attempted`] hands back: the
-/// updated record, the phase value the start path carries on with, and the one
-/// signal it may send.
+/// The saved release attempt, its new phase and the signal the caller can now
+/// send.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecordedRelease {
     pub state: AgentVmSessionState,
@@ -592,6 +561,8 @@ pub struct RecordedRelease {
 }
 
 impl AgentVmSessionStateStore {
+    /// Use `dir` for session records. Creating the handle leaves the
+    /// directory untouched. Give only one daemon access to it.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Self { dir: dir.into() }
     }
@@ -611,6 +582,9 @@ impl AgentVmSessionStateStore {
         self.dir.join(".store.lock")
     }
 
+    /// Reserve the session ID and subnet index before creating any resources.
+    /// An existing ID or a subnet already claimed by another session is an
+    /// error. Keep the returned record for subsequent updates.
     pub fn create_starting(
         &self,
         plan: &AgentVmSessionPlan,
@@ -619,6 +593,9 @@ impl AgentVmSessionStateStore {
         self.create_starting_unlocked(plan)
     }
 
+    /// Mark an ordinary session as running after startup. Pass the unchanged
+    /// `Starting` record. A stale record, a locked session or a version 2
+    /// record is an error.
     pub fn mark_running(
         &self,
         state: &AgentVmSessionState,
@@ -627,10 +604,9 @@ impl AgentVmSessionStateStore {
         self.mark_running_unlocked(state)
     }
 
-    /// Promote a claimed `Starting` record to `Running` while recording the broker
-    /// VM's discovered IP, so listings report the real broker URL. The vm arm uses
-    /// this in place of [`Self::mark_running`]; `state` must still match the
-    /// unchanged Starting record (its `broker_ipv4` is `None` from the claim).
+    /// Record the broker VM’s address when marking a session as running. This
+    /// has the same requirements as [`Self::mark_running`] and lets listings
+    /// show the address the guest actually uses.
     pub fn mark_running_with_broker_ipv4(
         &self,
         state: &AgentVmSessionState,
@@ -694,12 +670,10 @@ impl AgentVmSessionStateStore {
         Ok(running)
     }
 
-    /// Advance a locked session to its next phase.
-    ///
-    /// Refuses a phase that is not strictly later than the recorded one, and
-    /// refuses [`LockedPhase::ReleaseAttempted`] outright: that phase has its
-    /// own door ([`Self::record_release_attempted`]), which is what ties
-    /// writing it to minting the signal.
+    /// Save a later phase of a locked session. Use
+    /// [`Self::record_release_attempted`] for
+    /// [`LockedPhase::ReleaseAttempted`] so the state is on disk before the
+    /// caller can send the signal.
     pub fn advance_locked(
         &self,
         state: &AgentVmSessionState,
@@ -715,12 +689,10 @@ impl AgentVmSessionStateStore {
         self.write_locked_unlocked(state, lifecycle)
     }
 
-    /// Persist [`LockedPhase::ReleaseAttempted`] and hand back the signal to
-    /// send. See [`ReleaseSignal`] for why this is one call.
-    ///
-    /// Takes the [`GuestSecurityLocked`] value by move: the caller must hold
-    /// the proof that the guest locked itself and its interface-scoped anchor
-    /// was read back, and it cannot hold that proof twice.
+    /// Record [`LockedPhase::ReleaseAttempted`] and return the signal to
+    /// send. This consumes the [`GuestSecurityLocked`] evidence that the
+    /// guest is ready and the host verified its firewall. A write failure
+    /// returns no signal.
     pub fn record_release_attempted(
         &self,
         state: &AgentVmSessionState,
@@ -804,6 +776,9 @@ impl AgentVmSessionStateStore {
         self.write_replace(state)
     }
 
+    /// Read and validate one record. A missing session returns
+    /// [`AgentVmSessionStateError::NotFound`]. Treat other errors as failures
+    /// to establish the session’s state.
     pub fn load(
         &self,
         session_id: SessionId,
@@ -813,6 +788,10 @@ impl AgentVmSessionStateStore {
         self.load_unlocked(session_id)
     }
 
+    /// Read all session records in filename order. A missing directory gives
+    /// an empty list. A malformed filename or unreadable record fails the
+    /// whole request so callers cannot mistake an occupied subnet for a free
+    /// one.
     pub fn load_all(&self) -> Result<Vec<AgentVmSessionState>, AgentVmSessionStateError> {
         match fs::metadata(&self.dir) {
             Ok(metadata) if metadata.is_dir() => {}
@@ -910,6 +889,9 @@ impl AgentVmSessionStateStore {
         Ok(states)
     }
 
+    /// Delete the record only after every cleanup step succeeds. A missing
+    /// record is an error. This operation frees the subnet for reuse without
+    /// checking whether the VM is still running.
     pub fn remove(&self, session_id: SessionId) -> Result<(), AgentVmSessionStateError> {
         let _lock = self.lock_store()?;
         self.remove_unlocked(session_id)
@@ -1117,13 +1099,8 @@ fn locked_lifecycle_to_persisted(locked: &LockedLifecycle) -> PersistedLockedLif
     }
 }
 
-/// Rebuild the [`LockedLifecycle`] DU from the wire form, refusing every
-/// combination the DU cannot express.
-///
-/// The phase decides which facts must be present, so a record that reached
-/// `release_attempted` without naming the interfaces its anchor was scoped to
-/// is corrupt — not a released session with an empty interface list, which is
-/// what a tolerant reader would hand to teardown.
+/// Check that the saved facts match the phase. For example, a release attempt
+/// without a list of firewall interfaces is a corrupt record.
 fn locked_lifecycle_from_persisted(
     persisted: PersistedLockedLifecycle,
 ) -> Result<LockedLifecycle, AgentVmSessionStateError> {
@@ -1304,14 +1281,8 @@ fn state_mismatch(session_id: SessionId, message: impl Into<String>) -> AgentVmS
     }
 }
 
-/// Where per-session agent-VM state lives when the operator has not said.
-///
-/// This function was the shape [`crate::config::default_paths`] generalised —
-/// alone among writ's default paths, it already filtered empty values and
-/// refused rather than inventing `/tmp`. It now *is* that machinery rather
-/// than a hand-rolled twin beside it, so the claim that
-/// [`crate::config::default_paths::DEFAULT_PATHS`] enumerates every location
-/// writ derives stays true.
+/// Choose the default directory for session records. Return an error if the
+/// user’s base directory cannot be determined.
 pub fn default_agent_vm_state_dir() -> Result<PathBuf, crate::config::BaseDirError> {
     crate::config::default_paths::AGENT_VM_STATE_DIR.resolve()
 }

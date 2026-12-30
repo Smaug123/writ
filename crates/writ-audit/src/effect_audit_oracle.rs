@@ -1,38 +1,18 @@
-//! Test-support oracle for the audit-pair invariant.
-//!
-//! The broker's central promise is that *no brokered effect happens without a
-//! durable audit pair* — a `*_request` row recorded before the effect and a
-//! matching `*_outcome` row recorded after. The [`EffectAuditTable`](crate::EffectAuditTable)
-//! guard enforces that at the type level for every write; this module is the
-//! *executable oracle* that checks the persisted result: after driving any
-//! effect, a test asserts that every `*_request` row has its `*_outcome`
-//! partner.
-//!
-//! It is deliberately **table-name based** rather than typed, so one primitive
-//! covers every effect regardless of its column shape — the pairs differ in
-//! columns but all share the shape *"a request row joined to an outcome row on
-//! one key column"*. The key column is the only per-effect parameter:
-//! `request_id` for the proxies and the host grant, `push_request_id` for
-//! git-push, `run_id` for agent-runs. Handler tests wire their drive through
-//! [`AuditLog::assert_effect_audit_pairs_complete`].
+//! Check the records a handler actually wrote. After exercising the handler, check
+//! that it recorded an outcome and that every request has a matching outcome.
 
 use crate::AuditLog;
 
 impl AuditLog {
-    /// Assert the audit-pair invariant for one effect's `(request, outcome)`
-    /// table pair: **every** `request_table` row has a matching `outcome_table`
-    /// row on `join_column`. Panics with a diagnostic naming the tables when any
-    /// request row is unpaired — which is exactly what a handler that performs an
-    /// effect but forgets to record its outcome leaves behind.
+    /// Check that every request has an outcome with the same key. Use trusted table
+    /// and column names because the query includes them directly in SQL.
     ///
-    /// Pair this with [`AuditLog::table_row_count_for_test`] for a non-vacuity
-    /// guard (assert the drive actually recorded an outcome before asserting the
-    /// pair holds), so a drive that silently recorded *nothing* cannot pass
-    /// vacuously.
+    /// An empty table also passes. Use [`Self::table_row_count_for_test`] before
+    /// and after the call under test to check that it recorded an outcome.
     ///
-    /// `request_table`, `outcome_table`, and `join_column` are trusted
-    /// crate-internal identifiers — the same `&'static str` table/column names
-    /// the DAOs already interpolate into SQL — never guest input.
+    /// # Panics
+    ///
+    /// Panics if the query fails or any request has no matching outcome.
     pub fn assert_effect_audit_pairs_complete(
         &self,
         request_table: &str,
@@ -48,11 +28,9 @@ impl AuditLog {
         );
     }
 
-    /// The count behind [`AuditLog::assert_effect_audit_pairs_complete`]: rows in
-    /// `request_table` with no matching `outcome_table` row on `join_column`.
-    /// Zero means every begun effect is paired. Thin test-support wrapper over the
-    /// production [`AuditLog::count_unpaired_effect_request_rows`], sharing its one
-    /// `LEFT JOIN` query.
+    /// Count requests with no outcome under the same key. Like
+    /// [`Self::count_unpaired_effect_request_rows`], this requires trusted names. A
+    /// query failure causes a panic.
     pub fn unpaired_effect_request_rows(
         &self,
         request_table: &str,
@@ -63,8 +41,9 @@ impl AuditLog {
             .expect("audit-pair oracle count query")
     }
 
-    /// Row count in an audit `table`, for the non-vacuity half of a drive
-    /// assertion (snapshot before the drive, assert an increase after).
+    /// Count the rows in a trusted audit table. For example, compare counts before
+    /// and after calling a handler to check that it wrote a record. Panics if the
+    /// query fails.
     pub fn table_row_count_for_test(&self, table: &str) -> u64 {
         let sql = format!("SELECT COUNT(*) FROM {table}");
         self.with_conn(|c| {
@@ -120,8 +99,7 @@ mod tests {
         .unwrap();
     }
 
-    /// GREEN: a fully-recorded two-phase pair leaves no unpaired request row, and
-    /// the oracle assertion passes.
+    // A completed request has a matching outcome.
     #[test]
     fn complete_pair_satisfies_the_oracle() {
         let log = AuditLog::open_in_memory().unwrap();
@@ -139,9 +117,7 @@ mod tests {
         log.assert_effect_audit_pairs_complete(REQ, OUT, KEY);
     }
 
-    /// RED: a request row with no outcome — the signature of a handler that
-    /// performed an effect but forgot to record its outcome — is detected as one
-    /// unpaired row.
+    // Simulate a handler that never recorded its result.
     #[test]
     fn missing_outcome_is_detected_as_unpaired() {
         let log = AuditLog::open_in_memory().unwrap();
@@ -154,10 +130,7 @@ mod tests {
         assert_eq!(log.unpaired_effect_request_rows(REQ, OUT, KEY), 1);
     }
 
-    /// RED, via the panicking assertion the drive tests actually call: the oracle
-    /// itself goes RED on an un-audited effect. This is the permanent guard that
-    /// the oracle *can* catch the bug it exists to catch; if this ever stops
-    /// panicking, the oracle has been weakened.
+    // Check that a missing outcome also fails the assertion used in handler tests.
     #[test]
     #[should_panic(expected = "audit-pair invariant violated")]
     fn oracle_panics_on_unaudited_effect() {
@@ -170,8 +143,7 @@ mod tests {
         log.assert_effect_audit_pairs_complete(REQ, OUT, KEY);
     }
 
-    /// Two complete pairs stay green; adding a third bare request row flips the
-    /// count to one unpaired, proving the check is per-row, not all-or-nothing.
+    // A single missing outcome must be visible even among completed requests.
     #[test]
     fn detects_a_single_unpaired_row_among_complete_pairs() {
         let log = AuditLog::open_in_memory().unwrap();

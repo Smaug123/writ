@@ -1,77 +1,43 @@
-//! The host↔broker version handshake.
+//! How the host checks that a broker VM can serve its requests.
 //!
-//! The `broker_placement = vm` arm boots a broker VM whose image bakes in a full
-//! `writd` binary (it runs `writd broker`). The host `writd` and that in-VM
-//! `writd` are the *same* binary built from the *same* source tree, and are only
-//! ever meant to be built together. When they diverge — most commonly a rebuilt
-//! host against a stale image — the broker can reject a CLI flag the host now
-//! passes, or otherwise misread the host's material, and without a handshake
-//! the only symptom is an opaque readiness timeout.
-//!
-//! This module gives the broker a way to *report* its protocol version to the
-//! host: the broker stamps [`BROKER_PROTOCOL_VERSION`] into its ready file (a
-//! [`BrokerReadyDoc`]), and the host refuses a mismatch with an actionable
-//! "rebuild the image" error. It catches the *non-crashing* skew class; a broker
-//! too old to even parse the host's argv dies before it can write anything and is
-//! caught by the liveness check in [`crate::broker_vm_runner`] instead.
-//!
-//! See `docs/plans/2026-07-01-broker-image-version-handshake.md`.
+//! Once `writd broker` is listening, it publishes a [`BrokerReadyDoc`] with
+//! its protocol version and port. The host checks both. If the versions
+//! differ, rebuild the broker image alongside the host. A broker that exits
+//! before writing the file is detected separately by
+//! [`crate::broker_vm_runner`].
 
 use serde::{Deserialize, Serialize};
 
-/// The host↔broker protocol version. **Bump this** whenever the broker's
-/// contract with the host changes in a way that requires the broker VM image to
-/// be rebuilt:
+/// The protocol version the host expects and the broker image reports.
 ///
-/// - the `writd broker` CLI arguments (see [`crate::broker_entrypoint::BrokerArgs`]),
-/// - the session-spec schema ([`crate::broker_session::BrokerSessionSpec`]),
-/// - the ready-file schema ([`BrokerReadyDoc`]),
-/// - the slice of daemon config the broker reads,
-/// - **the guest-facing HTTP route surface**, and anything else a guest reads out
-///   of a broker response — the in-VM broker is what serves them, so a stale
-///   image answers a freshly-built guest with the old contract. This has been
-///   missed twice: once when the model-proxy vendor namespaces changed every
-///   guest URL, and again when `/v1/session` began reporting
-///   [`crate::vm_git::VM_HTTP_CONTRACT_VERSION`] — a stale broker would have
-///   reported the old value, been accepted here, and left the guest telling the
-///   operator to rebuild the *guest* image, which fixes nothing.
-///
-/// A CI test (`broker_contract_fingerprint_is_pinned`) derives a structural
-/// fingerprint of that contract and fails when it changes, so a contract change
-/// that forgets to bump this constant is caught at CI, before an image is built.
-/// The route surface is part of that fingerprint for exactly the reason above.
+/// Bump this when a change requires rebuilding the broker image. This
+/// includes the `writd broker` arguments, session and ready files, the
+/// configuration the broker reads and the HTTP routes and responses it serves
+/// to the guest. For example, a change to
+/// [`crate::vm_git::VM_HTTP_CONTRACT_VERSION`] affects what the broker
+/// reports to the agent.
 pub const BROKER_PROTOCOL_VERSION: u32 = 7;
 
-/// The synthetic version assigned to a *legacy* bare-port ready file — one
-/// written by a pre-handshake broker image. It is distinct from every real
-/// [`BROKER_PROTOCOL_VERSION`] (which starts at 1), so such an image always
-/// mismatches and surfaces as a clean "rebuild the image" error rather than an
-/// opaque parse failure.
+/// Version assigned to a ready file containing only a port. No current broker
+/// uses version zero, so the host can diagnose a stale image.
 pub const LEGACY_PROTOCOL_VERSION: u32 = 0;
 
-/// The document the broker atomically writes to its ready file once it is
-/// serving, and the host parses to (a) confirm readiness and (b) gate the
-/// protocol version.
-///
-/// Deliberately *not* `deny_unknown_fields`: an older host reading a newer
-/// broker's doc must still recover `protocol_version` (and report the mismatch)
-/// rather than fail to parse. Forward-compatibility here mirrors the session
-/// spec's tolerance of unknown fields.
+/// What a running broker publishes for the host. Readers tolerate extra
+/// fields so they can report a version mismatch even when a newer broker has
+/// added information.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrokerReadyDoc {
-    /// The broker's compiled [`BROKER_PROTOCOL_VERSION`].
+    /// The [`BROKER_PROTOCOL_VERSION`] built into the broker.
     pub protocol_version: u32,
-    /// The port the broker bound. The host cross-checks this against the port it
-    /// told the broker to use.
+    /// The port the broker bound. It must match the host’s request.
     pub broker_port: u16,
-    /// Human-facing build identifier (e.g. the crate version), for diagnostics
-    /// only — **never** the compatibility gate, since dev trees are dirty and a
-    /// build hash is not a reliable equality key.
+    /// Optional build name for diagnostics. Use `protocol_version` to check
+    /// compatibility.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub writd_build: Option<String>,
 }
 
-/// Failure to parse a broker ready file into a [`BrokerReadyDoc`].
+/// Why the host couldn’t read the broker’s readiness message.
 #[derive(Debug, thiserror::Error)]
 pub enum BrokerReadyDocError {
     #[error("broker ready file is empty")]
@@ -81,8 +47,7 @@ pub enum BrokerReadyDocError {
 }
 
 impl BrokerReadyDoc {
-    /// Build the doc the current broker publishes: this binary's protocol version
-    /// and build string, plus the bound port.
+    /// Build a ready document for this binary and the port it bound.
     pub fn current(broker_port: u16) -> Self {
         Self {
             protocol_version: BROKER_PROTOCOL_VERSION,
@@ -91,8 +56,7 @@ impl BrokerReadyDoc {
         }
     }
 
-    /// Serialise to the on-disk ready-file form: single-line JSON plus a trailing
-    /// newline (matching the broker's atomic-write convention).
+    /// Encode one line of JSON including the final newline.
     pub fn to_ready_file(&self) -> String {
         // A plain struct of a u32, u16, and optional string never fails to
         // serialise.
@@ -102,10 +66,9 @@ impl BrokerReadyDoc {
         )
     }
 
-    /// Parse the ready-file contents. Accepts the versioned JSON document, and
-    /// also the *legacy* bare-integer port form written by pre-handshake brokers
-    /// — mapping the latter to [`LEGACY_PROTOCOL_VERSION`] so a stale image
-    /// surfaces as a clean version mismatch rather than a parse error.
+    /// Read a JSON document or a bare port number. A bare port gets
+    /// [`LEGACY_PROTOCOL_VERSION`]. Callers still need to check the version
+    /// and port.
     pub fn parse(contents: &str) -> Result<Self, BrokerReadyDocError> {
         let trimmed = contents.trim();
         if trimmed.is_empty() {

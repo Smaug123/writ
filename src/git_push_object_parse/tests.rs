@@ -1,4 +1,4 @@
-//! Tests for git object-graph parsing in the push-replay pipeline. Split out of `git_push_object_parse.rs` (an inline `#[cfg(test)]` module); tests unchanged.
+//! Test how the broker reads Git objects before replaying a push.
 
 use proptest::collection::vec as prop_vec;
 use proptest::prelude::*;
@@ -1162,15 +1162,9 @@ proptest! {
 // ----- reference serialisers: the inverse of each parser, used as the
 // round-trip oracle above. Production never serialises; it only parses.
 
-/// Reverse of [`parse_commit_object`].
-///
-/// Emits headers in the order `tree`, then each `parent` in slot
-/// order, then `author`, then `committer`, then a blank line, then
-/// the message bytes verbatim. The output is the canonical git
-/// commit format git itself emits — no signature, no encoding
-/// directive — so `git hash-object -t commit --stdin` over these
-/// bytes returns the SHA git would assign to a commit holding this
-/// `StagingCommit`'s data.
+/// Encode the commit for [`parse_commit_object`] to read back. Preserve the order
+/// of the parents and the exact message bytes so Git assigns the same object ID.
+/// This fixture omits optional signature and encoding headers.
 fn serialize_commit_object(commit: &StagingCommit) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(b"tree ");

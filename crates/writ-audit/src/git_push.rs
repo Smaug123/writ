@@ -1,4 +1,6 @@
-//! VM Git push audit DAOs and row parsing.
+//! Follow a VM's push from the initial request through staging and operator review.
+//! The result of staging and the decision to update the remote branch are separate
+//! records.
 
 use rusqlite::{OptionalExtension, Row, params};
 
@@ -7,14 +9,10 @@ use writ_agent_run::CorrelationId;
 use writ_core::core::{ApproveAttemptId, Jti, RequestId, SessionId, UnixMillis};
 use writ_vm_git::{GitBranchName, GitCloneRepo, GitObjectId};
 
-/// The approve-attempt state machine's vocabulary: the flat discriminants
-/// the `state` / `outcome` columns store, and the only conversion between
-/// those strings and the data-carrying DUs below.
+// Rules for advancing an approval and matching the state stored in SQLite.
 mod approve_attempt;
 
-/// The `impl AuditLog` read/write methods for the git-push audit rows live
-/// here; the record types and row-mapping helpers stay in this module. Split
-/// out to keep `git_push.rs` readable.
+// Read and write push records, including approval attempts and reconciliation.
 mod dao;
 
 pub use approve_attempt::{
@@ -23,10 +21,10 @@ pub use approve_attempt::{
     apply as apply_approve_transition, position_predicate_sql,
 };
 
-/// The base `(request, outcome)` [`EffectAuditTable`](crate::EffectAuditTable)
-/// marker, re-exported so the VM-HTTP `broker_effect` driver can name it.
+/// The audit table used to record the initial request and its staging result.
 pub use dao::GitPushAuditTable;
 
+/// The branch update a VM asked the broker to stage for review.
 #[derive(Debug)]
 pub struct GitPushRequestRecord {
     pub push_request_id: RequestId,
@@ -34,42 +32,44 @@ pub struct GitPushRequestRecord {
     pub received_at: UnixMillis,
     pub repo: GitCloneRepo,
     pub branch: GitBranchName,
-    /// `None` records "the agent expects this push to create the branch":
-    /// the staging path can preserve that distinction and the promotion
-    /// path will fail-closed if a remote branch later appears.
+    /// Commit the agent expects to find on the remote branch. Use `None` to request
+    /// a new branch. If the branch appears before approval, the broker refuses to
+    /// overwrite it.
     pub expected_remote_head: Option<GitObjectId>,
+    /// Commit the agent proposes as the new branch tip.
     pub new_head: GitObjectId,
-    /// Opaque caller-supplied correlation id, threaded from the
-    /// originating agent run when the push was authorised. `None` for
-    /// pushes that were not tagged. See
-    /// `docs/plans/2026-05-11-agent-plans.md` ("Correlation ID").
+    /// Optional ID linking the push to the agent run that requested it.
     pub correlation_id: Option<CorrelationId>,
 }
 
+/// How the broker handled the VM's push request. A staged push still needs an
+/// operator's decision.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GitPushOutcomeResult {
+    /// The broker refused the request.
     Denied,
+    /// The proposed update failed validation.
     ValidationFailed,
+    /// The broker saved the update for review.
     Staged,
 }
 
+/// The staging result for a single push. Record the operator's later decision
+/// separately with [`GitPushResolutionRecord`].
 #[derive(Debug)]
 pub struct GitPushOutcomeRecord<'a> {
     pub push_request_id: RequestId,
     pub completed_at: UnixMillis,
     pub result: GitPushOutcomeResult,
     pub github_status: Option<u16>,
+    /// A nonempty explanation of the result.
     pub message: &'a str,
 }
 
-/// Mint context captured when an approval issues a GitHub App
-/// installation token. Stored inline with the resolution row because
-/// the originating session is closed by the time the operator decides,
-/// so this mint cannot be threaded through the session-scoped
-/// `request` / `grant_log` audit chain. The four fields together
-/// answer "did this approval ever produce a credential, and which
-/// one?" without a session-graph join.
+/// Which GitHub App installation token the broker issued for an approval, and when
+/// it was valid. A reviewer can trace that token even if the session ended before
+/// the operator approved the push.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct PromoteMintAudit {
     pub jti: Jti,
@@ -78,17 +78,16 @@ pub struct PromoteMintAudit {
     pub expires_at: UnixMillis,
 }
 
-/// Operator decision on a staged push. `Approved` carries the mint
-/// context the broker captured while issuing the installation token
-/// used to promote the push; the schema's BEFORE-INSERT/UPDATE trigger
-/// enforces that the column-level shape (all four mint columns NOT
-/// NULL ↔ approved, all NULL ↔ rejected) matches this variant.
+/// The operator's decision on a staged push. An approval identifies the token used
+/// to update the branch.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum GitPushResolution {
     Rejected,
     Approved(PromoteMintAudit),
 }
 
+/// A decision to record for a staged push. Include both the operator's identity and
+/// the reason for the decision.
 #[derive(Debug)]
 pub struct GitPushResolutionRecord<'a> {
     pub push_request_id: RequestId,
@@ -98,6 +97,7 @@ pub struct GitPushResolutionRecord<'a> {
     pub reason: &'a str,
 }
 
+/// An operator's decision as read back from the audit log.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GitPushResolutionEntry {
     pub decided_at: UnixMillis,
@@ -106,6 +106,7 @@ pub struct GitPushResolutionEntry {
     pub reason: String,
 }
 
+/// A push request with its staging result and any subsequent operator decision.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GitPushAuditEntry {
     pub push_request_id: RequestId,
@@ -113,62 +114,52 @@ pub struct GitPushAuditEntry {
     pub received_at: UnixMillis,
     pub repo: GitCloneRepo,
     pub branch: GitBranchName,
+    /// Expected remote branch tip. `None` means the agent requested a new branch.
     pub expected_remote_head: Option<GitObjectId>,
     pub new_head: GitObjectId,
     /// Correlation id recorded against the originating push request.
     /// `None` when the request was untagged.
     pub correlation_id: Option<CorrelationId>,
+    /// When staging finished. Absent if no staging result was recorded.
     pub completed_at: Option<UnixMillis>,
     pub result: Option<GitPushOutcomeResult>,
     pub github_status: Option<u16>,
     pub message: Option<String>,
-    /// `Some` once an operator has recorded a decision against the
-    /// staged push. The schema's `BEFORE INSERT` trigger makes this
-    /// field reachable only when `result == Some(GitPushOutcomeResult::Staged)`.
+    /// The decision on a staged push, if an operator has made one.
     pub resolution: Option<GitPushResolutionEntry>,
 }
 
-/// Terminal outcome of an operator approve attempt. Mirrors the
-/// `outcome` enum on `git_push_approve_attempt` and the CHECK
-/// constraints that govern the row's shape.
+/// How one attempt to approve a push ended. A failed attempt can leave the push
+/// awaiting another decision.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum GitPushApproveAttemptOutcome {
-    /// `update_ref` confirmed the GitHub branch was advanced to
-    /// `new_app_tip`. Paired with a `git_push_resolution(decision='approved')`
-    /// row written in the same transaction.
+    /// GitHub confirmed the branch reached `new_app_tip`, or an operator verified
+    /// the update during reconciliation.
     Succeeded { new_app_tip: GitObjectId },
-    /// The attempt failed before `update_ref` was issued. The GitHub
-    /// branch is provably unchanged; the push remains rejectable /
-    /// retryable. `detail` is recorded verbatim in `failure_detail`.
+    /// This attempt left the branch unchanged. The broker failed before sending the
+    /// update, or an operator verified that GitHub did not apply it. The push can
+    /// be retried or rejected.
     PrePatchFailure { detail: String },
-    /// `update_ref` was issued but the broker cannot prove whether
-    /// GitHub honoured it (non-2xx response, transport drop, audit-write
-    /// failure after success). The push is quarantined: reject is
-    /// refused until manual operator reconciliation completes the
-    /// attempt to `Succeeded` or `PrePatchFailure`. `detail` is recorded
-    /// verbatim in `failure_detail`.
+    /// The broker sent the update but could not confirm its effect. For example,
+    /// GitHub might have applied it just before the connection dropped. An operator
+    /// must check the remote branch before the push can be resolved.
     PostPatchFailure { detail: String },
 }
 
-/// Lifecycle state of a `git_push_approve_attempt` row. Forward-only:
-/// `Started → Uncertain → Resolved` or `Started → Resolved` (with
-/// `PrePatchFailure`). The schema's `git_push_approve_attempt_forward_only`
-/// trigger enforces this at the DB layer.
+/// Progress of an attempt to approve a staged push. An attempt starts in `Started`.
+/// Before asking GitHub to update the branch, the broker records `Uncertain`. An
+/// earlier failure can go straight from `Started` to `Resolved`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum GitPushApproveAttemptState {
-    /// Written on entry to `approve_staged_push`, before mint or any
-    /// orchestration. Carries operator and started_at; no mint context yet.
+    /// The broker began approval and has yet to send the branch update. It may
+    /// already have issued a credential.
     Started,
-    /// Written in the same TX that completes the post-walker lease
-    /// check, immediately before `update_ref`. Carries the mint context
-    /// the broker is about to use. Once this row commits the broker has
-    /// promised "the PATCH may exist on GitHub"; reject is refused.
+    /// GitHub may have received the branch update. The broker has recorded the
+    /// token for the update and must refuse rejection for now.
     Uncertain { mint: PromoteMintAudit },
-    /// Terminal. Carries the outcome + the mint context if one was
-    /// captured (always present for `Succeeded` and `PostPatchFailure`,
-    /// always absent for `PrePatchFailure` that fell before mint, and
-    /// optionally present for a `PrePatchFailure` that happened
-    /// between mint and update_ref).
+    /// This attempt has ended. The record includes any token details the broker
+    /// captured. A failure after sending the update can still require
+    /// investigation.
     Resolved {
         outcome: GitPushApproveAttemptOutcome,
         mint: Option<PromoteMintAudit>,
@@ -176,38 +167,29 @@ pub enum GitPushApproveAttemptState {
     },
 }
 
-/// Proof that an approve attempt is durably recorded as `Uncertain`.
-///
-/// Only [`AuditLog::mark_attempt_uncertain`] can produce one (the field
-/// is private to this module), and the promote layer requires one to
-/// issue its `PATCH`. So "the audit log records that a PATCH may exist
-/// *before* one can" is a fact the compiler checks rather than an
-/// ordering convention someone has to keep honouring: without the row
-/// there is no witness, and without the witness there is no PATCH.
-///
-/// It deliberately does *not* implement `Clone`/`Copy`. A witness is
-/// about one attempt; carrying `attempt_id` lets the promote layer
-/// check it is being handed the witness for the attempt it prepared.
+/// Proof that [`AuditLog::mark_attempt_uncertain`] committed the warning that
+/// GitHub might receive a branch update. Pass this value to the code that sends the
+/// PATCH for the same attempt. It cannot be copied or cloned.
 #[derive(Debug, Eq, PartialEq)]
 pub struct UncertainAttempt {
     attempt_id: ApproveAttemptId,
 }
 
 impl UncertainAttempt {
+    /// Which approval this proof covers.
     pub fn attempt_id(&self) -> ApproveAttemptId {
         self.attempt_id
     }
 
-    /// Fabricate a witness without touching an audit log. Tests of the
-    /// promote layer drive the PATCH directly and have no `AuditLog` to
-    /// mint one from; production code cannot reach this.
+    /// Construct proof for a test that exercises the GitHub update without a
+    /// database.
     #[cfg(any(test, feature = "test-support"))]
     pub fn for_test(attempt_id: ApproveAttemptId) -> Self {
         Self { attempt_id }
     }
 }
 
-/// A `git_push_approve_attempt` row read back from the audit log.
+/// One operator's attempt to approve a push, including its current state.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GitPushApproveAttemptEntry {
     pub attempt_id: ApproveAttemptId,
@@ -217,63 +199,39 @@ pub struct GitPushApproveAttemptEntry {
     pub state: GitPushApproveAttemptState,
 }
 
-/// Whether a staged push has an approve attempt that the manual
-/// reconciliation handler can act on. Returned by
-/// [`AuditLog::classify_reconciliation_target`]; the broker's
-/// `reconcile_staged_push` RPC maps this into the
-/// reconciled-vs-not-reconcilable reply.
-///
-/// The variants are mutually exclusive: a push has exactly one
-/// classification at any point in time. The `Eligible` variant carries
-/// the attempt id that a follow-up
-/// [`AuditLog::record_reconciliation_attempt_applied`] /
-/// [`AuditLog::record_reconciliation_attempt_not_applied`] call will
-/// supersede.
+/// Whether an operator can settle an uncertain push by checking GitHub.
+/// [`AuditLog::classify_reconciliation_target`] identifies the attempt to
+/// reconcile, if there is one.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ReconciliationTarget {
-    /// Found a non-superseded predecessor in an eligible state — the
-    /// caller should drive the reconciliation through the DAO. An
-    /// `Uncertain` predecessor only counts as eligible when it carries
-    /// a boot-observed marker (proof that the live broker is no longer
-    /// running the attempt); a `Resolved(PostPatchFailure)` predecessor
-    /// is always eligible.
+    /// An operator can record what happened to this attempt. It either ended with
+    /// an unknown result or was still uncertain when the broker restarted.
     Eligible { attempt_id: ApproveAttemptId },
-    /// No approve attempt has ever been recorded against this push.
+    /// Nobody has tried to approve this push.
     NoAttempts,
-    /// At least one non-superseded attempt is `Started`, or `Uncertain`
-    /// without a boot-observed marker. The live broker may still be
-    /// driving it; reconciliation must wait until boot reconcile runs.
+    /// An approval may still be running. Wait for it to finish or for startup
+    /// recovery to identify an interrupted attempt.
     AttemptInFlight,
-    /// Every non-superseded attempt is `Resolved(PrePatchFailure)`
-    /// (cleanly terminated) or `Resolved(Succeeded)` (already approved).
-    /// Nothing for the operator to clear.
+    /// Every relevant attempt succeeded or left the branch unchanged.
     NothingToReconcile,
 }
 
-/// Whether a staged push has any approve attempt that prevents it from
-/// being rejected. Returned by [`AuditLog::reject_blocker_for_push`];
-/// the reject handler maps this into the reject-vs-refuse decision.
+/// Why [`AuditLog::reject_blocker_for_push`] says that a staged push cannot be
+/// rejected.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RejectBlocker {
-    /// At least one attempt is `Started` or `Uncertain` — the prior
-    /// approve has not finished. Reject must wait for it to resolve
-    /// (or for boot reconcile to drive a stale `Started` to
-    /// `PrePatchFailure`).
+    /// An approval is still open. Wait for it to finish or for the broker to
+    /// recover it at startup.
     AttemptInFlight { attempt_id: ApproveAttemptId },
-    /// At least one attempt is `Resolved(Succeeded)`. The push is
-    /// already approved; reject is logically impossible.
+    /// The push has already been approved.
     AlreadyApproved { attempt_id: ApproveAttemptId },
-    /// At least one attempt is `Resolved(PostPatchFailure)`. The
-    /// GitHub state is uncertain; reject is refused until manual
-    /// reconciliation drives the attempt to a definite outcome.
+    /// The branch may have changed. An operator must check GitHub and record the
+    /// result.
     PostPatchUncertain { attempt_id: ApproveAttemptId },
 }
 
-/// LEFT JOIN view of a staged push, in the column order
-/// [`git_push_audit_entry_from_row`] reads; the caller appends the
-/// `WHERE` (and any `ORDER BY`). Outcome columns alone describe the
-/// broker-visible request lifecycle and `git_push_resolution` carries
-/// the operator decision.
+// Keep the request even when its result or the operator's decision is missing. Both
+// the single-push and session queries use this column order.
 const GIT_PUSH_AUDIT_ENTRY_SELECT_SQL: &str = "
     SELECT
         r.push_request_id,
@@ -301,22 +259,12 @@ const GIT_PUSH_AUDIT_ENTRY_SELECT_SQL: &str = "
     LEFT JOIN git_push_resolution res ON res.push_request_id = r.push_request_id
 ";
 
-/// Metadata about a quarantined predecessor attempt that a
-/// reconciliation row is about to supersede. Built inside the
-/// reconciliation joint TX from a single SELECT so the eligibility
-/// check and the row-copy run from the same snapshot.
+// Check eligibility and copy the original token from the same transaction snapshot.
 struct ReconciliationPredecessor {
-    /// The predecessor's push request id, copied verbatim into the
-    /// reconciliation row so the schema's `same_push` trigger has
-    /// nothing to complain about and the resolution INSERT lands on
-    /// the right push.
+    /// ID of the push being reconciled.
     push_request_id: String,
-    /// The predecessor's captured mint columns. Always present for
-    /// eligible predecessors: `Uncertain` rows carry mint by the v5
-    /// `state != 'uncertain' OR mint_jti IS NOT NULL` CHECK, and
-    /// `Resolved(PostPatchFailure)` rows carry mint by the matching
-    /// `coalesce(outcome, '') != 'post_patch_failure' OR mint_jti IS NOT NULL`
-    /// CHECK.
+    // Both eligible states require all four token fields. Verify them again in
+    // require_mint when reading the row.
     mint_jti: Option<String>,
     mint_app: Option<i64>,
     mint_iat: Option<i64>,
@@ -331,10 +279,7 @@ struct PredecessorMintColumns<'a> {
 }
 
 impl ReconciliationPredecessor {
-    /// Borrow the predecessor's mint columns as a struct of `Some`-only
-    /// fields. The eligibility check guarantees mint is present, but
-    /// the parse boundary still surfaces an `Invariant` error rather
-    /// than panicking if a future schema change weakens the CHECK.
+    /// Borrow the four token fields, reporting an error if any is missing.
     fn require_mint(&self) -> Result<PredecessorMintColumns<'_>, AuditError> {
         let (Some(jti), Some(github_app_id), Some(issued_at), Some(expires_at)) = (
             self.mint_jti.as_deref(),
@@ -355,13 +300,9 @@ impl ReconciliationPredecessor {
     }
 }
 
-/// Look up the predecessor of a reconciliation row inside the joint TX,
-/// verifying it exists, is in an eligible state (`Uncertain` or
-/// `Resolved(PostPatchFailure)`), and has not already been superseded.
-/// The schema's `predecessor_eligible` and supersedes-UNIQUE constraints
-/// catch the same violations as defence in depth, but doing the check
-/// in Rust surfaces a typed `Invariant` error rather than the raw
-/// `RAISE(ABORT)` message.
+/// Load the attempt that a reconciliation would supersede. Check eligibility in
+/// this transaction so the caller gets a specific error if someone has already
+/// reconciled it.
 fn load_reconciliation_predecessor(
     tx: &rusqlite::Transaction<'_>,
     supersedes: ApproveAttemptId,
@@ -423,14 +364,10 @@ fn load_reconciliation_predecessor(
             "reconciliation predecessor has already been superseded",
         ));
     }
-    // An Uncertain row may belong to the currently-running broker (it
-    // is written between TX2 and TX3 of approve_staged_push). Reconciling
-    // such a row before the worker finishes would race the worker's
-    // resolution write — see comment on the boot-observed table in
-    // migration 0004. Require the boot-observed marker, which only boot
-    // reconcile writes, before admitting an Uncertain predecessor.
-    // Resolved(PostPatchFailure) rows are terminal: once TX3 commits the
-    // live broker never touches them again, so no gate is needed.
+    // An uncertain attempt could belong to a worker waiting for GitHub. Only a
+    // startup observation proves that the previous broker stopped. A worker that
+    // recorded PostPatchFailure has already finished, so that case can be
+    // reconciled immediately.
     if position.state == ApproveAttemptStateName::Uncertain {
         let observed: Option<i64> = tx
             .query_row(
@@ -456,6 +393,7 @@ fn load_reconciliation_predecessor(
 }
 
 impl GitPushOutcomeResult {
+    /// Name of the staging result in the audit log.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Denied => "denied",
@@ -477,10 +415,7 @@ impl GitPushOutcomeResult {
 }
 
 impl GitPushResolution {
-    /// The decision kind as stored in `git_push_resolution.decision`.
-    /// Pairs with the four mint columns (`mint_jti`, `mint_github_app_id`,
-    /// `mint_issued_at`, `mint_expires_at`); the schema's trigger enforces
-    /// that the kind and the column-presence shape agree.
+    /// Name of the operator's decision in the audit log, without the token details.
     pub fn kind_str(self) -> &'static str {
         match self {
             Self::Rejected => "rejected",
@@ -488,11 +423,8 @@ impl GitPushResolution {
         }
     }
 
-    /// Reconstruct a resolution from a row's `decision` column and the
-    /// four mint columns. Returns an `Invariant` error if the kind /
-    /// column-presence pairing is corrupt — the SQL trigger normally
-    /// prevents that, but defence in depth at the parse boundary keeps
-    /// downstream code from observing an impossible variant.
+    /// Reconstruct a decision. Every approval must identify a token and every
+    /// rejection must omit all four token fields.
     fn from_row_parts(
         decision: &str,
         mint_jti: Option<String>,

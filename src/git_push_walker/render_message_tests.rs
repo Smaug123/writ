@@ -1,5 +1,5 @@
-//! Example-based tests for replay commit-message rendering and
-//! trailer-block detection.
+//! Check how replay preserves the original commit message and adds trailers,
+//! including when the message already ends in a trailer block.
 
 use super::test_support::*;
 use super::*;
