@@ -160,6 +160,12 @@ impl std::fmt::Debug for GitDataClient {
 /// Why a GitHub Git Database operation failed.
 #[derive(Debug, thiserror::Error)]
 pub enum GitDataError {
+    /// The repository has more branches than writ can handle.
+    #[error("the repository has more than {max} branches")]
+    TooManyBranches { max: usize },
+    /// Branches were created, moved or deleted each time we tried to list them.
+    #[error("the repository's branches kept changing while writ was listing them; try again")]
+    BranchesKeepChanging,
     #[error("GitHub Git Data request failed: {0}")]
     Http(#[from] reqwest::Error),
     #[error("GitHub Git Data API returned {status}: {body}")]
@@ -370,6 +376,38 @@ fn identity_wire(identity: &CommitIdentity) -> CommitIdentityWire<'_> {
     }
 }
 
+/// How many times to list the branches before giving up, if they keep changing.
+const MAX_BRANCH_LISTINGS: usize = 5;
+
+/// The largest page that GitHub allows.
+const BRANCHES_PER_PAGE: usize = 100;
+
+/// The most branches that [`GitDataClient::list_branch_heads`] will list.
+///
+/// Approve passes each branch tip to `git fetch` as an argument of about 105
+/// bytes. macOS limits the arguments to 1 MiB in total, and this many fit.
+pub const MAX_LISTED_BRANCHES: usize = 9_000;
+
+/// Where a branch is on GitHub, or that it doesn't exist.
+///
+/// Compare the state that an operator approved with the current one to find out
+/// whether anything has changed. This works for new branches too, where the
+/// expected state is [`Self::Absent`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BranchState {
+    At(GitObjectId),
+    Absent,
+}
+
+impl std::fmt::Display for BranchState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::At(head) => write!(f, "at {head}"),
+            Self::Absent => f.write_str("absent"),
+        }
+    }
+}
+
 #[derive(serde::Serialize)]
 struct BlobCreateBody {
     content: String,
@@ -453,6 +491,27 @@ struct CommitVerification {
 struct UpdateRefBody<'a> {
     sha: &'a GitObjectId,
     force: bool,
+}
+
+/// The body of `POST /repos/{owner}/{repo}/git/refs`. It contains the full ref
+/// name, without percent-encoding.
+#[derive(serde::Serialize)]
+struct CreateRefBody<'a> {
+    #[serde(rename = "ref")]
+    ref_name: &'a str,
+    sha: &'a GitObjectId,
+}
+
+/// One entry in the response from `GET /repos/{owner}/{repo}/branches`.
+#[derive(serde::Deserialize)]
+struct ListedBranch {
+    name: String,
+    commit: ListedBranchCommit,
+}
+
+#[derive(serde::Deserialize)]
+struct ListedBranchCommit {
+    sha: GitObjectId,
 }
 
 /// `GET /repos/{owner}/{repo}/git/ref/{ref}` response. The wire
