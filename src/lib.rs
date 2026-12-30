@@ -98,6 +98,8 @@ pub mod git_push_objects_cat_file;
 #[cfg(feature = "host")]
 pub mod git_push_promote;
 #[cfg(feature = "host")]
+pub mod git_push_review;
+#[cfg(feature = "host")]
 pub mod git_push_staging;
 #[cfg(feature = "host")]
 pub mod git_push_trailers;

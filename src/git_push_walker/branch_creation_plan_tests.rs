@@ -139,6 +139,28 @@ fn plan(
         ))
 }
 
+/// List what the operator would see if the default branch were at `default`.
+fn list(
+    git: &Path,
+    repo: &Path,
+    ids: &[GitObjectId],
+    tip: usize,
+    default: Option<usize>,
+) -> Vec<GitObjectId> {
+    let default = default.map(|i| ids[i].clone());
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(list_new_commits_via_rev_list(
+            &ids[tip],
+            default.as_slice(),
+            repo,
+            git,
+            TEST_GIT_TIMEOUT,
+            REV_LIST_STDOUT_BYTE_CAP,
+        ))
+        .unwrap()
+}
+
 /// A case that Codex found. Random graphs only hit something like it about once
 /// in 25 tries. `c1` has a later date than all of its descendants. Without the
 /// commit graph, Git stops searching before it discovers that `c8` can reach
@@ -183,6 +205,16 @@ proptest! {
         let new: BTreeSet<usize> = wanted.difference(&published).copied().collect();
 
         let plan = plan(&git, &repo, &ids, tip, &heads);
+
+        // Whichever branch is the default, the operator sees everything that
+        // isn't on it. That includes every commit that we would upload.
+        for default in heads.iter().map(Some).chain([None]) {
+            let shown = list(&git, &repo, &ids, tip, default.copied());
+            let shown: BTreeSet<usize> = shown.iter().map(|id| index[id]).collect();
+            let on_default = reachable(&graph, default.copied());
+            prop_assert_eq!(&shown, &wanted.difference(&on_default).copied().collect());
+            prop_assert!(new.is_subset(&shown));
+        }
 
         if new.is_empty() {
             prop_assert_eq!(

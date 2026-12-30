@@ -1706,6 +1706,13 @@ to `writ_core::git_env` (§5.1)).
 1. **Stage** (`git_push_staging.rs:151`): the guest POST persists `bundle` +
    `entry.json` receipt atomically (scratch → fsync → rename, idempotent by
    `RequestId`). No GitHub contact.
+   **Review.** `writ promote show` prints the commits and patches that the push adds to
+   its branch (`describe_push`), and a code that identifies them (`ReviewCode`). The broker opens an audit session for this, gets a
+   read-only token through the usual policy check, and builds the same temporary
+   repository as approve. It uploads nothing. It fails if the branch has moved,
+   but doesn't check everything that approve does. For example, approve can still refuse
+   the push because of the policy. The CLI prints control characters
+   and invisible characters as codes, because the guest wrote the text.
 2. **Approve** (`git_push_approve.rs`): stand up a fresh `0700` bare staging
    repo, fetch the replay base, unbundle, gate that the tip is a commit, plan the
    walk, replay, re-check the lease. Split at `PreparedApprove::commit` — the only
@@ -1722,6 +1729,20 @@ parsed `StagingCommit`/`StagingTree` + `ParseObjectError`
 (`git_push_walker.rs`); the object-source
 abstraction `trait GitObjectSource` with production `CatFileObjectSource`
 (`git_push_objects_cat_file.rs`).
+
+**Approving what was shown.** For an update, `show` lists the commits that aren't on the
+branch yet. For a new branch, it lists the ones that aren't on the default branch. That
+includes commits from other branches, which don't need uploading. The new branch would
+keep them on GitHub after the other branch is deleted, so the operator has to see them.
+The list always includes every commit that approve would upload.
+
+Approve makes the list again from the current branches on GitHub. If its `ReviewCode`
+differs from the one that the operator sent, approve fails before it uploads anything.
+The operator can skip this check with `--without-review`, and the audit log then says so.
+Just before creating a branch, approve also checks that the default branch hasn't changed
+since it made the list. If somebody changes it between that check and the creation, nobody
+notices. The audit log only says that the review was skipped if the approval succeeds. If
+the operator has to reconcile the result by hand, the log has the reason they give then.
 
 **Updating and creating branches.** A push either updates an existing branch or
 creates a new one. The receipt says which, and the operator approves a change from

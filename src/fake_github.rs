@@ -14,6 +14,7 @@
 //!   we forget to upload something. The response says that a commit is verified
 //!   if it was sent with a signature, and `unsigned` otherwise.
 //! * `GET /repos/{o}/{n}/git/ref/heads/{branch}` returns the branch tip.
+//! * `GET /repos/{o}/{n}` returns the name of the default branch.
 //! * `GET /repos/{o}/{n}/branches` lists every branch, one page at a time.
 //! * `PATCH /repos/{o}/{n}/git/refs/heads/{branch}` moves the branch if the new
 //!   commit descends from the current tip, and otherwise returns 422. Like
@@ -60,6 +61,7 @@ enum ObjectRecord {
 pub(crate) struct GitHubModel {
     objects: HashMap<String, ObjectRecord>,
     refs: HashMap<String, String>,
+    default_branch: String,
     /// Every value each ref has ever held, including the initial seed —
     /// `ref_history` is how the oracle asserts "the branch moved at
     /// most once" without trusting the audit log under test.
@@ -78,6 +80,7 @@ impl GitHubModel {
         Self {
             objects: HashMap::new(),
             refs: HashMap::new(),
+            default_branch: "main".into(),
             ref_history: HashMap::new(),
             requests: Vec::new(),
             delete_while_listing: Vec::new(),
@@ -298,6 +301,18 @@ impl FakeGitHub {
             .mount(&server)
             .await;
 
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/{owner}/{name}")))
+            .respond_with(WithModel(
+                Arc::clone(&model),
+                |model: &mut GitHubModel, _: &Request| {
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({ "default_branch": model.default_branch }))
+                },
+            ))
+            .mount(&server)
+            .await;
+
         let branches_path = format!("/repos/{owner}/{name}/branches");
         Mock::given(method("GET"))
             .and(path(branches_path))
@@ -460,6 +475,24 @@ impl FakeGitHub {
     /// push's `expected_remote_head`) enter the model.
     pub(crate) fn set_ref(&self, branch: &str, sha: &str) {
         self.lock().set_ref(branch, sha);
+    }
+
+    /// Change which branch is the default. It starts off as `main`.
+    pub(crate) fn set_default_branch(&self, branch: &str) {
+        self.default_branch_setter(branch)();
+    }
+
+    /// Return a closure that changes which branch is the default. Use this to
+    /// change it while a handler is running.
+    pub(crate) fn default_branch_setter(&self, branch: &str) -> impl Fn() + Send + Sync + use<> {
+        let model = Arc::clone(&self.model);
+        let branch = branch.to_string();
+        move || model.lock().expect("GitHubModel poisoned").default_branch = branch.clone()
+    }
+
+    /// Delete `branch`, as somebody might do on GitHub.
+    pub(crate) fn delete_branch(&self, branch: &str) {
+        self.lock().refs.remove(branch);
     }
 
     /// Delete one of these branches each time a client starts to list them.

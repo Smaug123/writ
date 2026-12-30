@@ -16,7 +16,9 @@ use crate::git_push_promote::UpdateRefError;
 use crate::git_push_walker::{GitObjectSourceError, ReplayError};
 use crate::github_git_db::{CommitIdentity, GitDataError};
 use crate::signing::WritSigningKey;
-use crate::test_support::{find_in_path, required_tool, rev_parse, run_git, sample_object_id};
+use crate::test_support::{
+    find_in_path, git_stdout, init_test_repo, required_tool, rev_parse, run_git, sample_object_id,
+};
 use crate::vm_git::GitBranchName;
 use crate::vm_git_bundle::{GitCloneBaseUrl, GitCredentialBoundary, GitSecretEnvVar};
 use writ_core::git_env::apply_clean_git_config;
@@ -287,6 +289,8 @@ async fn prepare_and_commit(
         repo,
         branch,
         bundle_tip,
+        RequestId::new(),
+        &Review::Skipped,
         sample_publish_as(),
         &[],
         attempt_id,
@@ -295,6 +299,17 @@ async fn prepare_and_commit(
     Ok(prepared
         .commit(&UncertainAttempt::for_test(attempt_id))
         .await)
+}
+
+/// A repository where the default branch is at `head` and there are no others.
+fn published_at(head: GitObjectId) -> ReplayBase {
+    ReplayBase::PublishedHeads {
+        heads: vec![head.clone()],
+        default: Some(DefaultBranch {
+            name: GitBranchName::new("main").unwrap(),
+            head,
+        }),
+    }
 }
 
 fn ref_response_body(branch: &str, sha: &GitObjectId) -> serde_json::Value {
@@ -667,6 +682,8 @@ async fn prepare_approve_uploads_every_new_object_but_never_patches() {
         &sample_repo().as_repo_ref().clone(),
         &GitBranchName::new("main").unwrap(),
         &child,
+        RequestId::new(),
+        &Review::Skipped,
         sample_publish_as(),
         &[],
         ApproveAttemptId::new(),
@@ -780,6 +797,8 @@ async fn prepare_approve_bounds_a_stalled_cat_file_traversal() {
             &sample_repo().as_repo_ref().clone(),
             &GitBranchName::new("main").unwrap(),
             &child,
+            RequestId::new(),
+            &Review::Skipped,
             sample_publish_as(),
             &[],
             ApproveAttemptId::new(),
@@ -861,6 +880,8 @@ async fn commit_rechecks_lease_and_refuses_when_branch_moved_after_prepare() {
         &sample_repo().as_repo_ref().clone(),
         &branch,
         &child,
+        RequestId::new(),
+        &Review::Skipped,
         sample_publish_as(),
         &[],
         attempt_id,
@@ -929,6 +950,8 @@ async fn commit_under_another_attempts_witness_panics() {
         &sample_repo().as_repo_ref().clone(),
         &GitBranchName::new("main").unwrap(),
         &child,
+        RequestId::new(),
+        &Review::Skipped,
         sample_publish_as(),
         &[],
         ApproveAttemptId::new(),
@@ -1285,10 +1308,7 @@ async fn ensure_private_dir_is_idempotent_and_tightens_mode() {
 #[tokio::test]
 async fn commit_refused_by_a_rival_creation_is_reported_as_an_unconfirmed_ref_write() {
     let (tmp, staging_path, parent, child) = build_real_staging_repo();
-    let staging = StagingRepo::from_path_for_test(
-        staging_path,
-        ReplayBase::PublishedHeads(vec![parent.clone()]),
-    );
+    let staging = StagingRepo::from_path_for_test(staging_path, published_at(parent.clone()));
     let runtime = runtime_pointed_at(tmp.path());
 
     let server = MockServer::start().await;
@@ -1359,8 +1379,7 @@ async fn commit_refused_by_a_rival_creation_is_reported_as_an_unconfirmed_ref_wr
 #[tokio::test]
 async fn creating_a_branch_at_a_published_commit_uploads_nothing_and_creates_the_ref() {
     let (tmp, staging_path, parent, child) = build_real_staging_repo();
-    let staging =
-        StagingRepo::from_path_for_test(staging_path, ReplayBase::PublishedHeads(vec![child]));
+    let staging = StagingRepo::from_path_for_test(staging_path, published_at(child));
     let runtime = runtime_pointed_at(tmp.path());
 
     let server = MockServer::start().await;
@@ -1420,7 +1439,10 @@ async fn a_head_the_clone_origin_lacks_fails_the_fetch() {
     let err = prepare_staging_repo(
         &runtime,
         ApproveAttemptId::new(),
-        ReplayBase::PublishedHeads(vec![origin.prereq().clone(), sample_object_id('c')]),
+        ReplayBase::PublishedHeads {
+            heads: vec![origin.prereq().clone(), sample_object_id('c')],
+            default: None,
+        },
         &sample_repo(),
         &sample_token(),
         &StagedBundle {
@@ -1438,7 +1460,8 @@ async fn a_head_the_clone_origin_lacks_fails_the_fetch() {
 }
 
 /// Branches are listed from the server where the new branch will be created. If
-/// several branches point to the same commit, it is only listed once.
+/// several branches point to the same commit, it is only listed once. The
+/// default branch might not exist.
 #[tokio::test]
 async fn a_new_branch_is_based_on_the_distinct_heads_the_api_lists() {
     let github = crate::fake_github::FakeGitHub::start("owner", "name", 999).await;
@@ -1446,14 +1469,26 @@ async fn a_new_branch_is_based_on_the_distinct_heads_the_api_lists() {
     for (name, head) in [("main", &b), ("release", &a), ("same-as-main", &b)] {
         github.set_ref(name, head.as_str());
     }
-    let base = published_heads(
-        &sample_client(github.uri()),
-        sample_repo().as_repo_ref(),
-        &GitBranchName::new("agent/topic").unwrap(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(base, ReplayBase::PublishedHeads(vec![a, b]));
+    for (default, default_head) in [("main", Some(&b)), ("release", Some(&a)), ("gone", None)] {
+        github.set_default_branch(default);
+        let base = published_heads(
+            &sample_client(github.uri()),
+            sample_repo().as_repo_ref(),
+            &GitBranchName::new("agent/topic").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            base,
+            ReplayBase::PublishedHeads {
+                heads: vec![a.clone(), b.clone()],
+                default: default_head.map(|head| DefaultBranch {
+                    name: GitBranchName::new(default).unwrap(),
+                    head: head.clone(),
+                }),
+            },
+        );
+    }
 }
 
 /// The bundle must contain exactly the commit and branch that the receipt
@@ -1478,10 +1513,7 @@ async fn prepare_refuses_a_bundle_that_does_not_advertise_the_receipts_tip() {
     .unwrap();
 
     let head = origin.prereq().clone();
-    for base in [
-        ReplayBase::ExpectedHead(head.clone()),
-        ReplayBase::PublishedHeads(vec![head]),
-    ] {
+    for base in [ReplayBase::ExpectedHead(head.clone()), published_at(head)] {
         for (branch, tip, advertised) in [
             (NEW_BRANCH, origin.tip(), true),
             // This commit is on GitHub and in the bundle, but isn't the
@@ -1561,4 +1593,52 @@ fn a_branch_named_like_a_commit_id_is_refused() {
     ] {
         check(&name).expect(&name);
     }
+}
+
+/// A merge can throw away the changes from `main` and keep only the agent's
+/// version. The reviewer must see that those changes would be undone.
+#[test]
+fn a_merge_that_undoes_changes_is_shown() {
+    let (_dir, repo, git) = init_test_repo();
+    let commit = |text: &str| {
+        std::fs::write(repo.join("file"), text).unwrap();
+        run_git(&git, &repo, &["add", "file"]);
+        run_git(&git, &repo, &["commit", "--quiet", "-m", text.trim()]);
+        rev_parse(&git, &repo, "HEAD")
+    };
+    let fork = commit("before\n");
+    let published = commit("security fix\n");
+    run_git(
+        &git,
+        &repo,
+        &["checkout", "--quiet", "-b", "agent", fork.as_str()],
+    );
+    run_git(
+        &git,
+        &repo,
+        &["commit", "--quiet", "--allow-empty", "-m", "work"],
+    );
+    run_git(
+        &git,
+        &repo,
+        &[
+            "merge",
+            "--quiet",
+            "--strategy=ours",
+            "-m",
+            "merge",
+            published.as_str(),
+        ],
+    );
+    let tip = rev_parse(&git, &repo, "HEAD");
+
+    let invocation =
+        build_changes_log_invocation(&runtime_pointed_at(&repo), &repo, &tip, &[published]);
+    let args: Vec<&str> = invocation
+        .args()
+        .iter()
+        .map(|arg| arg.to_str().unwrap())
+        .collect();
+    let log = git_stdout(&git, &repo, &args);
+    assert!(log.contains("\n-security fix\n+before"), "{log}");
 }

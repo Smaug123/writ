@@ -448,12 +448,38 @@ fn reject_staged_push_roundtrips() {
 
 #[test]
 fn approve_staged_push_roundtrips() {
-    let msg = ClientMessage::ApproveStagedPush {
+    let request_id = sample_request_id();
+    let code = ReviewCode::new(request_id, &[sample_object_id('c')]);
+    for (review, wire) in [
+        (
+            Review::Reviewed(code.clone()),
+            serde_json::json!({ "reviewed": code }),
+        ),
+        (Review::Skipped, serde_json::json!("skipped")),
+    ] {
+        let msg = ClientMessage::ApproveStagedPush {
+            request_id,
+            operator: "alice".into(),
+            review,
+        };
+        let json = serde_json::to_value(&msg).unwrap();
+        assert_eq!(json["review"], wire);
+        assert_eq!(serde_json::from_value::<ClientMessage>(json).unwrap(), msg);
+    }
+}
+
+/// A client must always say whether the operator reviewed the push. We never
+/// assume it.
+#[test]
+fn approving_without_mentioning_a_review_is_refused() {
+    let mut json = serde_json::to_value(ClientMessage::ApproveStagedPush {
         request_id: sample_request_id(),
         operator: "alice".into(),
-    };
-    let json = serde_json::to_string(&msg).unwrap();
-    assert_eq!(serde_json::from_str::<ClientMessage>(&json).unwrap(), msg);
+        review: Review::Skipped,
+    })
+    .unwrap();
+    json.as_object_mut().unwrap().remove("review").unwrap();
+    serde_json::from_value::<ClientMessage>(json).unwrap_err();
 }
 
 #[test]
@@ -863,6 +889,7 @@ fn staged_push_type_tags() {
     let approve: serde_json::Value = serde_json::to_value(ClientMessage::ApproveStagedPush {
         request_id: sample_request_id(),
         operator: "alice".into(),
+        review: Review::Skipped,
     })
     .unwrap();
     assert_eq!(approve["type"], "approve_staged_push");
@@ -1447,6 +1474,7 @@ fn client_message_variant_name(msg: &ClientMessage) -> &'static str {
         ClientMessage::ListAgentVms { .. } => "ListAgentVms",
         ClientMessage::ListStagedPushes { .. } => "ListStagedPushes",
         ClientMessage::ShowStagedPush { .. } => "ShowStagedPush",
+        ClientMessage::ShowStagedPushChanges { .. } => "ShowStagedPushChanges",
         ClientMessage::RejectStagedPush { .. } => "RejectStagedPush",
         ClientMessage::ApproveStagedPush { .. } => "ApproveStagedPush",
         ClientMessage::ReconcileStagedPush { .. } => "ReconcileStagedPush",
@@ -1458,7 +1486,7 @@ fn client_message_variant_name(msg: &ClientMessage) -> &'static str {
 /// Every variant of `ClientMessage` must appear in this list exactly once;
 /// [`sample_client_messages_cover_every_variant`] checks it against
 /// [`client_message_variant_name`]'s exhaustive `match`.
-const CLIENT_MESSAGE_VARIANT_COUNT: usize = 15;
+const CLIENT_MESSAGE_VARIANT_COUNT: usize = 16;
 
 /// One sample of every `ClientMessage` variant, for properties that must hold
 /// for each of them.
@@ -1512,6 +1540,9 @@ fn sample_client_messages() -> Vec<ClientMessage> {
         ClientMessage::ShowStagedPush {
             request_id: "12345678-1234-1234-1234-123456789012".parse().unwrap(),
         },
+        ClientMessage::ShowStagedPushChanges {
+            request_id: "12345678-1234-1234-1234-123456789012".parse().unwrap(),
+        },
         ClientMessage::RejectStagedPush {
             request_id: "12345678-1234-1234-1234-123456789012".parse().unwrap(),
             operator: "alice".into(),
@@ -1532,6 +1563,7 @@ fn sample_client_messages() -> Vec<ClientMessage> {
         ClientMessage::ApproveStagedPush {
             request_id: "12345678-1234-1234-1234-123456789012".parse().unwrap(),
             operator: "alice".into(),
+            review: Review::Skipped,
         },
         ClientMessage::ReconcileStagedPush {
             request_id: "12345678-1234-1234-1234-123456789012".parse().unwrap(),
@@ -1642,4 +1674,21 @@ fn every_provenance_verdict_roundtrips_under_a_distinct_tag() {
         .map(String::from)
         .collect::<std::collections::BTreeSet<_>>(),
     );
+}
+
+proptest! {
+    /// A patch arrives exactly as it was sent, even if it isn't valid UTF-8.
+    #[test]
+    fn staged_push_changes_keep_every_byte(log in prop::collection::vec(any::<u8>(), 0..64)) {
+        let request_id = "12345678-1234-1234-1234-123456789012".parse().unwrap();
+        let already_published = vec![sample_object_id('c')];
+        let msg = ServerMessage::StagedPushChanges {
+            request_id,
+            log,
+            code: ReviewCode::new(request_id, &already_published),
+            already_published,
+        };
+        let json = serde_json::to_string(&msg).unwrap();
+        prop_assert_eq!(serde_json::from_str::<ServerMessage>(&json).unwrap(), msg);
+    }
 }

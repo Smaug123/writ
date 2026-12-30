@@ -504,6 +504,11 @@ struct CreateRefBody<'a> {
 
 /// One entry in the response from `GET /repos/{owner}/{repo}/branches`.
 #[derive(serde::Deserialize)]
+struct GetRepoResponse {
+    default_branch: String,
+}
+
+#[derive(serde::Deserialize)]
 struct ListedBranch {
     name: String,
     commit: ListedBranchCommit,

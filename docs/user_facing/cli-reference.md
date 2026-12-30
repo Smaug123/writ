@@ -227,9 +227,24 @@ review. Staging leaves the branch on GitHub unchanged.
 | Command | Result |
 | --- | --- |
 | `writ promote list [--session-id <uuid>]` | List pending proposals, oldest first. |
-| `writ promote show <request-id>` | Show the branch, expected and proposed commits, bundle size and audit details. |
-| `writ promote approve <request-id>` | Ask the broker to sign and publish the commits. On success it prints the resulting commit ID on GitHub. |
+| `writ promote show <request-id> [--no-changes]` | Show the branch, expected and proposed commits, bundle size and audit details, followed by the commits and patches that the push adds to the branch, and the command that approves them. This asks GitHub where its branches are, unless you add `--no-changes`. |
+| `writ promote approve <request-id> --reviewed <code>` | Ask the broker to sign and publish the commits. `writ promote show` prints the code. On success this prints the resulting commit ID on GitHub. |
 | `writ promote reject <request-id> --reason <text>` | Record the reason and remove the staged files. |
+
+For a new branch, `show` prints every commit that isn't on the
+repository's default branch. If some of them come from another branch, it
+warns you and lists them. The new branch would keep those commits on
+GitHub even if somebody deletes the other one.
+
+The code makes sure that you only publish commits that you have seen. If
+the push would now add different commits, for example because somebody has
+removed a commit from the default branch, `approve` refuses and publishes
+nothing. Run `show` again to see the new list and get a new code.
+
+`show` can't print more than 1 MiB of commits and patches. To approve a
+larger push, or to approve one without looking at it, use
+`--without-review` instead of `--reviewed <code>`. When the approval
+succeeds, the audit log records that you did this.
 
 If the broker lost contact with GitHub during approval, it may be
 unable to tell whether the branch moved. Check the branch on GitHub

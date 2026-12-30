@@ -10,6 +10,7 @@
 //! may have reached GitHub. The caller records the final result and handles the
 //! staged files.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
@@ -18,15 +19,17 @@ use crate::clean_git::{
     self, CleanGitEnv, CleanGitError, CleanGitInvocation, SMALL_STDOUT_CAP, clean_git_config_env,
 };
 use crate::commit_publisher::PublishAs;
-use crate::core::{ApproveAttemptId, RepoRef};
+use crate::core::{ApproveAttemptId, RepoRef, RequestId};
 use crate::git_push_objects_cat_file::{CatFileObjectSource, OpenError};
 use crate::git_push_promote::{
     CommitError, ExecuteError, ExecuteOutcome, PreparedPromotion, PromoteRuntimeConfig,
     PromotionPlan, commit_prepared_promotion, prepare_promotion,
 };
+use crate::git_push_review::{Review, ReviewCode};
 use crate::git_push_trailers::TrailerSource;
 use crate::git_push_walker::{
-    FastForwardPlanError, REV_LIST_STDOUT_BYTE_CAP, plan_branch_creation_via_rev_list,
+    BranchCreationPlan, FastForwardPlanError, REV_LIST_STDOUT_BYTE_CAP,
+    list_new_commits_via_rev_list, plan_branch_creation_via_rev_list,
     plan_fast_forward_via_rev_list,
 };
 use crate::github_git_db::{BranchState, GitDataClient, GitDataError, GitDataHttp};
@@ -75,6 +78,14 @@ pub enum RunApproveError {
         sha: GitObjectId,
         actual_type: String,
     },
+    #[error(
+        "the commits in this push don't match the ones that you reviewed. Either a branch \
+         on GitHub has changed since then, or the review code is for another push. Nothing \
+         was published. Run `writ promote show` again to see the current commits"
+    )]
+    NotAsReviewed,
+    #[error("could not list the push's changes: {0}")]
+    ChangesLog(#[source] CleanGitError),
     #[error("fast-forward planning against the staging repo failed: {0}")]
     Plan(#[from] FastForwardPlanError),
     #[error("could not open `git cat-file --batch` against the staging repo: {0}")]
@@ -87,6 +98,9 @@ pub enum RunApproveError {
 /// or uploading anything.
 #[derive(Debug, thiserror::Error)]
 pub enum ReplayBaseError {
+    /// We couldn't find out which branch is the default.
+    #[error("could not look up the repository's default branch: {0}")]
+    DefaultBranch(#[source] GitDataError),
     /// We couldn't list the branches that are already on GitHub.
     #[error("could not list the repository's branches: {0}")]
     ListBranches(#[source] GitDataError),
@@ -152,6 +166,9 @@ pub struct PreparedApprove {
     branch: GitBranchName,
     attempt_id: ApproveAttemptId,
     prepared: PreparedPromotion,
+    /// If the operator reviewed a new branch, this is the default branch that we
+    /// compared it with. It must stay the same until we publish.
+    reviewed_against: Option<DefaultBranch>,
 }
 
 impl PreparedApprove {
@@ -176,6 +193,20 @@ impl PreparedApprove {
             self.attempt_id,
             "PATCH authorised by the wrong attempt's Uncertain row",
         );
+        // Uploading can take a while. If somebody has removed a commit from the
+        // default branch in the meantime, the operator might not have seen it.
+        if let Some(DefaultBranch { name, head }) = &self.reviewed_against {
+            let lookup_failed = CommitError::FinalLeaseLookup;
+            let (client, repo) = (&self.client, &self.repo);
+            let default = client.default_branch(repo).await.map_err(lookup_failed)?;
+            let state = client.branch_state(repo, name).await;
+            let state = state.map_err(lookup_failed)?;
+            if default != name.as_str() || state != BranchState::At(head.clone()) {
+                return Err(CommitError::DefaultBranchChanged {
+                    reviewed_against: name.clone(),
+                });
+            }
+        }
         let outcome =
             commit_prepared_promotion(&self.client, &self.repo, &self.branch, self.prepared)
                 .await?;
@@ -209,6 +240,8 @@ pub async fn prepare_approve(
     lease: &BranchState,
     bundle_tip: &GitObjectId,
     bundle_bytes: &[u8],
+    push: RequestId,
+    review: &Review,
     publish_as: PublishAs<'_>,
     trailers: &[TrailerSource],
     attempt_id: ApproveAttemptId,
@@ -217,10 +250,7 @@ pub async fn prepare_approve(
     // installation token belongs to this approval.
     let client = GitDataClient::new(git_data, api_base, token.as_str());
 
-    let base = match lease {
-        BranchState::At(head) => ReplayBase::ExpectedHead(head.clone()),
-        BranchState::Absent => published_heads(&client, repo.as_repo_ref(), branch).await?,
-    };
+    let base = replay_base(&client, repo.as_repo_ref(), branch, lease).await?;
     let bundle = StagedBundle {
         branch,
         tip: bundle_tip,
@@ -235,6 +265,8 @@ pub async fn prepare_approve(
         repo.as_repo_ref(),
         branch,
         bundle_tip,
+        push,
+        review,
         publish_as,
         trailers,
         attempt_id,
@@ -273,6 +305,98 @@ pub async fn prepare_approve(
     result
 }
 
+/// Maximum size of the log that [`describe_push`] returns. We send it as a
+/// single line of JSON, and the socket limits how long a line can be.
+pub const MAX_CHANGES_LOG_BYTES: usize = 1 << 20;
+
+/// What an operator needs to see before approving a push.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PushChanges {
+    /// The commits that the push adds to the branch, with their patches, in the
+    /// format of `git log --patch`.
+    pub log: Vec<u8>,
+    /// Which of those commits GitHub already has on another branch. Approving
+    /// the push doesn't change them.
+    pub already_published: Vec<GitObjectId>,
+    /// Approve needs this, to check that the commits are still the same.
+    pub code: ReviewCode,
+}
+
+/// List the commits that this push adds to its branch. This builds the same
+/// temporary repository as [`prepare_approve`] and lists the commits in the same
+/// way. Nothing is uploaded, so `token` only needs read access.
+///
+/// This fails if the branch has moved, but approve can still refuse the push for
+/// other reasons, such as the policy.
+#[allow(clippy::too_many_arguments)]
+pub async fn describe_push(
+    runtime: &PromoteRuntimeConfig,
+    git_data: &GitDataHttp,
+    api_base: &str,
+    token: &GitSecretValue,
+    repo: &GitCloneRepo,
+    lease: &BranchState,
+    bundle: &StagedBundle<'_>,
+    push: RequestId,
+) -> Result<PushChanges, RunApproveError> {
+    let client = GitDataClient::new(git_data, api_base, token.as_str());
+    let check_branch = async || {
+        let actual = client
+            .branch_state(repo.as_repo_ref(), bundle.branch)
+            .await
+            .map_err(ExecuteError::LeaseLookup)?;
+        if actual == *lease {
+            return Ok(());
+        }
+        Err(RunApproveError::Execute(ExecuteError::ExpectedHeadMoved {
+            expected: lease.clone(),
+            actual,
+        }))
+    };
+    check_branch().await?;
+    let base = replay_base(&client, repo.as_repo_ref(), bundle.branch, lease).await?;
+    // This isn't an approval attempt, but it needs its own directory too, so
+    // make up an ID.
+    let staging =
+        prepare_staging_repo(runtime, ApproveAttemptId::new(), base, repo, token, bundle).await?;
+    let changes = async {
+        verify_bundle_tip_is_commit(runtime, staging.path(), bundle.tip).await?;
+        let plan = plan_promotion(runtime, &staging, bundle.tip).await?;
+        let commits = commits_to_review(runtime, &staging, bundle.tip).await?;
+        let log = clean_git::run_clean_git_capture_stdout(
+            &build_changes_log_invocation(
+                runtime,
+                staging.path(),
+                bundle.tip,
+                staging.base.reviewed_heads(),
+            ),
+            runtime.step_timeout(),
+            MAX_CHANGES_LOG_BYTES,
+            None,
+        )
+        .await
+        .map_err(RunApproveError::ChangesLog)?;
+        let code = ReviewCode::new(push, &commits);
+        Ok::<_, RunApproveError>(PushChanges {
+            log,
+            already_published: already_published(commits, &plan),
+            code,
+        })
+    }
+    .await;
+    if let Err(err) = tokio::fs::remove_dir_all(staging.path()).await {
+        tracing::warn!(
+            error = %err,
+            staging_dir = %staging.path().display(),
+            "staging dir cleanup failed; leaving for manual sweep",
+        );
+    }
+    // Fetching can take a while, so make sure that the branch is still the same.
+    let changes = changes?;
+    check_branch().await?;
+    Ok(changes)
+}
+
 /// Prepare the push using a repository that already contains the expected commit
 /// and the unpacked bundle. The caller manages the repository’s lifetime and
 /// supplies a client authenticated for this attempt.
@@ -284,6 +408,8 @@ pub async fn prepare_approve_with_staging_repo(
     repo: &RepoRef,
     branch: &GitBranchName,
     bundle_tip: &GitObjectId,
+    push: RequestId,
+    review: &Review,
     publish_as: PublishAs<'_>,
     trailers: &[TrailerSource],
     attempt_id: ApproveAttemptId,
@@ -292,31 +418,20 @@ pub async fn prepare_approve_with_staging_repo(
     // target and replay a different object from the one in the receipt.
     verify_bundle_tip_is_commit(runtime, staging.path(), bundle_tip).await?;
 
-    let plan = match &staging.base {
-        ReplayBase::ExpectedHead(expected_remote_head) => PromotionPlan::FastForward {
-            expected_remote_head: expected_remote_head.clone(),
-            plan: plan_fast_forward_via_rev_list(
-                bundle_tip,
-                expected_remote_head,
-                staging.path(),
-                runtime.git_program(),
-                runtime.step_timeout(),
-                REV_LIST_STDOUT_BYTE_CAP,
-            )
-            .await?,
-        },
-        ReplayBase::PublishedHeads(published_heads) => PromotionPlan::CreateBranch(
-            plan_branch_creation_via_rev_list(
-                bundle_tip,
-                published_heads,
-                staging.path(),
-                runtime.git_program(),
-                runtime.step_timeout(),
-                REV_LIST_STDOUT_BYTE_CAP,
-            )
-            .await?,
-        ),
-    };
+    let plan = plan_promotion(runtime, staging, bundle_tip).await?;
+
+    // Check this before uploading anything. Once a commit is on GitHub, people
+    // who can read the repository can look it up by its ID, even if no branch
+    // contains it.
+    match review {
+        Review::Reviewed(code) => {
+            let commits = commits_to_review(runtime, staging, bundle_tip).await?;
+            if ReviewCode::new(push, &commits) != *code {
+                return Err(RunApproveError::NotAsReviewed);
+            }
+        }
+        Review::Skipped => {}
+    }
 
     // `cat_file_timeout` — *not* `step_timeout` — becomes the source's
     // per-object read deadline: the traversal reads a *local* object DB
@@ -382,6 +497,10 @@ pub async fn prepare_approve_with_staging_repo(
         branch: branch.clone(),
         attempt_id,
         prepared: prepared?,
+        reviewed_against: match (review, &staging.base) {
+            (Review::Reviewed(_), ReplayBase::PublishedHeads { default, .. }) => default.clone(),
+            _ => None,
+        },
     })
 }
 
@@ -402,16 +521,43 @@ pub struct StagedBundle<'a> {
 pub enum ReplayBase {
     /// The push updates an existing branch, which is at this commit.
     ExpectedHead(GitObjectId),
-    /// The push creates a branch. This holds the tip of every branch on GitHub,
-    /// without duplicates. It is empty if the repository has no branches.
-    PublishedHeads(Vec<GitObjectId>),
+    /// The push creates a branch.
+    PublishedHeads {
+        /// The tip of every branch on GitHub, without duplicates. This is empty
+        /// if the repository has no branches.
+        heads: Vec<GitObjectId>,
+        /// The default branch, or `None` if it doesn't exist.
+        default: Option<DefaultBranch>,
+    },
+}
+
+/// The repository's default branch and the commit it was at when we looked.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DefaultBranch {
+    pub name: GitBranchName,
+    pub head: GitObjectId,
 }
 
 impl ReplayBase {
     fn heads(&self) -> &[GitObjectId] {
         match self {
             Self::ExpectedHead(head) => std::slice::from_ref(head),
-            Self::PublishedHeads(heads) => heads,
+            Self::PublishedHeads { heads, .. } => heads,
+        }
+    }
+
+    /// The operator doesn't need to see commits that these can reach.
+    ///
+    /// For a new branch, this is only the default branch. If a commit is on some
+    /// other branch, the new branch would keep it on GitHub even if somebody
+    /// deletes the other one, so the operator has to see it.
+    fn reviewed_heads(&self) -> &[GitObjectId] {
+        match self {
+            Self::ExpectedHead(head) => std::slice::from_ref(head),
+            Self::PublishedHeads { default, .. } => default
+                .as_ref()
+                .map(|default| std::slice::from_ref(&default.head))
+                .unwrap_or_default(),
         }
     }
 }
@@ -692,8 +838,88 @@ pub(crate) fn build_fetch_prereq_invocation(
     )
 }
 
-/// List the tip of every branch on GitHub, after checking that `branch` could
-/// be created there.
+/// Find the commits to publish, up to `bundle_tip`.
+async fn plan_promotion(
+    runtime: &PromoteRuntimeConfig,
+    staging: &StagingRepo,
+    bundle_tip: &GitObjectId,
+) -> Result<PromotionPlan, FastForwardPlanError> {
+    Ok(match &staging.base {
+        ReplayBase::ExpectedHead(expected_remote_head) => PromotionPlan::FastForward {
+            expected_remote_head: expected_remote_head.clone(),
+            plan: plan_fast_forward_via_rev_list(
+                bundle_tip,
+                expected_remote_head,
+                staging.path(),
+                runtime.git_program(),
+                runtime.step_timeout(),
+                REV_LIST_STDOUT_BYTE_CAP,
+            )
+            .await?,
+        },
+        ReplayBase::PublishedHeads { heads, .. } => PromotionPlan::CreateBranch(
+            plan_branch_creation_via_rev_list(
+                bundle_tip,
+                heads,
+                staging.path(),
+                runtime.git_program(),
+                runtime.step_timeout(),
+                REV_LIST_STDOUT_BYTE_CAP,
+            )
+            .await?,
+        ),
+    })
+}
+
+/// List the commits that the operator must see before approving the push. They
+/// include every commit that approving it would upload.
+async fn commits_to_review(
+    runtime: &PromoteRuntimeConfig,
+    staging: &StagingRepo,
+    bundle_tip: &GitObjectId,
+) -> Result<Vec<GitObjectId>, FastForwardPlanError> {
+    list_new_commits_via_rev_list(
+        bundle_tip,
+        staging.base.reviewed_heads(),
+        staging.path(),
+        runtime.git_program(),
+        runtime.step_timeout(),
+        REV_LIST_STDOUT_BYTE_CAP,
+    )
+    .await
+}
+
+/// Remove the commits that `plan` uploads, which leaves the ones that GitHub
+/// already has.
+fn already_published(mut commits: Vec<GitObjectId>, plan: &PromotionPlan) -> Vec<GitObjectId> {
+    let uploaded: HashSet<&GitObjectId> = match plan {
+        // The operator only sees commits that aren't on the branch yet, and all
+        // of those are uploaded.
+        PromotionPlan::FastForward { .. } => return Vec::new(),
+        PromotionPlan::CreateBranch(BranchCreationPlan::AlreadyPublished { .. }) => HashSet::new(),
+        PromotionPlan::CreateBranch(BranchCreationPlan::Replay { commits, .. }) => {
+            commits.iter().collect()
+        }
+    };
+    commits.retain(|commit| !uploaded.contains(commit));
+    commits
+}
+
+/// Find the commits that GitHub already has.
+async fn replay_base(
+    client: &GitDataClient,
+    repo: &RepoRef,
+    branch: &GitBranchName,
+    lease: &BranchState,
+) -> Result<ReplayBase, ReplayBaseError> {
+    match lease {
+        BranchState::At(head) => Ok(ReplayBase::ExpectedHead(head.clone())),
+        BranchState::Absent => published_heads(client, repo, branch).await,
+    }
+}
+
+/// List the tip of every branch on GitHub, and find the default one. First check
+/// that `branch` could be created there.
 ///
 /// This uses the same API that will create the branch. The staging repository
 /// fetches from a URL that is configured separately, and that server might have
@@ -706,15 +932,30 @@ async fn published_heads(
     repo: &RepoRef,
     branch: &GitBranchName,
 ) -> Result<ReplayBase, ReplayBaseError> {
+    let default_branch = client
+        .default_branch(repo)
+        .await
+        .map_err(ReplayBaseError::DefaultBranch)?;
     let branches = client
         .list_branch_heads(repo)
         .await
         .map_err(ReplayBaseError::ListBranches)?;
     check_creatable(branch, branches.iter().map(|(name, _)| name.as_str()))?;
+    // If we can't find the default branch, or can't represent its name, then the
+    // operator sees every commit in the push.
+    let default = branches
+        .iter()
+        .find(|(name, _)| *name == default_branch)
+        .and_then(|(name, head)| {
+            Some(DefaultBranch {
+                name: GitBranchName::new(name).ok()?,
+                head: head.clone(),
+            })
+        });
     let mut heads: Vec<GitObjectId> = branches.into_iter().map(|(_, head)| head).collect();
     heads.sort_by(|a, b| a.as_str().cmp(b.as_str()));
     heads.dedup();
-    Ok(ReplayBase::PublishedHeads(heads))
+    Ok(ReplayBase::PublishedHeads { heads, default })
 }
 
 /// Check that `branch` could exist on GitHub alongside the branches in
@@ -747,6 +988,58 @@ fn is_ref_directory_of(outer: &str, inner: &str) -> bool {
     inner
         .strip_prefix(outer)
         .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Build the `git -C <staging_dir> log --patch ... <tip> --not
+/// <reviewed_heads>...` invocation. It prints the same commits that
+/// [`commits_to_review`] lists, oldest first.
+///
+/// The other options make sure that the reader sees everything. They turn off
+/// external diff tools and anything else that could change the output, and print
+/// full file names. Git normally prints no patch for merges. We print one for each
+/// parent, because comparing with only one of them can hide changes. For example, a
+/// merge of `main` can keep the agent's version of every file and undo what `main`
+/// had changed.
+///
+/// Leave out the committer, because approving the push replaces it.
+pub(crate) fn build_changes_log_invocation(
+    runtime: &PromoteRuntimeConfig,
+    staging_dir: &std::path::Path,
+    tip: &GitObjectId,
+    reviewed_heads: &[GitObjectId],
+) -> CleanGitInvocation {
+    let mut args = vec![
+        OsString::from("-C"),
+        staging_dir.as_os_str().to_os_string(),
+        OsString::from("log"),
+    ];
+    args.extend(
+        [
+            "--reverse",
+            "--topo-order",
+            "--format=medium",
+            "--no-color",
+            "--no-decorate",
+            "--no-mailmap",
+            "--no-notes",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--diff-merges=separate",
+            "--stat=1000",
+            "--patch",
+            tip.as_str(),
+            "--not",
+        ]
+        .map(OsString::from),
+    );
+    args.extend(reviewed_heads.iter().map(|head| head.as_str().into()));
+    CleanGitInvocation::new(
+        runtime.git_program().to_path_buf(),
+        args,
+        clean_git_config_env(),
+        Vec::new(),
+    )
 }
 
 /// `git -C <staging_dir> cat-file -t <bundle_tip>`.
