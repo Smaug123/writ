@@ -261,6 +261,26 @@ following sets of flags.
 - If the update did not happen, use `--confirmed-not-applied --detail <text>`.
   You can then retry or reject the push.
 
+### `writ agent interactive --repo <owner/repo> --agent claude|codex --model <model> [--warm none|sources|devshell]`
+
+Start a VM with a clean copy of the repository, and work with the agent in your
+terminal. The agent doesn't ask for permission before running commands, because it can
+only affect the VM. It knows how to stage a push, which you can then review with
+`writ promote show` and publish with `writ promote approve`.
+
+When the agent exits, you are asked whether to stop the VM. Stopping it deletes any work
+that hasn't been pushed. If you say no or close the terminal, the VM keeps running.
+
+`--label` and `--workspace` work as they do for `writ agent run`. This command runs
+Apple's `container` program directly. If it isn't on your `PATH`, use `--container` to
+say where it is. `writ agent attach` has the same option.
+
+### `writ agent attach <session-id>`
+
+Go back to a VM that `writ agent interactive` started. This starts a new agent in the
+same directory. In Claude Code, use `/resume` to continue the earlier conversation. Use
+`writ agent-vm list` to find the session ID.
+
 ### Exit codes
 
 A successful command exits with status 0. A failed request, denial or

@@ -144,6 +144,14 @@ enum AgentCmd {
         #[arg(long, hide = true)]
         fake_agent: Option<PathBuf>,
     },
+    /// Run the agent's interactive interface in this terminal and directory.
+    /// `writ agent interactive` on the host runs this.
+    Interactive {
+        #[arg(long, value_parser = parse_agent_kind)]
+        agent: AgentKind,
+        #[arg(long)]
+        model: String,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, clap::ValueEnum)]
@@ -264,6 +272,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .await?;
             }
+            AgentCmd::Interactive { agent, model } => {
+                use std::os::unix::process::CommandExt;
+                if agent == AgentKind::Claude {
+                    let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
+                    skip_claude_onboarding(Path::new(&home), &std::env::current_dir()?)?;
+                }
+                let error = interactive_command(agent, &model, &config).exec();
+                return Err(format!("cannot start {agent}: {error}").into());
+            }
         },
     }
     Ok(())
@@ -361,7 +378,7 @@ fn claude_process_plan(
     model: &str,
     config: &VmClientConfig,
 ) -> Result<AgentProcessPlan, Box<dyn std::error::Error>> {
-    Ok(AgentProcessPlan::new(
+    let plan = AgentProcessPlan::new(
         run_id,
         "claude",
         [
@@ -379,29 +396,73 @@ fn claude_process_plan(
         ],
     )?
     .with_env_remove(VM_BROKER_URL_ENV)
-    .with_env_remove(VM_BROKER_TOKEN_ENV)
-    .with_env_remove("ANTHROPIC_API_KEY")
-    .with_env_remove("CLAUDE_CODE_OAUTH_TOKEN")
-    // The broker serves Anthropic under its own namespace: `/v1/models` is a
-    // real endpoint of both vendor APIs, so a shared namespace made one proxy
-    // shadow the other. The SDK appends `/v1/...` to this base.
-    .with_env(
-        "ANTHROPIC_BASE_URL",
-        anthropic_proxy_base_url(config.broker_url().as_str()),
-    )
-    .with_env("ANTHROPIC_AUTH_TOKEN", config.bearer_token().as_str())
-    .with_env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
-    // The guest image installs the upstream claude binary directly, without
-    // the nixpkgs wrapper that normally pins these. The VM has no outbound
-    // network beyond the broker, so any auto-update or install check just
-    // wastes time blocking on a connection it cannot make.
-    .with_env("DISABLE_AUTOUPDATER", "1")
-    .with_env("DISABLE_INSTALLATION_CHECKS", "1")
-    // Claude Code refuses --permission-mode bypassPermissions under uid 0
-    // unless the process is explicitly marked as sandboxed. The guest image
-    // currently runs this adapter as root, so without IS_SANDBOX=1 the
-    // child exits before it can run any tool calls.
-    .with_env("IS_SANDBOX", "1"))
+    .with_env_remove(VM_BROKER_TOKEN_ENV);
+    Ok(with_agent_env(plan, claude_env(config)))
+}
+
+/// Environment variables to set and remove before starting an agent.
+struct AgentEnv {
+    remove: Vec<&'static str>,
+    set: Vec<(&'static str, String)>,
+}
+
+fn with_agent_env(plan: AgentProcessPlan, env: AgentEnv) -> AgentProcessPlan {
+    let plan = env
+        .remove
+        .into_iter()
+        .fold(plan, AgentProcessPlan::with_env_remove);
+    env.set
+        .into_iter()
+        .fold(plan, |plan, (key, value)| plan.with_env(key, value))
+}
+
+fn claude_env(config: &VmClientConfig) -> AgentEnv {
+    AgentEnv {
+        remove: vec!["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"],
+        set: vec![
+            // Anthropic and OpenAI both have an endpoint called `/v1/models`,
+            // so the broker serves them under different prefixes. The SDK adds
+            // `/v1/...` to this URL.
+            (
+                "ANTHROPIC_BASE_URL",
+                anthropic_proxy_base_url(config.broker_url().as_str()),
+            ),
+            (
+                "ANTHROPIC_AUTH_TOKEN",
+                config.bearer_token().as_str().into(),
+            ),
+            ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1".into()),
+            // The VM can only reach the broker, so checking for updates would
+            // just waste time. The nixpkgs version of Claude Code normally sets
+            // these variables, but the VM image uses the original binary.
+            ("DISABLE_AUTOUPDATER", "1".into()),
+            ("DISABLE_INSTALLATION_CHECKS", "1".into()),
+            // The agent runs as root in the VM. Claude Code refuses to skip its
+            // permission prompts as root unless this is set.
+            ("IS_SANDBOX", "1".into()),
+        ],
+    }
+}
+
+/// Make codex use the broker as its API server. Codex sends the broker's token
+/// as an API key, read from `OPENAI_API_KEY`. The broker replaces it with the
+/// real ChatGPT credentials, so codex never needs to log in.
+///
+/// The broker doesn't support WebSockets. Without `supports_websockets=false`,
+/// codex spends about 50 seconds trying them first.
+fn codex_provider_args(config: &VmClientConfig) -> Vec<OsString> {
+    let openai_base_url = openai_proxy_base_url(config.broker_url().as_str());
+    [
+        "model_providers.writ-broker.name=\"writ broker\"".to_string(),
+        format!("model_providers.writ-broker.base_url=\"{openai_base_url}\""),
+        "model_providers.writ-broker.wire_api=\"responses\"".to_string(),
+        "model_providers.writ-broker.env_key=\"OPENAI_API_KEY\"".to_string(),
+        "model_providers.writ-broker.supports_websockets=false".to_string(),
+        "model_provider=\"writ-broker\"".to_string(),
+    ]
+    .into_iter()
+    .flat_map(|setting| ["--config".into(), setting.into()])
+    .collect()
 }
 
 fn codex_process_plan(
@@ -409,59 +470,103 @@ fn codex_process_plan(
     model: &str,
     config: &VmClientConfig,
 ) -> Result<AgentProcessPlan, Box<dyn std::error::Error>> {
-    // Configure codex to treat the broker as an API-key-style provider:
-    // `env_key="OPENAI_API_KEY"` makes codex read the broker bearer from
-    // the env and send it as `Authorization: Bearer …`. The broker
-    // performs the real ChatGPT-OAuth swap on the host side
-    // (`Authorization`, `ChatGPT-Account-ID`, `X-OpenAI-Fedramp` are all
-    // injected upstream by `VmHttpOpenAiProxyService`). Inside the VM
-    // codex never goes down the ChatGPT-auth path and never tries to
-    // refresh against `auth.openai.com` (which we couldn't reach
-    // anyway).
-    //
-    // We set `supports_websockets=false` because the broker exposes
-    // HTTP only; letting codex try wss:// first just wastes ~50s on
-    // retries.
-    let openai_base_url = openai_proxy_base_url(config.broker_url().as_str());
-    let provider_name_arg = "model_providers.writ-broker.name=\"writ broker\"";
-    let provider_base_url_arg =
-        format!("model_providers.writ-broker.base_url=\"{openai_base_url}\"");
-    let provider_wire_api_arg = "model_providers.writ-broker.wire_api=\"responses\"";
-    let provider_env_key_arg = "model_providers.writ-broker.env_key=\"OPENAI_API_KEY\"";
-    let provider_supports_ws_arg = "model_providers.writ-broker.supports_websockets=false";
-    let model_provider_arg = "model_provider=\"writ-broker\"";
-    Ok(AgentProcessPlan::new(
-        run_id,
-        "codex",
-        [
-            OsString::from("exec"),
-            OsString::from("--model"),
-            OsString::from(model),
-            OsString::from("--config"),
-            OsString::from("model_reasoning_effort=low"),
-            OsString::from("--config"),
-            OsString::from("web_search=disabled"),
-            OsString::from("--config"),
-            OsString::from("tools.view_image=false"),
-            OsString::from("--config"),
-            OsString::from(provider_name_arg),
-            OsString::from("--config"),
-            OsString::from(provider_base_url_arg),
-            OsString::from("--config"),
-            OsString::from(provider_wire_api_arg),
-            OsString::from("--config"),
-            OsString::from(provider_env_key_arg),
-            OsString::from("--config"),
-            OsString::from(provider_supports_ws_arg),
-            OsString::from("--config"),
-            OsString::from(model_provider_arg),
-            OsString::from("--json"),
-            OsString::from("-"),
-        ],
-    )?
-    .with_env_remove(VM_BROKER_URL_ENV)
-    .with_env_remove(VM_BROKER_TOKEN_ENV)
-    .with_env("OPENAI_API_KEY", config.bearer_token().as_str()))
+    let mut args: Vec<OsString> = [
+        "exec",
+        "--model",
+        model,
+        "--config",
+        "model_reasoning_effort=low",
+        "--config",
+        "web_search=disabled",
+        "--config",
+        "tools.view_image=false",
+    ]
+    .map(Into::into)
+    .into();
+    args.extend(codex_provider_args(config));
+    args.extend(["--json", "-"].map(Into::into));
+    Ok(AgentProcessPlan::new(run_id, "codex", args)?
+        .with_env_remove(VM_BROKER_URL_ENV)
+        .with_env_remove(VM_BROKER_TOKEN_ENV)
+        .with_env("OPENAI_API_KEY", config.bearer_token().as_str()))
+}
+
+/// What to tell an interactive agent about the VM. Keep it short, because the
+/// repository has its own instructions and the agent can ask the user.
+const INTERACTIVE_INSTRUCTIONS: &str = "You are in a disposable VM with no network \
+    except a broker on the host. `git push` does not work here. To publish commits, run \
+    `writ-vm git push <owner/repo> --branch <branch> --new-head <full commit id> \
+    --workdir <checkout>` with `--create-branch` if the branch is not on GitHub yet, or \
+    `--expected-remote-head <full commit id>` if it is. The push then waits for the \
+    user to review it on the host, so say when you have made one.";
+
+/// Start the agent's own interface in this terminal.
+///
+/// Unlike `agent run`, this leaves the broker's address and token in the
+/// environment, so that the agent can run `writ-vm git push`. The agent already
+/// has the token anyway, because it uses it as an API key.
+fn interactive_command(
+    agent: AgentKind,
+    model: &str,
+    config: &VmClientConfig,
+) -> std::process::Command {
+    let mut command = match agent {
+        AgentKind::Claude => {
+            let mut command = std::process::Command::new("claude");
+            command.args(["--model", model, "--permission-mode", "bypassPermissions"]);
+            command.args(["--append-system-prompt", INTERACTIVE_INSTRUCTIONS]);
+            let env = claude_env(config);
+            for key in env.remove {
+                command.env_remove(key);
+            }
+            command.envs(env.set);
+            command
+        }
+        AgentKind::Codex => {
+            let mut command = std::process::Command::new("codex");
+            command.args([
+                "--model",
+                model,
+                "--dangerously-bypass-approvals-and-sandbox",
+            ]);
+            command.args(codex_provider_args(config));
+            // TOML accepts all of JSON's string escapes.
+            let instructions = serde_json::Value::from(INTERACTIVE_INSTRUCTIONS);
+            command.args([
+                "--config",
+                &format!("developer_instructions={instructions}"),
+            ]);
+            command.env("OPENAI_API_KEY", config.bearer_token().as_str());
+            command
+        }
+    };
+    // `writ-vm git push` reads these. We may have been given the values as
+    // command-line options instead.
+    command.env(VM_BROKER_URL_ENV, config.broker_url().as_str());
+    command.env(VM_BROKER_TOKEN_ENV, config.bearer_token().as_str());
+    // Set a name and email address so that Git doesn't refuse to commit. The
+    // broker sets its own committer when it publishes.
+    for role in ["AUTHOR", "COMMITTER"] {
+        command.env(format!("GIT_{role}_NAME"), "writ agent");
+        command.env(format!("GIT_{role}_EMAIL"), "agent@writ.invalid");
+    }
+    command
+}
+
+/// Claude Code asks for a theme when it first starts on a new machine, and
+/// whether to trust the directory. Answer those questions in advance, because
+/// every VM is a new machine. Don't change any settings that already exist.
+fn skip_claude_onboarding(home: &Path, workspace: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+    let state = serde_json::json!({
+        "hasCompletedOnboarding": true,
+        "projects": { workspace.to_string_lossy(): { "hasTrustDialogAccepted": true } },
+    });
+    match std::fs::File::create_new(home.join(".claude.json")) {
+        Ok(mut file) => file.write_all(state.to_string().as_bytes()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 impl From<WorkspaceWarmArg> for WorkspaceWarmMode {
@@ -858,5 +963,84 @@ mod tests {
                 "expected {key} to be removed from the Codex child env",
             );
         }
+    }
+
+    #[test]
+    fn an_interactive_agent_reaches_the_broker_and_can_push() {
+        let config = VmClientConfig::new("http://192.168.252.1:49152/", "writ-vm-secret").unwrap();
+        for (agent, model, credential) in [
+            (AgentKind::Claude, "claude-opus-5-6", "ANTHROPIC_AUTH_TOKEN"),
+            (AgentKind::Codex, "gpt-6-astra", "OPENAI_API_KEY"),
+        ] {
+            let command = interactive_command(agent, model, &config);
+            assert_eq!(command.get_program(), agent.as_str());
+            let args: Vec<_> = command.get_args().map(|a| a.to_str().unwrap()).collect();
+            assert_eq!(args[..2], ["--model", model]);
+            assert!(!args.contains(&"exec") && !args.contains(&"--print"));
+            assert!(
+                args.iter().any(|a| a.contains("writ-vm git push")),
+                "{agent} is not told how to publish: {args:?}",
+            );
+            let env: std::collections::HashMap<_, _> = command.get_envs().collect();
+            assert_eq!(
+                env[std::ffi::OsStr::new(credential)],
+                Some(std::ffi::OsStr::new("writ-vm-secret")),
+            );
+            for (key, value) in [
+                (VM_BROKER_URL_ENV, config.broker_url().as_str()),
+                (VM_BROKER_TOKEN_ENV, "writ-vm-secret"),
+            ] {
+                assert_eq!(
+                    env.get(std::ffi::OsStr::new(key)),
+                    Some(&Some(std::ffi::OsStr::new(value))),
+                );
+            }
+        }
+    }
+
+    /// We tell the agent to run a particular push command. Check that `writ-vm`
+    /// accepts it.
+    #[test]
+    fn the_push_an_interactive_agent_is_told_about_parses() {
+        let told = INTERACTIVE_INSTRUCTIONS;
+        let start = told.find("writ-vm git push").unwrap();
+        let push = &told[start..start + told[start..].find('`').unwrap()];
+        let push = push
+            .replace("<owner/repo>", "o/r")
+            .replace("<branch>", "b")
+            .replace(
+                "<full commit id>",
+                "0000000000000000000000000000000000000001",
+            )
+            .replace("<checkout>", ".");
+        for lease in [
+            vec!["--create-branch"],
+            vec![
+                "--expected-remote-head",
+                "0000000000000000000000000000000000000002",
+            ],
+        ] {
+            let flag = lease[0];
+            assert!(told.contains(flag));
+            let args = push.split_whitespace().chain(lease);
+            Args::try_parse_from(args).unwrap_or_else(|e| panic!("{flag}: {e}"));
+        }
+    }
+
+    #[test]
+    fn claude_onboarding_is_skipped_once_and_never_overwritten() {
+        let home = tempfile::tempdir().unwrap();
+        let state = home.path().join(".claude.json");
+        skip_claude_onboarding(home.path(), Path::new("/workspace/writ")).unwrap();
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+        assert_eq!(written["hasCompletedOnboarding"], true);
+        assert_eq!(
+            written["projects"]["/workspace/writ"]["hasTrustDialogAccepted"],
+            true
+        );
+        std::fs::write(&state, "mine").unwrap();
+        skip_claude_onboarding(home.path(), Path::new("/workspace/writ")).unwrap();
+        assert_eq!(std::fs::read_to_string(&state).unwrap(), "mine");
     }
 }
