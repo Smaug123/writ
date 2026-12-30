@@ -209,7 +209,7 @@ To run an agent in a VM, add `agent_vm` at the top level of
     "subnet_index_max": 252,
     "container": "container",
     "sudo": "sudo",
-    "pf_helper": "/abs/path/to/writ-agent-vm-pf-helper",
+    "pf_helper": "/usr/local/libexec/writ-agent-vm-pf-helper",
     "state_dir": "/abs/path/to/writ/agent-vm-state",
     "ipv6_mode": "ipv4_only_no_guest_ipv6",
     "image": "writ-agent-vm-guest:latest",
@@ -268,11 +268,24 @@ Leave [broker placement](configuration.md#broker-placement) at its
 default so the daemon can start new sessions.
 
 1. **`pf_helper`** is the absolute path to `writ-agent-vm-pf-helper`.
-   Build it with `cargo build --release -p writ --bin writ-agent-vm-pf-helper`.
-   Install the helper in a directory where only root can replace it.
-   Check that the account running `writd` can run the installed helper
-   through `sudo`. The helper loads each session’s rules under
-   `writ/session/*` in the host’s PF ruleset.
+   Build and install it from the account that runs `writd`. The script
+   asks for your password.
+
+   ```sh
+   cargo build --release -p writ --bin writ-agent-vm-pf-helper
+   scripts/install-pf-helper.sh
+   ```
+   This puts the helper in `/usr/local/libexec`, where only root can
+   change it, and adds a `sudo` rule so that `writd` can run it without a
+   password. Don't write such a rule for a copy in your home directory or
+   in `target/`. Any program running as you could overwrite that copy and
+   become root.
+
+   If you already have a `sudo` rule for the helper, remove it. The script
+   only replaces the one in `/etc/sudoers.d/writ-pf-helper`.
+
+   The helper loads each session’s rules under `writ/session/*` in the
+   host’s PF ruleset.
 
    PF reads the rules from top to bottom. An earlier `quick` rule could
    allow a packet before PF reaches the session rules.
@@ -332,10 +345,11 @@ default so the daemon can start new sessions.
    directory. Check both with `ls -le`. An ACL can grant write access
    even when the mode bits say otherwise.
 
-   Run `sudo writ-agent-vm-pf-helper preflight` to check the policy file
-   and PF configuration without starting a VM. It prints a JSON report
-   or exits with an error if it cannot load the policy. Upgrade the
-   helper and `writd` together so they use the same protocol.
+   Run `sudo /usr/local/libexec/writ-agent-vm-pf-helper preflight` to
+   check the policy file and PF configuration without starting a VM. It prints a JSON report
+   or exits with an error if it cannot load the policy. When you
+   upgrade writ, run the install script again, because the helper and
+   `writd` must use the same protocol.
 2. **`image`** names the guest image. On macOS, run
    `writ agent-vm build-image` from the workspace root to build the
    image and load it into `container`. The example uses
