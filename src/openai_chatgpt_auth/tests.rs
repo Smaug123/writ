@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use base64::Engine as _;
 use proptest::prelude::*;
 use serde_json::json;
 use wiremock::matchers::{header, method, path};

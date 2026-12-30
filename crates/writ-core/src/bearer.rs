@@ -16,7 +16,7 @@ mod tests {
         (b'a'..=b'z')
             .chain(b'A'..=b'Z')
             .chain(b'0'..=b'9')
-            .chain([b'-', b'.', b'_', b'~'])
+            .chain(*b"-._~")
             .collect()
     }
 
