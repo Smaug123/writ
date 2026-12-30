@@ -62,10 +62,21 @@ pub const CLEAN_GIT_CONFIG_ENV: [(&str, &str); 9] = [
 /// and global configuration, inherited Git configuration overrides, home directory
 /// lookups via `HOME` and automatic maintenance.
 ///
-/// The returned command can be used immediately, for example
-/// `apply_clean_git_config(&mut command).arg("fetch")`. Other variables, including
-/// `GIT_DIR` and `GIT_WORK_TREE`, are preserved. Call `env_clear` first if the
-/// child must start with an empty environment.
+/// Git still inherits other variables, including `GIT_DIR` and `GIT_WORK_TREE`.
+/// If you want to clear the inherited environment, call `env_clear` first.
+/// Calling it afterwards would erase the settings this function adds.
+///
+/// For example, prepare a fetch in the current checkout even if the parent
+/// process has set `GIT_DIR` to point to another repository.
+///
+/// ```
+/// use std::process::Command;
+/// use writ_core::git_env::apply_clean_git_config;
+///
+/// let mut git = Command::new("git");
+/// git.env_clear();
+/// apply_clean_git_config(&mut git).arg("fetch");
+/// ```
 pub fn apply_clean_git_config(command: &mut std::process::Command) -> &mut std::process::Command {
     for (name, value) in CLEAN_GIT_CONFIG_ENV {
         command.env(name, value);
@@ -112,11 +123,8 @@ pub fn apply_git_config_denials_async(
 mod tests {
     use super::*;
 
-    /// Locate `git` on `PATH`, or `None` where there is none — the tests that
-    /// ask real git a question skip rather than fail so the suite stays
-    /// portable.
-    /// A scratch directory named after the test that owns it, so parallel tests
-    /// in this module cannot collide on one pid-derived name.
+    /// Create an empty directory for this test. Give each parallel test a
+    /// different `label` so they can share a process without sharing files.
     fn scratch(label: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("writ-git-env-{label}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
