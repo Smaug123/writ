@@ -17,7 +17,7 @@
 //! update the branch. A signing or verification failure stops the replay before
 //! that update.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::Path;
 use std::time::Duration;
@@ -33,6 +33,11 @@ use crate::github_git_db::{
 };
 use crate::signing::WritSigningKey;
 use crate::vm_git::{GitObjectId, GitObjectIdError};
+
+/// How many of the commits that a push builds on to pass to Git when we list its
+/// files. The guest controls how many there are, and a command line has a limited
+/// length. Leaving some out only means that we might upload more than necessary.
+const MAX_BOUNDARY_ARGS: usize = 1000;
 
 /// Maximum output the broker accepts from `git rev-list --boundary`. The guest
 /// controls the history, so reject an oversized listing before trying to use a
@@ -131,11 +136,19 @@ pub enum GitObjectSourceError {
 /// Look up the GitHub object ID for each original bundle ID. Replaying a commit
 /// can change its ID, so subsequent commits need this mapping when naming their
 /// parents.
+///
+/// Files and directories keep the same ID on GitHub, because the ID is a hash
+/// of the contents. The planner lists the ones that GitHub might not have. All
+/// the others map to themselves and don't need uploading.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ShaMap {
     blobs: HashMap<GitObjectId, GitObjectId>,
     trees: HashMap<GitObjectId, GitObjectId>,
     commits: HashMap<GitObjectId, GitObjectId>,
+    /// Files and directories that GitHub might not have. It has everything else
+    /// in the bundle. If this is `None`, we don't know what GitHub has, so
+    /// upload everything.
+    unpublished: Option<HashSet<GitObjectId>>,
 }
 
 impl ShaMap {
@@ -150,15 +163,32 @@ impl ShaMap {
         self.commits.insert(sha.clone(), sha);
     }
 
-    /// Look up the App-side SHA for a blob seen during walk. `None`
-    /// means the blob has not been uploaded yet.
-    pub fn blob(&self, bundle: &GitObjectId) -> Option<&GitObjectId> {
-        self.blobs.get(bundle)
+    /// Record that GitHub has every file and directory in the bundle except for
+    /// the ones in `unpublished`. If `unpublished` includes something that
+    /// GitHub does have, we upload it unnecessarily. If something is missing
+    /// from it, GitHub will reject the directory that uses it.
+    fn seed_published_except(&mut self, unpublished: HashSet<GitObjectId>) {
+        self.unpublished = Some(unpublished);
     }
 
-    /// Look up the App-side SHA for a tree seen during walk.
-    pub fn tree(&self, bundle: &GitObjectId) -> Option<&GitObjectId> {
-        self.trees.get(bundle)
+    fn is_published(&self, bundle: &GitObjectId) -> bool {
+        self.unpublished
+            .as_ref()
+            .is_some_and(|unpublished| !unpublished.contains(bundle))
+    }
+
+    /// Look up the GitHub ID of a blob, or `None` if it still needs uploading.
+    pub fn blob<'a>(&'a self, bundle: &'a GitObjectId) -> Option<&'a GitObjectId> {
+        self.blobs
+            .get(bundle)
+            .or_else(|| self.is_published(bundle).then_some(bundle))
+    }
+
+    /// Look up the GitHub ID of a tree, or `None` if it still needs uploading.
+    pub fn tree<'a>(&'a self, bundle: &'a GitObjectId) -> Option<&'a GitObjectId> {
+        self.trees
+            .get(bundle)
+            .or_else(|| self.is_published(bundle).then_some(bundle))
     }
 
     /// Look up the App-side SHA for a commit (either seeded or
@@ -172,12 +202,14 @@ impl ShaMap {
         self.commits.len()
     }
 
-    /// Number of blobs with a known GitHub ID.
+    /// Number of blobs uploaded. This doesn't count the ones that GitHub
+    /// already had.
     pub fn blob_count(&self) -> usize {
         self.blobs.len()
     }
 
-    /// Number of trees with a known GitHub ID.
+    /// Number of trees uploaded. This doesn't count the ones that GitHub
+    /// already had.
     pub fn tree_count(&self) -> usize {
         self.trees.len()
     }
@@ -209,14 +241,15 @@ pub enum ReplayError {
 
 /// Recreate a nonempty sequence of commits on GitHub. Supply the commits
 /// reachable from the bundle tip in parent-first order. Each parent must occur
-/// earlier in the list or already have an entry in `seed`.
+/// earlier in the list or already have an entry in `seed`. Files and
+/// directories that `seed` says are on GitHub aren't uploaded again.
 ///
 /// Append the supplied trailers to each message. With a signing key, sign each
 /// new commit and require GitHub to confirm verification. Without a key, upload
 /// unsigned commits.
 ///
-/// Return the GitHub ID of the last commit and the complete object map. The
-/// caller decides when to update the branch.
+/// Return the GitHub ID of the last commit, and the IDs of all the objects that
+/// we uploaded. The caller decides when to update the branch.
 pub async fn replay_commits<S: GitObjectSource>(
     client: &GitDataClient,
     repo: &RepoRef,
@@ -245,6 +278,8 @@ pub async fn replay_commits<S: GitObjectSource>(
         "replay_commits pre-condition: commits is non-empty; \
          the caller produced this list from rev-list and must not call us with an empty list",
     );
+    // This only described the files in `commits`, so it would be wrong for others.
+    map.unpublished = None;
     Ok((final_sha, map))
 }
 
@@ -464,15 +499,12 @@ pub enum FastForwardPlanError {
          the planner"
     )]
     ShallowStagingRepo { staging_repo: String },
-    /// `git rev-list --boundary` wrote more than `cap` bytes before the broker
-    /// stopped draining it and killed the process group. The output is one
-    /// object id per line and the planner allocates one object per line, so a
-    /// guest-controlled bundle that packs a pathological commit count could
-    /// otherwise drive broker memory unbounded. The walk is refused; `cap` is
-    /// the byte bound that was exceeded.
+    /// `git rev-list` printed more than `cap` bytes, so the broker stopped
+    /// reading and killed it. It prints one ID per line. The guest controls how
+    /// many there are, so without a limit it could use up the broker's memory.
     #[error(
-        "`git rev-list --boundary` output exceeded the {cap}-byte cap; the bundle describes \
-         too many commits to replay and the walk was refused"
+        "`git rev-list` output exceeded the {cap}-byte cap; the bundle describes \
+         too many commits or objects to replay and the walk was refused"
     )]
     RevListOutputTooLarge { cap: usize },
 }
@@ -496,15 +528,15 @@ pub async fn plan_fast_forward_via_rev_list(
     step_timeout: Duration,
     stdout_byte_cap: usize,
 ) -> Result<FastForwardPlan, FastForwardPlanError> {
-    let (commits, boundaries) = rev_list_past(
+    let walk = RevListWalk {
         bundle_tip,
-        std::slice::from_ref(expected_remote_head),
+        baselines: std::slice::from_ref(expected_remote_head),
         staging_repo,
         git_program,
         step_timeout,
         stdout_byte_cap,
-    )
-    .await?;
+    };
+    let (commits, boundaries) = walk.new_commits().await?;
 
     let diverged = || FastForwardPlanError::DivergedHistory {
         expected_remote_head: expected_remote_head.as_str().to_string(),
@@ -534,7 +566,7 @@ pub async fn plan_fast_forward_via_rev_list(
 
     Ok(FastForwardPlan::Replay {
         commits,
-        seed: seed_from_boundaries(boundaries),
+        seed: walk.seed(boundaries).await?,
     })
 }
 
@@ -572,15 +604,15 @@ pub async fn plan_branch_creation_via_rev_list(
     step_timeout: Duration,
     stdout_byte_cap: usize,
 ) -> Result<BranchCreationPlan, FastForwardPlanError> {
-    let (commits, boundaries) = rev_list_past(
+    let walk = RevListWalk {
         bundle_tip,
-        published_heads,
+        baselines: published_heads,
         staging_repo,
         git_program,
         step_timeout,
         stdout_byte_cap,
-    )
-    .await?;
+    };
+    let (commits, boundaries) = walk.new_commits().await?;
     if commits.is_empty() {
         return Ok(BranchCreationPlan::AlreadyPublished {
             tip: bundle_tip.clone(),
@@ -593,76 +625,117 @@ pub async fn plan_branch_creation_via_rev_list(
     }
     Ok(BranchCreationPlan::Replay {
         commits,
-        seed: seed_from_boundaries(boundaries),
+        seed: walk.seed(boundaries).await?,
     })
 }
 
-/// These commits are already on GitHub, so each one maps to itself.
-fn seed_from_boundaries(boundaries: Vec<GitObjectId>) -> ShaMap {
-    let mut seed = ShaMap::new();
-    for boundary in boundaries {
-        seed.seed_commit_identity(boundary);
-    }
-    seed
-}
-
-/// List the commits that `bundle_tip` can reach and none of the baselines can,
-/// parents first. Also return the commits just outside that list, which are the
-/// parents that GitHub already has.
-///
-/// Each baseline must be reachable from a ref in `staging_repo`, so that it is
-/// included in the commit graph. Otherwise the result can depend on commit
-/// dates.
-async fn rev_list_past(
-    bundle_tip: &GitObjectId,
-    baselines: &[GitObjectId],
-    staging_repo: &Path,
-    git_program: &Path,
+/// Ask Git what `bundle_tip` can reach that none of the baselines can. Both
+/// planners use this.
+struct RevListWalk<'a> {
+    bundle_tip: &'a GitObjectId,
+    baselines: &'a [GitObjectId],
+    staging_repo: &'a Path,
+    git_program: &'a Path,
     step_timeout: Duration,
     stdout_byte_cap: usize,
-) -> Result<(Vec<GitObjectId>, Vec<GitObjectId>), FastForwardPlanError> {
-    let shallow_invocation = build_is_shallow_invocation(staging_repo, git_program);
-    let shallow_stdout = clean_git::run_clean_git_capture_stdout(
-        &shallow_invocation,
-        step_timeout,
-        SMALL_STDOUT_CAP,
-        None,
-    )
-    .await?;
-    if parse_is_shallow_output(&shallow_stdout)? {
-        return Err(FastForwardPlanError::ShallowStagingRepo {
-            staging_repo: staging_repo.display().to_string(),
-        });
+}
+
+impl RevListWalk<'_> {
+    /// List the new commits, parents first. Also return the commits just
+    /// outside that list, which are the parents that GitHub already has.
+    ///
+    /// Each baseline must be reachable from a ref in `staging_repo`, so that it
+    /// is included in the commit graph. Otherwise the result can depend on
+    /// commit dates.
+    async fn new_commits(
+        &self,
+    ) -> Result<(Vec<GitObjectId>, Vec<GitObjectId>), FastForwardPlanError> {
+        let shallow_stdout = clean_git::run_clean_git_capture_stdout(
+            &build_is_shallow_invocation(self.staging_repo, self.git_program),
+            self.step_timeout,
+            SMALL_STDOUT_CAP,
+            None,
+        )
+        .await?;
+        if parse_is_shallow_output(&shallow_stdout)? {
+            return Err(FastForwardPlanError::ShallowStagingRepo {
+                staging_repo: self.staging_repo.display().to_string(),
+            });
+        }
+
+        // Without a commit graph, Git uses commit dates to decide when to stop
+        // searching. If the dates are out of order, it can stop too early and
+        // list commits that GitHub already has. The commit graph gives it a
+        // reliable order.
+        clean_git::run_clean_git(
+            &build_commit_graph_invocation(self.staging_repo, self.git_program),
+            self.step_timeout,
+            None,
+        )
+        .await?;
+
+        self.rev_list(&build_rev_list_boundary_invocation(
+            self.staging_repo,
+            self.git_program,
+            self.bundle_tip,
+            self.baselines,
+        ))
+        .await
     }
 
-    // Without a commit graph, Git uses commit dates to decide when to stop
-    // searching. If the dates are out of order, it can stop too early and list
-    // commits that GitHub already has. The commit graph gives it a reliable
-    // order.
-    clean_git::run_clean_git(
-        &build_commit_graph_invocation(staging_repo, git_program),
-        step_timeout,
-        None,
-    )
-    .await?;
-
-    let invocation =
-        build_rev_list_boundary_invocation(staging_repo, git_program, bundle_tip, baselines);
-    let stdout = match clean_git::run_clean_git_capture_stdout(
-        &invocation,
-        step_timeout,
-        stdout_byte_cap,
-        None,
-    )
-    .await
-    {
-        Ok(stdout) => stdout,
-        Err(CleanGitError::StdoutCapExceeded { cap }) => {
-            return Err(FastForwardPlanError::RevListOutputTooLarge { cap });
+    /// Work out what the walker doesn't need to upload: the commits in
+    /// `boundaries`, and every file and directory that Git doesn't list as new.
+    ///
+    /// Git can list a file as new when an old version of the repository on
+    /// GitHub had it. We then upload it again, which is harmless. It never
+    /// leaves out a file that GitHub doesn't have.
+    async fn seed(&self, boundaries: Vec<GitObjectId>) -> Result<ShaMap, FastForwardPlanError> {
+        // If a branch on GitHub has moved on since the guest started from it,
+        // Git doesn't look at the files in the commit where the guest started.
+        // Name those commits too, so that we don't upload their files again.
+        let published: Vec<GitObjectId> = self
+            .baselines
+            .iter()
+            .chain(boundaries.iter().take(MAX_BOUNDARY_ARGS))
+            .cloned()
+            .collect();
+        let (unpublished, _) = self
+            .rev_list(&build_rev_list_objects_invocation(
+                self.staging_repo,
+                self.git_program,
+                self.bundle_tip,
+                &published,
+            ))
+            .await?;
+        let mut seed = ShaMap::new();
+        for boundary in boundaries {
+            seed.seed_commit_identity(boundary);
         }
-        Err(err) => return Err(err.into()),
-    };
-    parse_rev_list_boundary_output(&stdout)
+        seed.seed_published_except(unpublished.into_iter().collect());
+        Ok(seed)
+    }
+
+    /// Run `git rev-list`. Fail if it prints more than `stdout_byte_cap` bytes.
+    async fn rev_list(
+        &self,
+        invocation: &CleanGitInvocation,
+    ) -> Result<(Vec<GitObjectId>, Vec<GitObjectId>), FastForwardPlanError> {
+        let stdout = match clean_git::run_clean_git_capture_stdout(
+            invocation,
+            self.step_timeout,
+            self.stdout_byte_cap,
+            None,
+        )
+        .await
+        {
+            Ok(stdout) => stdout,
+            Err(CleanGitError::StdoutCapExceeded { cap }) => {
+                return Err(FastForwardPlanError::RevListOutputTooLarge { cap });
+            }
+            Err(err) => return Err(err.into()),
+        };
+        parse_rev_list_boundary_output(&stdout)
+    }
 }
 
 /// Build the `git -C <staging> rev-parse --is-shallow-repository`
@@ -718,6 +791,38 @@ fn build_commit_graph_invocation(staging_repo: &Path, git_program: &Path) -> Cle
             OsString::from("--reachable"),
             OsString::from("--no-progress"),
         ],
+        clean_git_config_env(),
+        Vec::new(),
+    )
+}
+
+/// Build the `git -C <staging> rev-list --objects <bundle_tip> --not
+/// <baselines>...` invocation. `--no-object-names` leaves out the file paths,
+/// which the guest chooses and we don't need.
+fn build_rev_list_objects_invocation(
+    staging_repo: &Path,
+    git_program: &Path,
+    bundle_tip: &GitObjectId,
+    baselines: &[GitObjectId],
+) -> CleanGitInvocation {
+    let mut args = vec![
+        OsString::from("-C"),
+        staging_repo.as_os_str().to_os_string(),
+        OsString::from("rev-list"),
+        OsString::from("--topo-order"),
+        OsString::from("--objects"),
+        OsString::from("--no-object-names"),
+        OsString::from(bundle_tip.as_str()),
+        OsString::from("--not"),
+    ];
+    args.extend(
+        baselines
+            .iter()
+            .map(|baseline| OsString::from(baseline.as_str())),
+    );
+    CleanGitInvocation::new(
+        git_program.to_path_buf(),
+        args,
         clean_git_config_env(),
         Vec::new(),
     )

@@ -1737,6 +1737,10 @@ where a new branch started. The push is refused if:
 - the bundle doesn't contain the commit and branch named in the receipt; or
 - the new branch's name clashes with an existing one, such as `a` and `a/b`.
 
+Many files and directories in a new commit are the same as before. `rev-list --objects`
+lists the ones that might be new, and only those are uploaded. The others have the same
+IDs on GitHub already.
+
 **Guarantees.** The broker checks the state of the branch before the upload, after it,
 and again just before publishing. It uses `rev-list` to find the ancestry, and doesn't
 trust the guest's claims about it. GitHub refuses to create a branch that already

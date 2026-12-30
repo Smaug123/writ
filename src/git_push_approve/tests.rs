@@ -347,7 +347,9 @@ async fn run_approve_advances_branch_when_bundle_is_fast_forward() {
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({
             "sha": new_app_tree.as_str(),
         })))
-        .expect(1)
+        // This commit has the same files as its parent, so there is nothing
+        // else to upload.
+        .expect(0)
         .mount(&server)
         .await;
     Mock::given(method("POST"))
@@ -563,7 +565,9 @@ async fn run_approve_surfaces_update_ref_failure_after_walk() {
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({
             "sha": new_app_tree.as_str(),
         })))
-        .expect(1)
+        // This commit has the same files as its parent, so there is nothing
+        // else to upload.
+        .expect(0)
         .mount(&server)
         .await;
     Mock::given(method("POST"))
@@ -609,7 +613,7 @@ async fn run_approve_surfaces_update_ref_failure_after_walk() {
 /// received no PATCH. This lets the broker keep the attempt in `Started` during
 /// long uploads and reserve `Uncertain` for the request that can move the branch.
 #[tokio::test]
-async fn prepare_approve_uploads_every_object_but_never_patches() {
+async fn prepare_approve_uploads_every_new_object_but_never_patches() {
     let (tmp, staging_path, parent, child) = build_real_staging_repo();
     let staging =
         StagingRepo::from_path_for_test(staging_path, ReplayBase::ExpectedHead(parent.clone()));
@@ -629,7 +633,9 @@ async fn prepare_approve_uploads_every_object_but_never_patches() {
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({
             "sha": sample_object_id('e').as_str(),
         })))
-        .expect(1)
+        // This commit has the same files as its parent, so there is nothing
+        // else to upload.
+        .expect(0)
         .mount(&server)
         .await;
     Mock::given(method("POST"))
