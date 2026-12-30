@@ -239,6 +239,12 @@ impl GitHubMinter {
         .await
     }
 
+    /// Return the GitHub API URL to use with a token from
+    /// [`Self::mint_for_agent`].
+    pub fn api_base_for_agent(&self, agent_kind: Option<AgentKind>) -> Result<&str, MintError> {
+        Ok(&self.config_for_agent(agent_kind)?.api_base)
+    }
+
     // Exercise the GitHub client with arbitrary scopes in unit tests. Production
     // callers need a policy decision.
     #[cfg(test)]

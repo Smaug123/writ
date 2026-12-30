@@ -227,7 +227,7 @@ review. Staging leaves the branch on GitHub unchanged.
 | Command | Result |
 | --- | --- |
 | `writ promote list [--session-id <uuid>]` | List pending proposals, oldest first. |
-| `writ promote show <request-id>` | Show the branch, expected and proposed commits, bundle size and audit details. |
+| `writ promote show <request-id> [--no-changes]` | Show the branch, expected and proposed commits, bundle size and audit details, followed by the commits and patches that approving would publish. This asks GitHub which commits it already has, unless you add `--no-changes`. |
 | `writ promote approve <request-id>` | Ask the broker to sign and publish the commits. On success it prints the resulting commit ID on GitHub. |
 | `writ promote reject <request-id> --reason <text>` | Record the reason and remove the staged files. |
 

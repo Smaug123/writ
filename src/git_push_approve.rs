@@ -75,6 +75,8 @@ pub enum RunApproveError {
         sha: GitObjectId,
         actual_type: String,
     },
+    #[error("could not list the push's changes: {0}")]
+    ChangesLog(#[source] CleanGitError),
     #[error("fast-forward planning against the staging repo failed: {0}")]
     Plan(#[from] FastForwardPlanError),
     #[error("could not open `git cat-file --batch` against the staging repo: {0}")]
@@ -217,10 +219,7 @@ pub async fn prepare_approve(
     // installation token belongs to this approval.
     let client = GitDataClient::new(git_data, api_base, token.as_str());
 
-    let base = match lease {
-        BranchState::At(head) => ReplayBase::ExpectedHead(head.clone()),
-        BranchState::Absent => published_heads(&client, repo.as_repo_ref(), branch).await?,
-    };
+    let base = replay_base(&client, repo.as_repo_ref(), branch, lease).await?;
     let bundle = StagedBundle {
         branch,
         tip: bundle_tip,
@@ -273,6 +272,73 @@ pub async fn prepare_approve(
     result
 }
 
+/// Maximum size of the log that [`describe_push`] returns. We send it as a
+/// single line of JSON, and the socket limits how long a line can be.
+pub const MAX_CHANGES_LOG_BYTES: usize = 1 << 20;
+
+/// Return the commits that approving this push would publish, in the format of
+/// `git log --patch`. This builds the same temporary repository and makes the
+/// same plan as [`prepare_approve`], so it shows the same commits. Nothing is
+/// uploaded, so `token` only needs read access.
+///
+/// This fails if the branch has moved, but approve can still refuse the push for
+/// other reasons, such as the policy.
+#[allow(clippy::too_many_arguments)]
+pub async fn describe_push(
+    runtime: &PromoteRuntimeConfig,
+    git_data: &GitDataHttp,
+    api_base: &str,
+    token: &GitSecretValue,
+    repo: &GitCloneRepo,
+    lease: &BranchState,
+    bundle: &StagedBundle<'_>,
+) -> Result<Vec<u8>, RunApproveError> {
+    let client = GitDataClient::new(git_data, api_base, token.as_str());
+    let check_branch = async || {
+        let actual = client
+            .branch_state(repo.as_repo_ref(), bundle.branch)
+            .await
+            .map_err(ExecuteError::LeaseLookup)?;
+        if actual == *lease {
+            return Ok(());
+        }
+        Err(RunApproveError::Execute(ExecuteError::ExpectedHeadMoved {
+            expected: lease.clone(),
+            actual,
+        }))
+    };
+    check_branch().await?;
+    let base = replay_base(&client, repo.as_repo_ref(), bundle.branch, lease).await?;
+    // This isn't an approval attempt, but it needs its own directory too, so
+    // make up an ID.
+    let staging =
+        prepare_staging_repo(runtime, ApproveAttemptId::new(), base, repo, token, bundle).await?;
+    let log = async {
+        verify_bundle_tip_is_commit(runtime, staging.path(), bundle.tip).await?;
+        plan_promotion(runtime, &staging, bundle.tip).await?;
+        clean_git::run_clean_git_capture_stdout(
+            &build_changes_log_invocation(runtime, staging.path(), bundle.tip),
+            runtime.step_timeout(),
+            MAX_CHANGES_LOG_BYTES,
+            None,
+        )
+        .await
+        .map_err(RunApproveError::ChangesLog)
+    }
+    .await;
+    if let Err(err) = tokio::fs::remove_dir_all(staging.path()).await {
+        tracing::warn!(
+            error = %err,
+            staging_dir = %staging.path().display(),
+            "staging dir cleanup failed; leaving for manual sweep",
+        );
+    }
+    // Fetching can take a while, so make sure that the branch is still the same.
+    let log = log?;
+    check_branch().await?;
+    Ok(log)
+}
+
 /// Prepare the push using a repository that already contains the expected commit
 /// and the unpacked bundle. The caller manages the repository’s lifetime and
 /// supplies a client authenticated for this attempt.
@@ -292,31 +358,7 @@ pub async fn prepare_approve_with_staging_repo(
     // target and replay a different object from the one in the receipt.
     verify_bundle_tip_is_commit(runtime, staging.path(), bundle_tip).await?;
 
-    let plan = match &staging.base {
-        ReplayBase::ExpectedHead(expected_remote_head) => PromotionPlan::FastForward {
-            expected_remote_head: expected_remote_head.clone(),
-            plan: plan_fast_forward_via_rev_list(
-                bundle_tip,
-                expected_remote_head,
-                staging.path(),
-                runtime.git_program(),
-                runtime.step_timeout(),
-                REV_LIST_STDOUT_BYTE_CAP,
-            )
-            .await?,
-        },
-        ReplayBase::PublishedHeads(published_heads) => PromotionPlan::CreateBranch(
-            plan_branch_creation_via_rev_list(
-                bundle_tip,
-                published_heads,
-                staging.path(),
-                runtime.git_program(),
-                runtime.step_timeout(),
-                REV_LIST_STDOUT_BYTE_CAP,
-            )
-            .await?,
-        ),
-    };
+    let plan = plan_promotion(runtime, staging, bundle_tip).await?;
 
     // `cat_file_timeout` — *not* `step_timeout` — becomes the source's
     // per-object read deadline: the traversal reads a *local* object DB
@@ -692,6 +734,52 @@ pub(crate) fn build_fetch_prereq_invocation(
     )
 }
 
+/// Find the commits to publish, up to `bundle_tip`.
+async fn plan_promotion(
+    runtime: &PromoteRuntimeConfig,
+    staging: &StagingRepo,
+    bundle_tip: &GitObjectId,
+) -> Result<PromotionPlan, FastForwardPlanError> {
+    Ok(match &staging.base {
+        ReplayBase::ExpectedHead(expected_remote_head) => PromotionPlan::FastForward {
+            expected_remote_head: expected_remote_head.clone(),
+            plan: plan_fast_forward_via_rev_list(
+                bundle_tip,
+                expected_remote_head,
+                staging.path(),
+                runtime.git_program(),
+                runtime.step_timeout(),
+                REV_LIST_STDOUT_BYTE_CAP,
+            )
+            .await?,
+        },
+        ReplayBase::PublishedHeads(published_heads) => PromotionPlan::CreateBranch(
+            plan_branch_creation_via_rev_list(
+                bundle_tip,
+                published_heads,
+                staging.path(),
+                runtime.git_program(),
+                runtime.step_timeout(),
+                REV_LIST_STDOUT_BYTE_CAP,
+            )
+            .await?,
+        ),
+    })
+}
+
+/// Find the commits that GitHub already has.
+async fn replay_base(
+    client: &GitDataClient,
+    repo: &RepoRef,
+    branch: &GitBranchName,
+    lease: &BranchState,
+) -> Result<ReplayBase, ReplayBaseError> {
+    match lease {
+        BranchState::At(head) => Ok(ReplayBase::ExpectedHead(head.clone())),
+        BranchState::Absent => published_heads(client, repo, branch).await,
+    }
+}
+
 /// List the tip of every branch on GitHub, after checking that `branch` could
 /// be created there.
 ///
@@ -747,6 +835,57 @@ fn is_ref_directory_of(outer: &str, inner: &str) -> bool {
     inner
         .strip_prefix(outer)
         .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Build the `git -C <staging_dir> log --patch ... <tip> --not
+/// --glob=refs/writ/base/*` invocation. It prints every commit that the push
+/// adds, oldest first.
+///
+/// The other options make sure that the reader sees everything. They turn off
+/// external diff tools and anything else that could change the output, and print
+/// full file names. Git normally prints no patch for merges. We print one for each
+/// parent, because comparing with only one of them can hide changes. For example, a
+/// merge of `main` can keep the agent's version of every file and undo what `main`
+/// had changed.
+///
+/// Leave out the committer, because approving the push replaces it.
+pub(crate) fn build_changes_log_invocation(
+    runtime: &PromoteRuntimeConfig,
+    staging_dir: &std::path::Path,
+    tip: &GitObjectId,
+) -> CleanGitInvocation {
+    let mut args = vec![
+        OsString::from("-C"),
+        staging_dir.as_os_str().to_os_string(),
+        OsString::from("log"),
+    ];
+    args.extend(
+        [
+            "--reverse",
+            "--topo-order",
+            "--format=medium",
+            "--no-color",
+            "--no-decorate",
+            "--no-mailmap",
+            "--no-notes",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--diff-merges=separate",
+            "--stat=1000",
+            "--patch",
+            tip.as_str(),
+            "--not",
+        ]
+        .map(OsString::from),
+    );
+    args.push(OsString::from(format!("--glob={REPLAY_BASE_REF_PREFIX}*")));
+    CleanGitInvocation::new(
+        runtime.git_program().to_path_buf(),
+        args,
+        clean_git_config_env(),
+        Vec::new(),
+    )
 }
 
 /// `git -C <staging_dir> cat-file -t <bundle_tip>`.

@@ -44,6 +44,62 @@ pub fn write_staged_push_detail(
     Ok(())
 }
 
+/// Print text that a guest wrote, without letting it mislead the reader.
+///
+/// Some characters control the terminal, are invisible, or change the order in
+/// which text is displayed. Print these as codes such as `\u{202e}`, so that a
+/// patch can't hide part of itself or overwrite what was printed earlier.
+/// Newlines and tabs are printed as normal. Bytes that aren't valid UTF-8 are
+/// printed as codes such as `\x{e9}`.
+///
+/// If the text already contains something that looks like one of these codes,
+/// replace its backslash with `\u{5c}`. Different texts then never look the same.
+pub fn write_untrusted_text(out: &mut dyn Write, text: &[u8]) -> std::io::Result<()> {
+    let mut shown = String::with_capacity(text.len());
+    for chunk in text.utf8_chunks() {
+        let valid = chunk.valid();
+        for (at, c) in valid.char_indices() {
+            let looks_like_a_code =
+                valid[at..].starts_with("\\u{") || valid[at..].starts_with("\\x{");
+            if misleads_a_reader(c) || looks_like_a_code {
+                shown.extend(c.escape_unicode());
+            } else {
+                shown.push(c);
+            }
+        }
+        for byte in chunk.invalid() {
+            shown.push_str(&format!("\\x{{{byte:02x}}}"));
+        }
+    }
+    out.write_all(shown.as_bytes())
+}
+
+fn misleads_a_reader(c: char) -> bool {
+    match c {
+        '\n' | '\t' => false,
+        // The soft hyphen, characters without any width, characters that change
+        // the text direction, and other invisible characters.
+        '\u{ad}'
+        | '\u{34f}'
+        | '\u{61c}'
+        | '\u{115f}'..='\u{1160}'
+        | '\u{17b4}'..='\u{17b5}'
+        | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}'
+        | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}'
+        | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}'
+        | '\u{feff}'
+        | '\u{ffa0}'
+        | '\u{fff0}'..='\u{fffb}'
+        | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}'
+        | '\u{e0000}'..='\u{e0fff}' => true,
+        c => c.is_control(),
+    }
+}
+
 /// List VM sessions, including whether each session still has a runtime attached.
 pub fn write_agent_vm_sessions(
     out: &mut dyn Write,
@@ -272,5 +328,99 @@ mod tests {
             rendered.contains("expected_remote_head=<branch_creation>\n"),
             "{rendered}",
         );
+    }
+
+    use proptest::prelude::*;
+
+    fn shown(text: impl AsRef<[u8]>) -> String {
+        let mut out = Vec::new();
+        write_untrusted_text(&mut out, text.as_ref()).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    /// Turn the codes back into what they stand for.
+    fn restore(mut shown: &str) -> Vec<u8> {
+        let mut text = Vec::new();
+        while let Some(first) = shown.chars().next() {
+            let code = |prefix| {
+                let (hex, rest) = shown.strip_prefix(prefix)?.split_once('}')?;
+                Some((u32::from_str_radix(hex, 16).ok()?, rest))
+            };
+            if let Some((c, rest)) = code("\\u{") {
+                text.extend(char::from_u32(c).unwrap().to_string().bytes());
+                shown = rest;
+            } else if let Some((byte, rest)) = code("\\x{") {
+                text.push(u8::try_from(byte).unwrap());
+                shown = rest;
+            } else {
+                text.extend(first.to_string().bytes());
+                shown = &shown[first.len_utf8()..];
+            }
+        }
+        text
+    }
+
+    proptest! {
+        /// Misleading characters never reach the terminal, and different texts
+        /// never look the same.
+        #[test]
+        fn untrusted_text_is_shown_without_what_misleads(
+            parts in prop::collection::vec(
+                prop_oneof![
+                    4 => "[ -~\n\t]{1,8}".prop_map(String::into_bytes),
+                    1 => any::<char>().prop_map(|c| c.to_string().into_bytes()),
+                    1 => prop::collection::vec(any::<u8>(), 1..4),
+                    2 => prop::sample::select(vec![
+                        "\u{1b}", "\r", "\u{8}", "\u{202e}", "\u{200b}",
+                        "\\", "\\u{200b}", "\\u{", "\\x{ff}", "u{200b}",
+                    ]).prop_map(|text| text.as_bytes().to_vec()),
+                ],
+                0..12,
+            ),
+        ) {
+            let text: Vec<u8> = parts.concat();
+            let shown = shown(&text);
+            prop_assert!(!shown.contains(misleads_a_reader), "{shown:?}");
+            prop_assert_eq!(restore(&shown), text, "{:?}", shown);
+        }
+    }
+
+    /// Every character that Unicode says is invisible unless a font supports it
+    /// (`Default_Ignorable_Code_Point` in `DerivedCoreProperties.txt`).
+    #[test]
+    fn every_invisible_character_is_shown_as_a_code() {
+        for range in [
+            0xad..=0xad,
+            0x34f..=0x34f,
+            0x61c..=0x61c,
+            0x115f..=0x1160,
+            0x17b4..=0x17b5,
+            0x180b..=0x180f,
+            0x200b..=0x200f,
+            0x202a..=0x202e,
+            0x2060..=0x206f,
+            0x3164..=0x3164,
+            0xfe00..=0xfe0f,
+            0xfeff..=0xfeff,
+            0xffa0..=0xffa0,
+            0xfff0..=0xfff8,
+            0x1bca0..=0x1bca3,
+            0x1d173..=0x1d17a,
+            0xe0000..=0xe0fff,
+        ] {
+            for c in range.filter_map(char::from_u32) {
+                assert_eq!(shown(c.to_string()), c.escape_unicode().to_string());
+            }
+        }
+    }
+
+    #[test]
+    fn untrusted_text_cannot_drive_the_terminal() {
+        assert_eq!(shown("+\tok\n"), "+\tok\n");
+        assert_eq!(shown("a\u{1b}[2Jb"), "a\\u{1b}[2Jb");
+        assert_eq!(shown("safe\rEVIL"), "safe\\u{d}EVIL");
+        assert_eq!(shown("if x \u{202e}{"), "if x \\u{202e}{");
+        assert_eq!(shown(r"\n \u{200b}"), r"\n \u{5c}u{200b}");
+        assert_eq!(shown(b"-caf\xe9\n+caf\xe8\n"), "-caf\\x{e9}\n+caf\\x{e8}\n");
     }
 }

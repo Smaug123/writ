@@ -24,6 +24,7 @@ use writ::agent_run::{AgentPrompt, CorrelationId};
 use writ::cli::identity::{capture_operator_identity, resolve_reconcile_outcome};
 use writ::cli::output::{
     write_agent_vm_sessions, write_staged_push_detail, write_staged_push_summaries,
+    write_untrusted_text,
 };
 use writ::cli::parse::{parse_agent_kind, parse_correlation_id};
 use writ::cli::workspace::{
@@ -96,8 +97,19 @@ enum PromoteCmd {
         #[arg(long)]
         session_id: Option<String>,
     },
-    /// Show the full detail of one staged push, including its audit context.
-    Show { request_id: String },
+    /// Show where a staged push came from, and the commits and patches that you
+    /// would publish by approving it. This asks GitHub which commits it already
+    /// has.
+    ///
+    /// An agent wrote these commits. Invisible characters, and ones that could
+    /// change how your terminal displays the text, are shown as codes such as
+    /// `\u{1b}`.
+    Show {
+        request_id: String,
+        /// Only show the summary. Don't contact GitHub or print the commits.
+        #[arg(long)]
+        no_changes: bool,
+    },
     /// Publish the proposed commits on GitHub under the App's identity.
     ///
     /// The broker signs each commit and updates the branch, or creates it if
@@ -320,7 +332,9 @@ impl From<Access> for GitHubAccess {
 
 fn main() {
     if let Err(e) = run() {
-        eprintln!("error: {e}");
+        // Some errors quote text that a guest wrote.
+        let message = format!("error: {e}\n");
+        let _ = write_untrusted_text(&mut std::io::stderr(), message.as_bytes());
         std::process::exit(1);
     }
 }
@@ -493,7 +507,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     other => return Err(format!("unexpected response: {other:?}").into()),
                 }
             }
-            PromoteCmd::Show { request_id } => {
+            PromoteCmd::Show {
+                request_id,
+                no_changes,
+            } => {
                 let id: RequestId = request_id
                     .parse()
                     .map_err(|e| format!("invalid request ID: {e}"))?;
@@ -508,6 +525,42 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     ServerMessage::Error { message } => return Err(message.into()),
                     other => return Err(format!("unexpected response: {other:?}").into()),
+                }
+                if !no_changes {
+                    let msg = ClientMessage::ShowStagedPushChanges { request_id: id };
+                    let reply = call_with_timeout(
+                        &socket_path(&socket)?,
+                        &msg,
+                        PROMOTE_APPROVE_CALL_TIMEOUT,
+                    )?;
+                    match reply {
+                        ServerMessage::StagedPushChanges { log, .. } => {
+                            let mut out = std::io::stdout().lock();
+                            writeln!(out)?;
+                            if log.is_empty() {
+                                writeln!(
+                                    out,
+                                    "GitHub already has all of these commits, so approving \
+                                     this won't publish any new ones."
+                                )?;
+                                return Ok(());
+                            }
+                            writeln!(
+                                out,
+                                "These are the agent's commits. When you approve them, writ \
+                                 replaces the committer and adds a Co-Authored-By line for \
+                                 each model that worked on them."
+                            )?;
+                            writeln!(out)?;
+                            write_untrusted_text(&mut out, &log)?;
+                        }
+                        ServerMessage::UnknownStagedPush { .. }
+                        | ServerMessage::StagedPushAlreadyResolved { .. } => {
+                            return Err("somebody has just approved or rejected this push".into());
+                        }
+                        ServerMessage::Error { message } => return Err(message.into()),
+                        other => return Err(format!("unexpected response: {other:?}").into()),
+                    }
                 }
             }
             PromoteCmd::Approve { request_id } => {

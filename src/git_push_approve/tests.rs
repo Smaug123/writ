@@ -16,7 +16,9 @@ use crate::git_push_promote::UpdateRefError;
 use crate::git_push_walker::{GitObjectSourceError, ReplayError};
 use crate::github_git_db::{CommitIdentity, GitDataError};
 use crate::signing::WritSigningKey;
-use crate::test_support::{find_in_path, required_tool, rev_parse, run_git, sample_object_id};
+use crate::test_support::{
+    find_in_path, git_stdout, init_test_repo, required_tool, rev_parse, run_git, sample_object_id,
+};
 use crate::vm_git::GitBranchName;
 use crate::vm_git_bundle::{GitCloneBaseUrl, GitCredentialBoundary, GitSecretEnvVar};
 use writ_core::git_env::apply_clean_git_config;
@@ -1561,4 +1563,53 @@ fn a_branch_named_like_a_commit_id_is_refused() {
     ] {
         check(&name).expect(&name);
     }
+}
+
+/// A merge can throw away the changes from `main` and keep only the agent's
+/// version. The reviewer must see that those changes would be undone.
+#[test]
+fn a_merge_that_undoes_changes_is_shown() {
+    let (_dir, repo, git) = init_test_repo();
+    let commit = |text: &str| {
+        std::fs::write(repo.join("file"), text).unwrap();
+        run_git(&git, &repo, &["add", "file"]);
+        run_git(&git, &repo, &["commit", "--quiet", "-m", text.trim()]);
+        rev_parse(&git, &repo, "HEAD")
+    };
+    let fork = commit("before\n");
+    let published = commit("security fix\n");
+    run_git(
+        &git,
+        &repo,
+        &["checkout", "--quiet", "-b", "agent", fork.as_str()],
+    );
+    run_git(
+        &git,
+        &repo,
+        &["commit", "--quiet", "--allow-empty", "-m", "work"],
+    );
+    run_git(
+        &git,
+        &repo,
+        &[
+            "merge",
+            "--quiet",
+            "--strategy=ours",
+            "-m",
+            "merge",
+            published.as_str(),
+        ],
+    );
+    let base = format!("{REPLAY_BASE_REF_PREFIX}{published}");
+    run_git(&git, &repo, &["update-ref", &base, published.as_str()]);
+    let tip = rev_parse(&git, &repo, "HEAD");
+
+    let invocation = build_changes_log_invocation(&runtime_pointed_at(&repo), &repo, &tip);
+    let args: Vec<&str> = invocation
+        .args()
+        .iter()
+        .map(|arg| arg.to_str().unwrap())
+        .collect();
+    let log = git_stdout(&git, &repo, &args);
+    assert!(log.contains("\n-security fix\n+before"), "{log}");
 }

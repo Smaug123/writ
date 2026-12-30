@@ -1447,6 +1447,7 @@ fn client_message_variant_name(msg: &ClientMessage) -> &'static str {
         ClientMessage::ListAgentVms { .. } => "ListAgentVms",
         ClientMessage::ListStagedPushes { .. } => "ListStagedPushes",
         ClientMessage::ShowStagedPush { .. } => "ShowStagedPush",
+        ClientMessage::ShowStagedPushChanges { .. } => "ShowStagedPushChanges",
         ClientMessage::RejectStagedPush { .. } => "RejectStagedPush",
         ClientMessage::ApproveStagedPush { .. } => "ApproveStagedPush",
         ClientMessage::ReconcileStagedPush { .. } => "ReconcileStagedPush",
@@ -1458,7 +1459,7 @@ fn client_message_variant_name(msg: &ClientMessage) -> &'static str {
 /// Every variant of `ClientMessage` must appear in this list exactly once;
 /// [`sample_client_messages_cover_every_variant`] checks it against
 /// [`client_message_variant_name`]'s exhaustive `match`.
-const CLIENT_MESSAGE_VARIANT_COUNT: usize = 15;
+const CLIENT_MESSAGE_VARIANT_COUNT: usize = 16;
 
 /// One sample of every `ClientMessage` variant, for properties that must hold
 /// for each of them.
@@ -1510,6 +1511,9 @@ fn sample_client_messages() -> Vec<ClientMessage> {
         ClientMessage::ListAgentVms {},
         ClientMessage::ListStagedPushes { session_id: None },
         ClientMessage::ShowStagedPush {
+            request_id: "12345678-1234-1234-1234-123456789012".parse().unwrap(),
+        },
+        ClientMessage::ShowStagedPushChanges {
             request_id: "12345678-1234-1234-1234-123456789012".parse().unwrap(),
         },
         ClientMessage::RejectStagedPush {
@@ -1642,4 +1646,17 @@ fn every_provenance_verdict_roundtrips_under_a_distinct_tag() {
         .map(String::from)
         .collect::<std::collections::BTreeSet<_>>(),
     );
+}
+
+proptest! {
+    /// A patch arrives exactly as it was sent, even if it isn't valid UTF-8.
+    #[test]
+    fn staged_push_changes_keep_every_byte(log in prop::collection::vec(any::<u8>(), 0..64)) {
+        let msg = ServerMessage::StagedPushChanges {
+            request_id: "12345678-1234-1234-1234-123456789012".parse().unwrap(),
+            log,
+        };
+        let json = serde_json::to_string(&msg).unwrap();
+        prop_assert_eq!(serde_json::from_str::<ServerMessage>(&json).unwrap(), msg);
+    }
 }

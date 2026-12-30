@@ -1137,3 +1137,77 @@ async fn a_published_commit_is_committed_by_writ_and_credits_the_models_used() {
          Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\n",
     );
 }
+
+/// Showing a push lists exactly the commits that approving it would publish.
+/// This is true both for updating a branch and for creating one. It changes
+/// nothing on GitHub, records a session in the audit log and closes it, and
+/// removes its temporary directory.
+#[tokio::test]
+async fn the_changes_shown_are_what_approving_publishes() {
+    for shape in PushShape::ALL {
+        let world = ApproveWorld::start(shape).await;
+        let resp = dispatch_message(
+            ClientMessage::ShowStagedPushChanges {
+                request_id: world.request_id,
+            },
+            &world.state,
+        )
+        .await;
+        let ServerMessage::StagedPushChanges { log, .. } = resp else {
+            panic!("{shape:?}: {resp:?}");
+        };
+        let log = String::from_utf8(log).unwrap();
+        assert_eq!(log.matches("\ncommit ").count() + 1, 1, "{log}");
+        assert!(
+            log.starts_with(&format!("commit {}\n", world.origin.tip())),
+            "{log}"
+        );
+        assert!(log.contains("\n    feature\n"), "{log}");
+        assert!(log.contains("\n-before\n+after\n"), "{log}");
+        assert!(!log.contains("unchanged"), "{log}");
+
+        let writes: Vec<_> = world
+            .github
+            .requests()
+            .into_iter()
+            .filter(|r| r.method != "GET" && !r.path.ends_with("/access_tokens"))
+            .collect();
+        assert!(writes.is_empty(), "showing must change nothing: {writes:?}");
+        let mints = world.github.requests();
+        let mints = mints.iter().filter(|r| r.path.ends_with("/access_tokens"));
+        assert_eq!(mints.count(), 1, "one token, minted for the read");
+        assert_eq!(
+            std::fs::read_dir(world.work_root.join("approve"))
+                .unwrap()
+                .count(),
+            0,
+        );
+
+        let resp = dispatch_message(world.approve_message(), &world.state).await;
+        assert!(
+            matches!(resp, ServerMessage::StagedPushApproved { .. }),
+            "showing must not get in the way of approving: {resp:?}",
+        );
+    }
+}
+
+/// If the branch has changed since the push was staged, approving it would fail.
+/// Showing it must say so, and not list commits that can't be published.
+#[tokio::test]
+async fn a_push_to_a_branch_that_has_changed_is_not_shown_as_publishable() {
+    for shape in PushShape::ALL {
+        let world = ApproveWorld::start(shape).await;
+        world.github.set_ref(world.branch(), &"9".repeat(40));
+        let resp = dispatch_message(
+            ClientMessage::ShowStagedPushChanges {
+                request_id: world.request_id,
+            },
+            &world.state,
+        )
+        .await;
+        let ServerMessage::Error { message } = resp else {
+            panic!("{shape:?}: {resp:?}");
+        };
+        assert!(message.contains(&"9".repeat(40)), "{message}");
+    }
+}

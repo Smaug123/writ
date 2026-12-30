@@ -1706,6 +1706,13 @@ to `writ_core::git_env` (§5.1)).
 1. **Stage** (`git_push_staging.rs:151`): the guest POST persists `bundle` +
    `entry.json` receipt atomically (scratch → fsync → rename, idempotent by
    `RequestId`). No GitHub contact.
+   **Review.** `writ promote show` prints the commits and patches that approving would
+   publish (`describe_push`). The broker opens an audit session for this, gets a
+   read-only token through the usual policy check, and builds the same temporary
+   repository and plan as approve. It uploads nothing. It fails if the branch has moved,
+   but doesn't check everything that approve does. For example, approve can still refuse
+   the push because of the policy. The CLI prints control characters
+   and invisible characters as codes, because the guest wrote the text.
 2. **Approve** (`git_push_approve.rs`): stand up a fresh `0700` bare staging
    repo, fetch the replay base, unbundle, gate that the tip is a commit, plan the
    walk, replay, re-check the lease. Split at `PreparedApprove::commit` — the only

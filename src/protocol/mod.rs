@@ -24,19 +24,20 @@ pub use views::{
     StagedPushSummary,
 };
 
-/// Protocol version to send in [`ClientMessage::Hello`]. The client and broker must
-/// agree exactly. If an upgrade leaves an older daemon running, restart it before
-/// retrying.
+/// Protocol version to send in [`ClientMessage::Hello`]. The client and broker
+/// must agree exactly. If an upgrade leaves an older daemon running, restart it
+/// before retrying.
 ///
 /// Change this version whenever the format or meaning of [`ClientMessage`] or
-/// [`ServerMessage`] changes. This includes adding optional fields. For example, an
-/// older daemon could accept the handshake and then refuse an unfamiliar field on a
-/// `RunAgent` request because it rejects unknown keys.
+/// [`ServerMessage`] changes. This includes adding optional fields. For
+/// example, an older daemon could accept the handshake and then refuse an
+/// unfamiliar field on a `RunAgent` request because it rejects unknown keys.
 ///
-/// The broker VM ready file and the guest HTTP interface have their own versions,
-/// [`BROKER_PROTOCOL_VERSION`](crate::broker_protocol::BROKER_PROTOCOL_VERSION) and
-/// [`VM_HTTP_CONTRACT_VERSION`](writ_vm_git::VM_HTTP_CONTRACT_VERSION).
-pub const HOST_PROTOCOL_VERSION: u32 = 1;
+/// The broker VM ready file and the guest HTTP interface have their own
+/// versions,
+/// [`BROKER_PROTOCOL_VERSION`](crate::broker_protocol::BROKER_PROTOCOL_VERSION)
+/// and [`VM_HTTP_CONTRACT_VERSION`](writ_vm_git::VM_HTTP_CONTRACT_VERSION).
+pub const HOST_PROTOCOL_VERSION: u32 = 2;
 
 /// A request to the broker. The `type` field names the operation. The broker
 /// rejects unknown fields, including misspellings such as `agentkind` for
@@ -133,6 +134,14 @@ pub enum ClientMessage {
     /// Look up a staged push by request ID. A missing entry returns
     /// [`ServerMessage::UnknownStagedPush`].
     ShowStagedPush { request_id: RequestId },
+    /// Ask for the commits and patches that would be published by approving a
+    /// staged push. The reply is [`ServerMessage::StagedPushChanges`], or
+    /// [`ServerMessage::UnknownStagedPush`] if there is no such push.
+    ///
+    /// This is separate from [`ClientMessage::ShowStagedPush`] because the
+    /// broker has to ask GitHub which commits it already has. It gets a token
+    /// for that, which is recorded in the audit log.
+    ShowStagedPushChanges { request_id: RequestId },
     /// Reject a staged push. The broker records the decision and reason before
     /// deleting the staged files. A cleanup error can therefore leave the push
     /// rejected.
@@ -266,6 +275,16 @@ pub enum ServerMessage {
     /// Details of a staged push, including the size of the bundle and the
     /// associated audit record.
     StagedPush { push: StagedPushDetail },
+    /// The commits that a staged push adds, in the format of `git log --patch`.
+    /// The guest wrote this text and it can contain anything, including
+    /// terminal control codes. Clients must make it safe before displaying it.
+    ///
+    /// It is encoded as base64, because files don't have to be valid UTF-8.
+    StagedPushChanges {
+        request_id: RequestId,
+        #[serde(with = "base64_bytes")]
+        log: Vec<u8>,
+    },
     /// The broker found no staging entry with this request ID.
     UnknownStagedPush { request_id: RequestId },
     /// The broker recorded the rejection and removed the staged files.
@@ -360,6 +379,12 @@ impl std::fmt::Debug for ServerMessage {
                 .debug_struct("StagedPushes")
                 .field("pushes", pushes)
                 .finish(),
+            // The log can be up to a megabyte, so only print its length.
+            Self::StagedPushChanges { request_id, log } => f
+                .debug_struct("StagedPushChanges")
+                .field("request_id", request_id)
+                .field("log_bytes", &log.len())
+                .finish(),
             Self::StagedPush { push } => f.debug_struct("StagedPush").field("push", push).finish(),
             Self::UnknownStagedPush { request_id } => f
                 .debug_struct("UnknownStagedPush")
@@ -406,6 +431,22 @@ impl std::fmt::Debug for ServerMessage {
                 .finish(),
             Self::Error { message } => f.debug_struct("Error").field("message", message).finish(),
         }
+    }
+}
+
+/// Encode bytes as a base64 string in JSON.
+mod base64_bytes {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use serde::Deserialize as _;
+
+    pub fn serialize<S: serde::Serializer>(bytes: &[u8], to: S) -> Result<S::Ok, S::Error> {
+        to.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<u8>, D::Error> {
+        let text = String::deserialize(from)?;
+        STANDARD.decode(text).map_err(serde::de::Error::custom)
     }
 }
 

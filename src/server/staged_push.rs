@@ -159,6 +159,113 @@ pub(super) async fn show_staged_push<S: SecretStore + Send + Sync + 'static>(
     }
 }
 
+/// Reply to [`ClientMessage::ShowStagedPushChanges`].
+///
+/// We need to read the repository to find out which commits GitHub already has.
+/// Get the token through [`request_capability`], so that the policy applies and
+/// the audit log records it. This uses a new session, because the one that made
+/// the push has usually ended.
+pub(super) async fn show_staged_push_changes<S: SecretStore + Send + Sync + 'static>(
+    state: &Arc<BrokerState<S>>,
+    request_id: RequestId,
+) -> ServerMessage {
+    let Some(staging_store) = state.staging_store.clone() else {
+        return staging_not_configured();
+    };
+    let Some(runtime) = state.promote_runtime.clone() else {
+        return approve_staged_push_not_configured("promote_runtime");
+    };
+    let entry = match load_staged_entry(&staging_store, request_id).await {
+        Ok(entry) => entry,
+        Err(resp) => return resp,
+    };
+    let error = |message: String| ServerMessage::Error {
+        message: truncate_for_wire(message, MAX_WIRE_ERROR_BYTES),
+    };
+    let agent_kind = match check_approvable_push(state, request_id, entry.receipt()).await {
+        Ok(approvable) => approvable.agent_kind,
+        Err(resp) => return resp,
+    };
+    let api_base = match state.minter.api_base_for_agent(agent_kind) {
+        Ok(api_base) => api_base.to_string(),
+        Err(err) => {
+            return error(format!(
+                "cannot choose a GitHub App to read the repository with: {}",
+                err.agent_message()
+            ));
+        }
+    };
+
+    let review = SessionRecord {
+        session_id: SessionId::new(),
+        label: Some(format!("operator review of staged push {request_id}")),
+        agent_kind,
+        agent_model: None,
+        opened_at: UnixMillis::now(),
+        closed_at: None,
+    };
+    if let Err(err) = state.audit.open_session(&review) {
+        return error(format!(
+            "could not open an audit session for the review: {err}"
+        ));
+    }
+    let read = CapabilityRequest::GitHub(GitHubRequest::Contents {
+        access: GitHubAccess::Read,
+        repo: entry.receipt().repo().as_repo_ref().clone(),
+    });
+    let granted = request_capability(review.session_id, read, state).await;
+    if let Err(err) = state
+        .audit
+        .close_session(review.session_id, UnixMillis::now())
+    {
+        return error(format!("could not close the review's audit session: {err}"));
+    }
+    let token = match granted {
+        CapabilityOutcome::Granted { token, .. } => token,
+        CapabilityOutcome::Denied { reason } => return error(format!("read refused: {reason}")),
+        CapabilityOutcome::Error { message } => return error(message),
+        CapabilityOutcome::UnknownSession { .. } | CapabilityOutcome::ClosedSession { .. } => {
+            return error(
+                "the audit session for this review disappeared while getting a token".into(),
+            );
+        }
+    };
+    let token = match GitSecretValue::new(token) {
+        Ok(token) => token,
+        Err(err) => return error(format!("the new token cannot be used: {err}")),
+    };
+
+    let (receipt, bytes) = entry.into_parts();
+    match describe_push(
+        &runtime,
+        state.git_data_http(),
+        &api_base,
+        &token,
+        receipt.repo(),
+        &receipt_lease(&receipt),
+        &StagedBundle {
+            branch: receipt.branch(),
+            tip: receipt.new_head(),
+            bytes: &bytes,
+        },
+    )
+    .await
+    {
+        Ok(log) => ServerMessage::StagedPushChanges { request_id, log },
+        Err(err) => error(format!("could not show what the push changes: {err}")),
+    }
+}
+
+/// What the branch must look like before we publish the push. If the receipt
+/// doesn't name a remote commit, the push creates a branch, so the branch must
+/// not exist.
+fn receipt_lease(receipt: &crate::vm_git::VmGitPushStagedReceipt) -> BranchState {
+    match receipt.expected_remote_head() {
+        Some(head) => BranchState::At(head.clone()),
+        None => BranchState::Absent,
+    }
+}
+
 // Keep operator names short enough for the audit log.
 pub(crate) const MAX_OPERATOR_BYTES: usize = 256;
 
@@ -769,13 +876,9 @@ async fn execute_started_attempt<S: SecretStore + Send + Sync + 'static>(
     let receipt = entry.receipt();
     let repo = receipt.repo().clone();
     let branch = receipt.branch().clone();
-    // A receipt without a remote commit is for a push that creates a branch, so
-    // the branch must not exist. `check_approvable_push` has already checked
-    // that the receipt agrees with the audit log.
-    let lease = match receipt.expected_remote_head() {
-        Some(head) => BranchState::At(head.clone()),
-        None => BranchState::Absent,
-    };
+    // `check_approvable_push` has already checked that the receipt agrees with
+    // the audit log.
+    let lease = receipt_lease(receipt);
     let bundle_tip = receipt.new_head().clone();
     let (_, bundle_bytes) = entry.into_parts();
 
