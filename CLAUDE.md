@@ -50,8 +50,39 @@ whether a timeout fires. The default (one thread per core) is the right setting;
 if the machine is otherwise busy, run with *fewer*. See
 `docs/known-test-flakes.md`.
 
-After raising a PR, run `codex review --base main` to get a Codex review. It
-prints a great deal to stdout before the freeform review text at the end.
+### Codex reviews
+
+Every change to `main` needs a recorded Codex review, and CI's `codex-review` job
+fails a pull request without one. After committing and running the gates above,
+and before pushing, run
+
+```sh
+./scripts/codex-review.sh run     # several minutes
+```
+
+It reviews the branch's commits since its merge base with `origin`'s `main`,
+prints the verdict and findings, and pushes the round to
+`refs/reviews/<branch>/<n>`. Do not call `codex review` directly: a round that is
+not recorded does not count.
+
+- Review again after any change to the head. A rebase the change survives without
+  conflict keeps its review; `./scripts/codex-review.sh check` says whether the
+  current head is covered.
+- Leave the checkout alone while it runs. Codex reads the working tree, and a
+  round after which the tree or `HEAD` differs is not recorded.
+- The gate checks that the change was reviewed, not that the verdict was good.
+  Address what you agree with and repeat; for what you do not, say why in the pull
+  request. If rounds keep finding real defects, or findings that chain to the last
+  round's fix, step back: ask whether the approach is wrong, or whether a property
+  test would have found them all at once.
+- Codex's content filter sometimes cuts a review off; the script records that and
+  exits 3. Run it once more. If the same change is cut off twice, stop and tell the
+  user. Only if they then agree that this change may go without, record it with
+  `./scripts/codex-review.sh waive --reason "..."`. Never waive a review for being
+  slow or for its findings.
+
+A pull request stacked on another is reviewed against `main` like any other, so
+review it once its parent has merged.
 
 ## Feature flags (a common footgun)
 

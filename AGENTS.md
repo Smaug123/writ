@@ -8,6 +8,8 @@ Before committing, run every one of these gates (the same list as `CLAUDE.md`). 
 6. `nix build .#packages.x86_64-linux.default` (the separate Nix-build CI job)
 7. `./scripts/test-proof-helpers.sh` (the pure-bash helpers the `prove-*.sh` harnesses share)
 
+Then get the change reviewed with `./scripts/codex-review.sh run`, which CI also checks for. See "Codex reviews" in `CLAUDE.md`.
+
 The cargo doc gate is easy to forget because `cargo build`, `cargo test`, and `cargo clippy` all silently pass on a broken intra-doc link — only `cargo doc` (with the rustdoc warnings denied) surfaces it. Treat it as load-bearing as the clippy gate.
 
 ## Architecture

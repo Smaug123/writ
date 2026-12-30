@@ -28,6 +28,10 @@ jobs:
       run: |
         ./scripts/test-proof-helpers.sh
 
+    - name: Test the codex review record and its gate
+      run: |
+        ./scripts/codex-review.test.sh
+
     - name: Install Nix
       uses: DeterminateSystems/nix-installer-action@ab0a9732c6464e5bb81efb82a2103c7d98f0946f
 
@@ -177,9 +181,35 @@ jobs:
       run: |
         nix develop --command cargo test -p writ-guest-init --test official_image_handoff -- --ignored --test-threads=1
 
+  # A pull request's change must be one that a recorded `codex review` round
+  # reviewed, at high or xhigh reasoning effort. Rounds are recorded by
+  # `scripts/codex-review.sh run`, as refs under refs/reviews/; codex itself
+  # never runs here.
+  codex-review:
+    name: Codex review recorded
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout code
+      if: github.event_name == 'pull_request'
+      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+      with:
+        # The gate replays each recorded round's change, from that round's
+        # base, onto the pull request's merge base with main. A shallow
+        # checkout has neither base.
+        fetch-depth: 0
+
+    - name: Check that a recorded round reviewed this diff
+      if: github.event_name == 'pull_request'
+      env:
+        GITHUB_PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        GITHUB_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      run: |
+        ./scripts/codex-review.sh check
+
   all-required-checks-complete:
     if: ${{ always() }}
-    needs: [nix-build, rust, guest-image]
+    needs: [nix-build, rust, guest-image, codex-review]
     runs-on: ubuntu-latest
     steps:
       - uses: G-Research/common-actions/check-required-lite@2b7dc49cb14f3344fbe6019c14a31165e258c059
