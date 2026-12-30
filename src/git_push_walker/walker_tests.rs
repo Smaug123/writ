@@ -178,6 +178,7 @@ async fn replay_walks_linear_chain_and_remaps_parents() {
 
     let mut seed = ShaMap::new();
     seed.seed_commit_identity(upstream.clone());
+    seed.seed_published_except(tree_bundle.iter().chain(&blob_bundle).cloned().collect());
 
     let client = client_against(&server, "ghs_fake_token");
     let (final_sha, map) = replay_commits(
@@ -198,6 +199,10 @@ async fn replay_walks_linear_chain_and_remaps_parents() {
     assert_eq!(map.blob_count(), 2);
     // Upstream stays as identity.
     assert_eq!(map.commit(&upstream), Some(&upstream));
+    // The list of new files only covered these commits. If the map is used for a
+    // later commit, we don't know whether GitHub has that commit's files.
+    let later = sample_object_id('9');
+    assert_eq!((map.tree(&later), map.blob(&later)), (None, None));
 }
 
 /// A merge commit with two parents, both of which appear earlier

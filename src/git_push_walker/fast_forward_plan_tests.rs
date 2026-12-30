@@ -6,7 +6,7 @@ use super::test_support::*;
 use super::*;
 use serde_json::json;
 use std::path::PathBuf;
-use wiremock::matchers::{body_json, method, path};
+use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// Assert a planner result is `Replay` and return the inner
@@ -539,16 +539,13 @@ async fn fast_forward_plan_seeds_replay_commits_end_to_end() {
     assert_eq!(plan_seed.commit(&expected), Some(&expected));
 
     let server = MockServer::start().await;
-    let empty_tree_app = sample_object_id('d');
     let c1_app = sample_object_id('e');
     let c2_app = sample_object_id('f');
+    // Neither commit changes any files, so GitHub already has everything else.
     Mock::given(method("POST"))
         .and(path("/repos/owner/name/git/trees"))
-        .and(body_json(json!({ "tree": [] })))
-        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
-            "sha": empty_tree_app.as_str(),
-        })))
-        .expect(1)
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
         .mount(&server)
         .await;
     Mock::given(method("POST"))

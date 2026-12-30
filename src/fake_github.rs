@@ -9,9 +9,10 @@
 //! creates installation tokens:
 //!
 //! * `POST /repos/{o}/{n}/git/blobs`, `git/trees` and `git/commits` store an
-//!   object and return an ID made up by the model. The response says that a
-//!   commit is verified if it was sent with a signature, and `unsigned`
-//!   otherwise.
+//!   object and return an ID made up by the model. They return 422 if a tree or
+//!   commit refers to an object that the model doesn't have, so tests fail if
+//!   we forget to upload something. The response says that a commit is verified
+//!   if it was sent with a signature, and `unsigned` otherwise.
 //! * `GET /repos/{o}/{n}/git/ref/heads/{branch}` returns the branch tip.
 //! * `GET /repos/{o}/{n}/branches` lists every branch, one page at a time.
 //! * `PATCH /repos/{o}/{n}/git/refs/heads/{branch}` moves the branch if the new
@@ -197,7 +198,22 @@ impl FakeGitHub {
             .and(path(trees_path))
             .respond_with(WithModel(
                 Arc::clone(&model),
-                |model: &mut GitHubModel, _req: &Request| {
+                |model: &mut GitHubModel, req: &Request| {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(&req.body).unwrap_or(json!({}));
+                    for entry in body["tree"].as_array().into_iter().flatten() {
+                        // A submodule refers to a commit in another repository,
+                        // so GitHub won't have it.
+                        let known = entry["type"] == "commit"
+                            || entry["sha"]
+                                .as_str()
+                                .is_some_and(|sha| model.objects.contains_key(sha));
+                        if !known {
+                            return ResponseTemplate::new(422).set_body_json(
+                                json!({ "message": format!("tree.sha {} is not valid", entry["sha"]) }),
+                            );
+                        }
+                    }
                     let sha = model.mint_sha();
                     model.objects.insert(sha.clone(), ObjectRecord::Tree);
                     ResponseTemplate::new(201).set_body_json(json!({ "sha": sha }))
@@ -227,6 +243,18 @@ impl FakeGitHub {
                                 .collect()
                         })
                         .unwrap_or_default();
+                    let tree = body["tree"].as_str().unwrap_or_default();
+                    if !matches!(model.objects.get(tree), Some(ObjectRecord::Tree)) {
+                        return ResponseTemplate::new(422)
+                            .set_body_json(json!({ "message": "Tree SHA does not exist" }));
+                    }
+                    if !parents.iter().all(|parent| {
+                        matches!(model.objects.get(parent), Some(ObjectRecord::Commit { .. }))
+                    }) {
+                        return ResponseTemplate::new(422).set_body_json(
+                            json!({ "message": "Parent SHA does not exist or is not a commit object" }),
+                        );
+                    }
                     let signed = body.get("signature").is_some_and(|s| !s.is_null());
                     let sha = model.mint_sha();
                     model
@@ -444,6 +472,16 @@ impl FakeGitHub {
                 parents: parents.iter().map(|p| p.to_string()).collect(),
             },
         );
+    }
+
+    /// Add trees and blobs that GitHub already has.
+    pub(crate) fn seed_contents(&self, trees: &[String], blobs: &[String]) {
+        let mut model = self.lock();
+        for (shas, record) in [(trees, ObjectRecord::Tree), (blobs, ObjectRecord::Blob)] {
+            for sha in shas {
+                model.objects.insert(sha.clone(), record.clone());
+            }
+        }
     }
 
     /// A `'static` closure that forcibly points `branch` at `sha` —
@@ -752,15 +790,61 @@ mod tests {
         assert_eq!(fake.ref_of("main").unwrap(), child.as_str());
     }
 
-    /// Signed commit creates carry the affirmative verification block
-    /// the real contract demands; the real client accepts them
-    /// end-to-end. Unsigned creates get `reason: "unsigned"`.
+    /// GitHub rejects an object that refers to a missing one. The fake must do
+    /// the same, or the tests wouldn't notice when we skip a necessary upload.
+    #[tokio::test]
+    async fn trees_and_commits_naming_unknown_objects_are_refused() {
+        let fake = FakeGitHub::start("owner", "name", 999).await;
+        let client = client(&fake);
+        let entry = |sha: GitObjectId| TreeEntry {
+            path: "file".into(),
+            kind: TreeEntryKind::Blob,
+            sha,
+        };
+        client
+            .create_tree(&repo(), &[entry(oid('9'))])
+            .await
+            .expect_err("a tree cannot name a blob GitHub lacks");
+        fake.seed_contents(&[], &[oid('9').as_str().to_string()]);
+        let tree = client
+            .create_tree(&repo(), &[entry(oid('9'))])
+            .await
+            .unwrap();
+
+        let identity = ident();
+        let commit = |tree: GitObjectId, parents: Vec<GitObjectId>| {
+            let (client, identity) = (&client, &identity);
+            async move {
+                client
+                    .create_commit(
+                        &repo(),
+                        &CommitRequest {
+                            tree: &tree,
+                            parents: &parents,
+                            message: "msg",
+                            author: identity,
+                            committer: identity,
+                            signature: None,
+                        },
+                    )
+                    .await
+            }
+        };
+        commit(oid('8'), vec![]).await.expect_err("unknown tree");
+        commit(tree.clone(), vec![oid('7')])
+            .await
+            .expect_err("unknown parent");
+        commit(tree, vec![]).await.expect("both known");
+    }
+
+    /// A commit sent with a signature comes back as verified, and the real
+    /// client accepts it. A commit without one comes back as `unsigned`.
     #[tokio::test]
     async fn signed_commit_create_is_verified_end_to_end() {
         let fake = FakeGitHub::start("owner", "name", 999).await;
         let client = client(&fake);
         let identity = ident();
-        let tree = oid('d');
+        let tree = client.create_tree(&repo(), &[]).await.unwrap();
         let signed = client
             .create_commit(
                 &repo(),

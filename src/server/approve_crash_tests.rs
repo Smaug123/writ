@@ -100,6 +100,8 @@ impl ApproveWorld {
         // The existing branch points to the commit that the bundle builds on.
         // An update starts from here, and a new branch forks from here.
         github.set_ref(EXISTING_BRANCH, origin.prereq().as_str());
+        let (trees, blobs) = origin.published_contents();
+        github.seed_contents(trees, blobs);
 
         let tmp = tempfile::tempdir().expect("approve world tempdir");
         let audit_path = tmp.path().join("audit.sqlite3");
@@ -299,15 +301,22 @@ async fn approve_pipeline_succeeds_end_to_end(shape: PushShape) {
     );
     assert_eq!(world.publishes(), 1, "exactly one publish");
     assert_eq!(world.github.ref_write_requests().len(), 1);
-    // Only the new commit should be uploaded, because GitHub already has its
-    // parent. This is true even when the bundle contains the whole history.
-    let commits_created = world
-        .github
-        .requests()
-        .iter()
-        .filter(|r| r.path.ends_with("/git/commits"))
-        .count();
-    assert_eq!(commits_created, 1, "only unpublished commits are replayed");
+    // We should only upload what the push changed: one commit, the file it
+    // edits, and the two directories that contain it. GitHub already has
+    // everything else, even if the bundle contains the whole history.
+    let created = |kind: &str| {
+        let requests = world.github.requests();
+        requests.iter().filter(|r| r.path.ends_with(kind)).count()
+    };
+    assert_eq!(
+        [
+            created("/git/commits"),
+            created("/git/trees"),
+            created("/git/blobs")
+        ],
+        [1, 2, 1],
+        "only unpublished objects are uploaded",
+    );
     if shape == PushShape::CreateBranch {
         assert_eq!(
             world.github.ref_history(EXISTING_BRANCH),

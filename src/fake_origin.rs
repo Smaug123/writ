@@ -1,13 +1,15 @@
 //! Serve a Git repository on the loopback interface for tests of staged pushes.
 //!
 //! The repository starts with a base commit. A matching bundle contains the
-//! proposed change. Use [`FakeOrigin::prereq`] for the expected remote head and
-//! [`FakeOrigin::tip`] for the proposed head. These tests require Git.
+//! proposed change, which edits one file out of three. Use
+//! [`FakeOrigin::prereq`] for the expected remote head and [`FakeOrigin::tip`]
+//! for the proposed head. These tests require Git.
 //!
-//! The staging code fetches a commit by ID. Git's static HTTP protocol can serve
-//! the loose objects directly once `git update-server-info` has written the refs.
+//! The staging code fetches a commit by ID. Git's static HTTP protocol can
+//! serve the loose objects directly once `git update-server-info` has written
+//! the refs.
 
-use crate::test_support::{required_tool, rev_parse, run_git};
+use crate::test_support::{git_stdout, required_tool, rev_parse, run_git};
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 
@@ -38,6 +40,8 @@ pub(crate) struct FakeOrigin {
     tip: GitObjectId,
     bundle: Vec<u8>,
     full_history_bundle: Vec<u8>,
+    published_trees: Vec<String>,
+    published_blobs: Vec<String>,
 }
 
 impl Drop for FakeOrigin {
@@ -60,17 +64,36 @@ impl FakeOrigin {
         let work = tmp.path().join("work");
         std::fs::create_dir(&work).expect("create work dir");
         run_git(&git, &work, &["init", "--quiet", "--initial-branch=main"]);
-        run_git(
-            &git,
-            &work,
-            &["commit", "--allow-empty", "--quiet", "-m", "base"],
-        );
+        std::fs::create_dir(work.join("dir")).expect("create fixture dir");
+        for (path, contents) in [
+            ("top", "unchanged\n"),
+            ("dir/kept", "also unchanged\n"),
+            ("dir/changed", "before\n"),
+        ] {
+            std::fs::write(work.join(path), contents).expect("write fixture file");
+        }
+        run_git(&git, &work, &["add", "."]);
+        run_git(&git, &work, &["commit", "--quiet", "-m", "base"]);
         let prereq = rev_parse(&git, &work, "HEAD");
-        run_git(
-            &git,
-            &work,
-            &["commit", "--allow-empty", "--quiet", "-m", "feature"],
-        );
+        let listed = |filter: &str| -> Vec<String> {
+            let args = [
+                "ls-tree",
+                "-r",
+                "-t",
+                "--format=%(objecttype) %(objectname)",
+                "HEAD",
+            ];
+            git_stdout(&git, &work, &args)
+                .lines()
+                .filter_map(|line| line.strip_prefix(filter))
+                .map(str::to_string)
+                .collect()
+        };
+        let published_blobs = listed("blob ");
+        let mut published_trees = listed("tree ");
+        published_trees.push(git_stdout(&git, &work, &["rev-parse", "HEAD^{tree}"]));
+        std::fs::write(work.join("dir/changed"), "after\n").expect("change fixture file");
+        run_git(&git, &work, &["commit", "--quiet", "-a", "-m", "feature"]);
         let tip = rev_parse(&git, &work, "HEAD");
 
         // The staged bundle: everything past the prerequisite, with
@@ -139,6 +162,8 @@ impl FakeOrigin {
             tip,
             bundle,
             full_history_bundle,
+            published_trees,
+            published_blobs,
         }
     }
 
@@ -157,6 +182,11 @@ impl FakeOrigin {
     /// The bundle tip — the staged receipt's `new_head`.
     pub(crate) fn tip(&self) -> &GitObjectId {
         &self.tip
+    }
+
+    /// The trees and blobs in the base commit, which GitHub already has.
+    pub(crate) fn published_contents(&self) -> (&[String], &[String]) {
+        (&self.published_trees, &self.published_blobs)
     }
 
     pub(crate) fn bundle_bytes(&self) -> &[u8] {
