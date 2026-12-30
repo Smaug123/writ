@@ -1,0 +1,12 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 93b890603c2471010dc1efca7730ac27e0a86afe206943f77c8300aafb69607e # shrinks to lines = ["", "feat: a subject"], end = ""
+cc d213a226b86343f2c302ce34888a749c9e45b45ab6f8f46193bd601a7e362a9c # shrinks to lines = ["", "feat: a subject", "", "# a comment"], end = ""
+cc e4369158bc3f2d8b5013b431431b086c32b208da51be86ee468b48e286f50887 # shrinks to lines = ["", "feat: a subject", "Co-authored-by: Claude Opus 5.6 <noreply@anthropic.com>", "  an indented line"], end = ""
+cc 9fa23b6712da506a4d4206a03aa224ded1829250cbf83c81388a4a3bbe34beff # shrinks to lines = ["\u{c}", "feat: a subject"], end = ""
+cc 622063783f049deb9a85929464079e4cd12d4a17b3e86352c731fe5259c8a622 # shrinks to lines = ["", "Conflicts:"], end = ""
+cc 5ff8588f324798d433fed45ca3c0fbc604d3be6e0ef4df585a21b3052bb296de # shrinks to lines = [" "], end = ""

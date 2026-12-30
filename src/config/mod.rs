@@ -18,6 +18,7 @@ use crate::agent_vm_lifecycle::{
     AgentVmLifecycleConfigError, AgentVmResources, AgentVmSessionStateStore, AgentVmToolPaths,
     BrokerPlacement, ConfiguredIpv6Profile, ContainerImage, default_agent_vm_state_dir,
 };
+use crate::commit_publisher::{CommitPublisher, Committer};
 use crate::core::{
     AgentNetworkPool, AgentVmConfigError, BrokerPortRange, CidrParseError, Ipv4Cidr, Ipv6Cidr,
 };
@@ -121,6 +122,10 @@ pub struct DaemonConfig {
     /// section.
     #[serde(default)]
     pub run_agent: Option<RunAgentDaemonConfig>,
+    /// Who to publish approved pushes as. If this is missing, writd refuses to
+    /// approve pushes. You can still stage, list and reject them.
+    #[serde(default)]
+    pub git_push_publish: Option<GitPushPublishConfig>,
     /// Where to store agent output. Both host and VM runs write `stdout.log` and
     /// `stderr.log` under `<root>/<run-id>/`. Defaults to
     /// [`default_agent_run_log_root`].
@@ -233,6 +238,44 @@ pub struct RunAgentDaemonConfig {
     pub spawn_timeout_secs: Option<AgentRunTimeout>,
 }
 
+/// The `git_push_publish` section of the configuration, which says who to
+/// publish commits as.
+///
+/// writ only publishes commits that GitHub marks as Verified. For that, the
+/// signing key must be registered on the GitHub account that owns the
+/// committer's email address, with the type "Signing Key".
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitPushPublishConfig {
+    pub committer: Committer,
+    /// Name of the SSH signing key in the secret store. Defaults to
+    /// `writ-signing-key`, which is also used to sign the records of agent
+    /// runs. The key is created when writd first starts.
+    #[serde(default)]
+    pub signing_key_secret: Option<SecretKey>,
+}
+
+fn default_signing_key_secret() -> SecretKey {
+    SecretKey::new(DEFAULT_WRIT_SIGNING_KEY_SECRET)
+        .expect("DEFAULT_WRIT_SIGNING_KEY_SECRET is a valid SecretKey")
+}
+
+impl GitPushPublishConfig {
+    pub fn materialize(
+        &self,
+        store: &dyn SecretStore,
+    ) -> Result<CommitPublisher, SigningKeyStoreError> {
+        let key = self
+            .signing_key_secret
+            .clone()
+            .unwrap_or_else(default_signing_key_secret);
+        Ok(CommitPublisher {
+            committer: self.committer.clone(),
+            signing_key: ensure_signing_key(store, &key)?.into_signing_key(),
+        })
+    }
+}
+
 /// Name of the secret that holds Writ's SSH signing key unless the operator chooses
 /// another name.
 pub const DEFAULT_WRIT_SIGNING_KEY_SECRET: &str = "writ-signing-key";
@@ -246,10 +289,9 @@ impl RunAgentDaemonConfig {
 
     /// Return the configured secret name or [`DEFAULT_WRIT_SIGNING_KEY_SECRET`].
     pub fn signing_key_secret_or_default(&self) -> SecretKey {
-        self.signing_key_secret.clone().unwrap_or_else(|| {
-            SecretKey::new(DEFAULT_WRIT_SIGNING_KEY_SECRET)
-                .expect("DEFAULT_WRIT_SIGNING_KEY_SECRET is a valid SecretKey")
-        })
+        self.signing_key_secret
+            .clone()
+            .unwrap_or_else(default_signing_key_secret)
     }
 
     /// Open or create the notes repository, then load the signing key from `store`.

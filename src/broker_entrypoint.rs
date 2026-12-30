@@ -293,6 +293,7 @@ async fn prepare_broker(args: &BrokerArgs) -> Result<PreparedBroker, BrokerRunEr
         staging_store: None,
         notes_repo: None,
         signing_key: None,
+        commit_publisher: None,
         run_agent_spawn: None,
         agent_run_slots: Default::default(),
         promote_runtime,

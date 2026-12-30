@@ -370,8 +370,8 @@ pub(super) async fn approve_staged_push<S: SecretStore + Send + Sync + 'static>(
     let Some(promote_runtime) = state.promote_runtime.clone() else {
         return approve_staged_push_not_configured("promote_runtime");
     };
-    let Some(signing_key) = state.signing_key.clone() else {
-        return approve_staged_push_not_configured("signing_key");
+    let Some(publisher) = state.commit_publisher.clone() else {
+        return approve_staged_push_not_configured("git_push_publish");
     };
 
     let entry = match load_staged_entry(&staging_store, request_id).await {
@@ -379,8 +379,8 @@ pub(super) async fn approve_staged_push<S: SecretStore + Send + Sync + 'static>(
         Err(resp) => return resp,
     };
 
-    let agent_kind = match check_approvable_push(state, request_id, entry.receipt()).await {
-        Ok(agent_kind) => agent_kind,
+    let approvable = match check_approvable_push(state, request_id, entry.receipt()).await {
+        Ok(approvable) => approvable,
         Err(resp) => return resp,
     };
 
@@ -395,10 +395,10 @@ pub(super) async fn approve_staged_push<S: SecretStore + Send + Sync + 'static>(
         attempt_id,
         request_id,
         &operator,
-        agent_kind,
+        approvable,
         entry,
         &promote_runtime,
-        &signing_key,
+        &publisher,
     )
     .await
     {
@@ -459,13 +459,23 @@ fn carrier_audit_divergence(
     }
 }
 
-/// Check that the push was staged, remains undecided and matches its audit record
-/// before asking GitHub for a token.
+/// What the audit log says about where a push came from.
+struct ApprovablePush {
+    /// Which GitHub App to get a token from.
+    agent_kind: Option<crate::core::AgentKind>,
+    /// A trailer for each model that worked on the change. These come from the
+    /// broker's own records of the session's requests.
+    co_authors: Vec<TrailerSource>,
+}
+
+/// Check that the push was staged, remains undecided and matches its audit
+/// record before asking GitHub for a token. Return what the audit log says
+/// about where it came from.
 async fn check_approvable_push<S: SecretStore + Send + Sync + 'static>(
     state: &Arc<BrokerState<S>>,
     request_id: RequestId,
     receipt: &crate::vm_git::VmGitPushStagedReceipt,
-) -> Result<Option<crate::core::AgentKind>, ServerMessage> {
+) -> Result<ApprovablePush, ServerMessage> {
     // Joined audit view: the source of truth for the prior-resolution
     // short-circuit (so a duplicate approve never starts an attempt or
     // wastes a mint), the outcome-row precondition, and the session-id
@@ -559,7 +569,31 @@ async fn check_approvable_push<S: SecretStore + Send + Sync + 'static>(
         }
     };
 
-    Ok(session.agent_kind)
+    // Only include models that were used before the push was staged. Anything
+    // the session did later isn't part of this change.
+    let models = {
+        let audit = Arc::clone(&state.audit);
+        let until = audit_entry.received_at;
+        tokio::task::spawn_blocking(move || audit.models_answering_session(session_id, until)).await
+    };
+    let models = match models {
+        Ok(Ok(models)) => models,
+        Ok(Err(err)) => {
+            return Err(ServerMessage::Error {
+                message: format!("model lookup failed: {err}"),
+            });
+        }
+        Err(err) => {
+            return Err(ServerMessage::Error {
+                message: format!("model lookup task failed: {err}"),
+            });
+        }
+    };
+
+    Ok(ApprovablePush {
+        agent_kind: session.agent_kind,
+        co_authors: co_authors(&models),
+    })
 }
 
 /// Record the start of an approval. This prevents another operator from rejecting
@@ -618,10 +652,10 @@ async fn execute_started_attempt<S: SecretStore + Send + Sync + 'static>(
     attempt_id: ApproveAttemptId,
     request_id: RequestId,
     operator: &str,
-    agent_kind: Option<crate::core::AgentKind>,
+    approvable: ApprovablePush,
     entry: StagedEntry,
     promote_runtime: &PromoteRuntimeConfig,
-    signing_key: &WritSigningKey,
+    publisher: &CommitPublisher,
 ) -> Result<crate::vm_git::GitObjectId, ServerMessage> {
     // The staged push targets one repo and needs `contents:write` to
     // publish it. Route that as a `CapabilityRequest` through the same
@@ -656,7 +690,7 @@ async fn execute_started_attempt<S: SecretStore + Send + Sync + 'static>(
 
     let mint_result = state
         .minter
-        .mint_for_agent(&state.secrets, agent_kind, authorization)
+        .mint_for_agent(&state.secrets, approvable.agent_kind, authorization)
         .await;
     let minted = match mint_result {
         Ok(m) => m,
@@ -745,6 +779,18 @@ async fn execute_started_attempt<S: SecretStore + Send + Sync + 'static>(
     let bundle_tip = receipt.new_head().clone();
     let (_, bundle_bytes) = entry.into_parts();
 
+    let committer = match publisher.committer.at(time::OffsetDateTime::now_utc()) {
+        Ok(committer) => committer,
+        Err(err) => {
+            let detail = format!("committer identity unusable: {err}");
+            resolve_pre_patch_failure(state, attempt_id, request_id, &detail, Some(mint_audit))
+                .await;
+            return Err(ServerMessage::Error {
+                message: format!("approve could not build its committer identity: {err}"),
+            });
+        }
+    };
+
     // Phase 1 — everything that provably cannot move the branch on
     // GitHub: fetch, unbundle, plan, and the walker's object uploads.
     // The attempt row stays `Started` throughout, which is the state
@@ -760,11 +806,11 @@ async fn execute_started_attempt<S: SecretStore + Send + Sync + 'static>(
         &lease,
         &bundle_tip,
         &bundle_bytes,
-        signing_key,
-        // No trailers: the design pins a per-approve trailer set (operator
-        // id, original commit sha) but the policy is not ratified, so the
-        // bundle's commits are replayed verbatim.
-        &[],
+        PublishAs {
+            committer: &committer,
+            signing_key: &publisher.signing_key,
+        },
+        &approvable.co_authors,
         attempt_id,
     )
     .await;
@@ -1091,7 +1137,8 @@ fn approve_staged_push_not_configured(component: &str) -> ServerMessage {
     ServerMessage::Error {
         message: format!(
             "ApproveStagedPush dispatch is not configured: {component} is unset; \
-             writd needs staging_store + promote_runtime + signing_key to serve ApproveStagedPush"
+             writd needs the `git_push_publish` and `agent_vm` config sections to serve \
+             ApproveStagedPush"
         ),
     }
 }

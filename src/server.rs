@@ -22,6 +22,7 @@ use crate::audit::{
     GitPushResolutionRecord, HostMintAuditTable, HostMintOutcome, PreMintRecord, PromoteMintAudit,
     ReconciliationTarget, RejectBlocker,
 };
+use crate::commit_publisher::{CommitPublisher, PublishAs};
 use crate::core::{
     ApproveAttemptId, CapabilityRequest, GITHUB_INSTALLATION_TOKEN_MAX_SECONDS, GitHubAccess,
     GitHubRequest, RequestId, SessionId, SessionRecord, TtlSeconds, UnixMillis,
@@ -30,6 +31,7 @@ use crate::core::{NotesRef, Sha256Hex};
 use crate::git_push_approve::{RunApproveError, prepare_approve};
 use crate::git_push_promote::{CommitError, PromoteRuntimeConfig};
 use crate::git_push_staging::{GitPushStagingStore, StagedEntry, StagingError};
+use crate::git_push_trailers::{TrailerSource, co_authors};
 use crate::github::GitHubMinter;
 use crate::github_git_db::{BranchState, GitDataHttp};
 use crate::notes_repo::NotesRepo;
@@ -92,6 +94,10 @@ pub struct BrokerState<S: SecretStore> {
     pub notes_repo: Option<Arc<NotesRepo>>,
     /// Key for signing the recorded results of [`ClientMessage::RunAgent`].
     pub signing_key: Option<WritSigningKey>,
+    /// The committer and signing key to use for approved pushes, from the
+    /// `git_push_publish` section of the configuration. If this is `None`,
+    /// writd refuses to approve pushes.
+    pub commit_publisher: Option<Arc<CommitPublisher>>,
     /// Command used for host runs. A daemon that only runs agents in VMs can omit
     /// it.
     pub run_agent_spawn: Option<RunAgentSpawnConfig>,

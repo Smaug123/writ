@@ -1750,6 +1750,13 @@ rewinds the branch between the broker's last check and its update, nobody notice
 Objects reach GitHub only as App-identity re-uploads (optionally SSH-signed for the
 Verified badge), never the guest's raw bytes.
 
+**Authors and committers.** Approve creates new commits, so writ is their committer. The
+name, email address and signing key come from the `git_push_publish` section of the
+configuration (`commit_publisher.rs`). The author is still the one that the agent used.
+Approve also adds a `Co-Authored-By` trailer for each model that worked on the change,
+unless the agent has already added it. It gets these from the audit log
+(`AuditLog::models_answering_session`).
+
 **Invariants.** Parse-don't-validate on object bytes: the parser rejects
 anything `git fsck` would (tree sort order, `.git`/name aliases, bad tz, NUL) so
 an invalid object can't launder into a valid one. The planner refuses shallow

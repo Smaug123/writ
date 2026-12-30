@@ -4,6 +4,7 @@
 use super::test_fixture::InMemoryGitObjectSource;
 use super::test_support::*;
 use super::*;
+use crate::signing::WritSigningKey;
 use serde_json::json;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -20,6 +21,12 @@ fn load_test_signing_key() -> WritSigningKey {
 fn load_test_public_key() -> ssh_key::PublicKey {
     use crate::test_support::ED25519_SIGNING_PUB as PUBLIC_OPENSSH;
     ssh_key::PublicKey::from_openssh(PUBLIC_OPENSSH).expect("fixture public key parses")
+}
+
+/// The committer that signed commits use. None of the original commits use this
+/// one.
+fn writ_committer() -> CommitIdentity {
+    sample_identity("Writ")
 }
 
 /// Rebuild a single commit from the fields sent to GitHub. Its SSH signature must
@@ -79,7 +86,10 @@ async fn replay_with_signing_key_sends_verifiable_signature_to_create_commit() {
         std::slice::from_ref(&commit_bundle),
         ShaMap::new(),
         &[],
-        Some(&key),
+        Some(PublishAs {
+            committer: &writ_committer(),
+            signing_key: &key,
+        }),
     )
     .await
     .expect("walker ok");
@@ -108,7 +118,9 @@ async fn replay_with_signing_key_sends_verifiable_signature_to_create_commit() {
         tree: &tree_app,
         parents: &[],
         author: &author,
-        committer: &committer,
+        // The original commit's committer is "Bot", but the new one must be
+        // writ's.
+        committer: &writ_committer(),
         message,
     })
     .expect("canonicalise");
@@ -194,7 +206,10 @@ async fn replay_with_signing_key_signs_every_commit_in_a_chain() {
         &[c0_bundle.clone(), c1_bundle.clone()],
         ShaMap::new(),
         &[],
-        Some(&key),
+        Some(PublishAs {
+            committer: &writ_committer(),
+            signing_key: &key,
+        }),
     )
     .await
     .expect("walker ok");
@@ -222,7 +237,7 @@ async fn replay_with_signing_key_signs_every_commit_in_a_chain() {
             tree: &tree_app,
             parents: &expected_parents,
             author: &author,
-            committer: &committer,
+            committer: &writ_committer(),
             message: expected_message,
         })
         .expect("canonicalise");
@@ -231,10 +246,8 @@ async fn replay_with_signing_key_signs_every_commit_in_a_chain() {
     }
 }
 
-/// Regression pin against an inverted-Option bug: when
-/// `signing_key` is `None`, the request body must omit the
-/// `signature` field entirely (not send an empty string or a
-/// `null`). GitHub treats both as malformed.
+/// Without `publish_as`, leave the `signature` field out of the request. GitHub
+/// rejects an empty string or `null`.
 #[tokio::test]
 async fn replay_without_signing_key_omits_signature_field_from_body() {
     let server = MockServer::start().await;

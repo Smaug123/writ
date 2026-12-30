@@ -668,13 +668,10 @@ async fn approve_staged_push_without_promote_runtime_returns_not_configured() {
     );
 }
 
-/// `staging_store` and `promote_runtime` are both wired but
-/// `signing_key` is not. Without the signing key, the eventual
-/// `run_approve` call would have no app-identity to sign the
-/// replayed commits with — same diagnosis pattern as
-/// `promote_runtime`.
+/// Approving a push fails if `commit_publisher` is missing, even if everything
+/// else is set up.
 #[tokio::test]
-async fn approve_staged_push_without_signing_key_returns_not_configured() {
+async fn approve_staged_push_without_a_publisher_returns_not_configured() {
     use crate::git_push_promote::PromoteRuntimeConfig;
     use crate::vm_git_bundle::{GitCloneBaseUrl, GitCredentialBoundary, GitSecretEnvVar};
     let server = MockServer::start().await;
@@ -693,7 +690,7 @@ async fn approve_staged_push_without_signing_key_returns_not_configured() {
     .unwrap();
     let inner = Arc::get_mut(&mut state).expect("fresh Arc has no other handles");
     inner.promote_runtime = Some(Arc::new(runtime));
-    // signing_key intentionally left None.
+    // Leave `commit_publisher` as `None`.
 
     let resp = dispatch_message(
         ClientMessage::ApproveStagedPush {
@@ -706,8 +703,8 @@ async fn approve_staged_push_without_signing_key_returns_not_configured() {
     match resp {
         ServerMessage::Error { message } => {
             assert!(
-                message.contains("signing_key is unset"),
-                "expected signing_key-not-configured error, got: {message}",
+                message.contains("git_push_publish is unset"),
+                "expected git_push_publish-not-configured error, got: {message}",
             );
         }
         other => panic!("expected Error, got {other:?}"),

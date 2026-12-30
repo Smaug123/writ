@@ -9,9 +9,9 @@
 //! instead. It lists the commits that aren't on any of GitHub's branches.
 //!
 //! [`replay_commits`] reads the bundle’s objects from a [`GitObjectSource`]. It
-//! uploads the files and trees, then recreates B with the requested trailers
-//! and signature. Those changes can give B a different ID. When recreating C,
-//! the walker uses the new ID of B as its parent.
+//! uploads the files and trees, then recreates B with the requested trailers,
+//! committer and signature. Those changes can give B a different ID. When
+//! recreating C, the walker uses the new ID of B as its parent.
 //!
 //! Replay returns the new tip and the ID mappings. The caller still needs to
 //! update the branch. A signing or verification failure stops the replay before
@@ -19,19 +19,20 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
+use std::ops::Range;
 use std::path::Path;
 use std::time::Duration;
 
 use crate::clean_git::{
     self, CleanGitError, CleanGitInvocation, SMALL_STDOUT_CAP, clean_git_config_env,
 };
+use crate::commit_publisher::PublishAs;
 use crate::core::{RepoRef, SshSignature};
 use crate::git_commit_sign::{CommitSignError, CommitSigningInput, sign_commit_for_github};
 use crate::git_push_trailers::TrailerSource;
 use crate::github_git_db::{
     CommitIdentity, CommitRequest, GitDataClient, GitDataError, TreeEntry, TreeEntryKind,
 };
-use crate::signing::WritSigningKey;
 use crate::vm_git::{GitObjectId, GitObjectIdError};
 
 /// How many of the commits that a push builds on to pass to Git when we list its
@@ -244,9 +245,10 @@ pub enum ReplayError {
 /// earlier in the list or already have an entry in `seed`. Files and
 /// directories that `seed` says are on GitHub aren't uploaded again.
 ///
-/// Append the supplied trailers to each message. With a signing key, sign each
-/// new commit and require GitHub to confirm verification. Without a key, upload
-/// unsigned commits.
+/// Append the supplied trailers to each message. If `publish_as` is present,
+/// use its committer and key for every commit, and require GitHub to confirm
+/// the signature. Otherwise, keep the original committer and upload unsigned
+/// commits. Only tests do that.
 ///
 /// Return the GitHub ID of the last commit, and the IDs of all the objects that
 /// we uploaded. The caller decides when to update the branch.
@@ -257,19 +259,13 @@ pub async fn replay_commits<S: GitObjectSource>(
     commits: &[GitObjectId],
     seed: ShaMap,
     trailers: &[TrailerSource],
-    signing_key: Option<&WritSigningKey>,
+    publish_as: Option<PublishAs<'_>>,
 ) -> Result<(GitObjectId, ShaMap), ReplayError> {
     let mut map = seed;
     let mut last_app_sha: Option<GitObjectId> = None;
     for bundle_sha in commits {
         let app_sha = replay_one_commit(
-            client,
-            repo,
-            source,
-            &mut map,
-            bundle_sha,
-            trailers,
-            signing_key,
+            client, repo, source, &mut map, bundle_sha, trailers, publish_as,
         )
         .await?;
         last_app_sha = Some(app_sha);
@@ -292,7 +288,7 @@ async fn replay_one_commit<S: GitObjectSource>(
     map: &mut ShaMap,
     bundle_sha: &GitObjectId,
     trailers: &[TrailerSource],
-    signing_key: Option<&WritSigningKey>,
+    publish_as: Option<PublishAs<'_>>,
 ) -> Result<GitObjectId, ReplayError> {
     if let Some(existing) = map.commit(bundle_sha) {
         return Ok(existing.clone());
@@ -317,19 +313,22 @@ async fn replay_one_commit<S: GitObjectSource>(
     }
 
     let message = render_message(&commit.message, trailers, bundle_sha);
-    let signature: Option<SshSignature> = match signing_key {
-        Some(key) => {
+    let committer = publish_as.map_or(&commit.committer, |publish_as| publish_as.committer);
+    let signature: Option<SshSignature> = match publish_as {
+        Some(PublishAs { signing_key, .. }) => {
             let input = CommitSigningInput {
                 tree: &root_app_sha,
                 parents: &parents,
                 author: &commit.author,
-                committer: &commit.committer,
+                committer,
                 message: &message,
             };
             Some(
-                sign_commit_for_github(key, &input).map_err(|source| ReplayError::Sign {
-                    bundle_sha: bundle_sha.clone(),
-                    source,
+                sign_commit_for_github(signing_key, &input).map_err(|source| {
+                    ReplayError::Sign {
+                        bundle_sha: bundle_sha.clone(),
+                        source,
+                    }
                 })?,
             )
         }
@@ -340,7 +339,7 @@ async fn replay_one_commit<S: GitObjectSource>(
         parents: &parents,
         message: &message,
         author: &commit.author,
-        committer: &commit.committer,
+        committer,
         signature: signature.as_ref().map(SshSignature::as_str),
     };
     let new_sha = client.create_commit(repo, &request).await?;
@@ -897,49 +896,45 @@ fn parse_rev_list_boundary_output(
     Ok((commits, boundaries))
 }
 
-/// Append trailers to the message. Extend an existing trailer paragraph when
-/// possible. Otherwise separate the new block from the message with a blank line.
+/// Append trailers to the message, except for any that it already has. Extend
+/// an existing trailer paragraph when possible. Otherwise separate the new
+/// block from the message with a blank line.
 fn render_message(
     original: &str,
     trailers: &[TrailerSource],
     bundle_commit_sha: &GitObjectId,
 ) -> String {
-    if trailers.is_empty() {
-        return original.to_string();
-    }
-    // Normalise the input: strip any number of trailing newlines so
-    // we control the join. The original message's intermediate
-    // blank lines are preserved.
-    let trimmed = original.trim_end_matches('\n');
-
+    let block = trailer_block(original);
+    let existing = block.clone().map_or("", |block| &original[block]);
     let mut new_block = String::new();
     for source in trailers {
         let line = render_trailer_line(source, bundle_commit_sha);
-        if !new_block.is_empty() {
+        if !has_trailer(existing, &line) {
+            new_block.push_str(&line);
             new_block.push('\n');
         }
-        new_block.push_str(&line);
+    }
+    if new_block.is_empty() {
+        return original.to_string();
     }
 
-    let joiner = if trimmed.is_empty() {
-        // Pathological: an empty message gets a trailer-only body.
-        // Git accepts this.
-        ""
-    } else if ends_with_trailer_block(trimmed) {
-        "\n"
-    } else {
-        "\n\n"
-    };
-
-    let mut out = String::with_capacity(trimmed.len() + joiner.len() + new_block.len() + 1);
-    out.push_str(trimmed);
-    out.push_str(joiner);
-    out.push_str(&new_block);
-    // Restore a single trailing newline — git's own commit objects
-    // always end with one, and reviewers comparing replayed messages
-    // against bundle ones expect that invariant.
-    out.push('\n');
-    out
+    let trim_end = |text: &str| text.trim_end_matches(GIT_WHITESPACE).to_string();
+    match block {
+        // Add to the existing trailers.
+        Some(block) => {
+            let before = original[..block.end].trim_end_matches('\n');
+            let after = trim_end(&original[block.end..]);
+            if after.is_empty() {
+                format!("{before}\n{new_block}")
+            } else {
+                format!("{before}\n{new_block}{after}\n")
+            }
+        }
+        // Start a new paragraph. If the message is empty there is no subject, and
+        // Git won't recognise the trailers.
+        None if original.trim_end_matches('\n').is_empty() => new_block,
+        None => format!("{}\n\n{new_block}", trim_end(original)),
+    }
 }
 
 fn render_trailer_line(source: &TrailerSource, bundle_commit_sha: &GitObjectId) -> String {
@@ -951,47 +946,128 @@ fn render_trailer_line(source: &TrailerSource, bundle_commit_sha: &GitObjectId) 
     }
 }
 
-/// Does every line of a separate final paragraph look like a trailer? For
-/// example, `Fix: typo` alone is a subject. Adding trailers directly below that
-/// line would make Git skip them when parsing the message.
-fn ends_with_trailer_block(message: &str) -> bool {
-    let trimmed = message.trim_end_matches('\n');
-    let Some((_, last_paragraph)) = trimmed.rsplit_once("\n\n") else {
-        // No blank-line separator: the whole message is one
-        // paragraph, which `git interpret-trailers` treats as the
-        // subject. Force a new trailer block via the `\n\n` joiner
-        // in the caller.
-        return false;
-    };
-    if last_paragraph.is_empty() {
-        return false;
-    }
-    last_paragraph.lines().all(is_trailer_line)
-}
+/// The characters that Git counts as white space.
+const GIT_WHITESPACE: [char; 4] = [' ', '\t', '\n', '\r'];
 
-fn is_trailer_line(line: &str) -> bool {
-    let Some(colon) = line.find(':') else {
-        return false;
-    };
-    let (key, rest) = line.split_at(colon);
-    if key.is_empty() {
-        return false;
+/// Find the trailers at the end of a message, using the same rules as Git. If we
+/// disagreed with Git, adding a trailer could hide the ones that are already
+/// there.
+///
+/// The trailers must be in the last paragraph, and not in the first one, which is
+/// the subject. Every line must be a trailer or the continuation of one. Git also
+/// accepts some other lines if the paragraph contains `Signed-off-by` or a note
+/// from `git cherry-pick`.
+///
+/// The guest controls the message, which can be very long, so don't build a list
+/// of its lines.
+fn trailer_block(message: &str) -> Option<Range<usize>> {
+    let is_blank = |line: &str| line.chars().all(|c| GIT_WHITESPACE.contains(&c));
+    let text = &message[..end_of_text(message)];
+    let mut after_subject = 0;
+    for line in text.split_inclusive('\n') {
+        if !line.starts_with('#') && is_blank(line) {
+            break;
+        }
+        after_subject += line.len();
     }
-    let mut bytes = key.bytes();
-    // Cannot panic: emptiness ruled out above.
-    let first = bytes.next().expect("non-empty key");
-    if !first.is_ascii_alphabetic() {
-        return false;
-    }
-    for byte in bytes {
-        if !(byte.is_ascii_alphanumeric() || byte == b'-') {
-            return false;
+
+    let (mut trailers, mut others, mut continuations) = (0, 0, 0);
+    let mut written_by_git = false;
+    let mut end = None;
+    let mut start = text.len();
+    // Work backwards from the end of the text to the blank line before the last
+    // paragraph.
+    for line in text[after_subject..].split_inclusive('\n').rev() {
+        let line_end = start;
+        start -= line.len();
+        if line.starts_with('#') {
+            others += continuations;
+            continuations = 0;
+            continue;
+        }
+        if is_blank(line) {
+            let Some(end) = end else { continue };
+            others += continuations;
+            let found = if written_by_git {
+                trailers * 3 >= others
+            } else {
+                trailers > 0 && others == 0
+            };
+            return found.then_some(line_end..end);
+        }
+        end.get_or_insert(line_end);
+        if line.starts_with("Signed-off-by: ") || line.starts_with("(cherry picked from commit ") {
+            written_by_git = true;
+            trailers += 1;
+            continuations = 0;
+        } else if line.starts_with(GIT_WHITESPACE) {
+            continuations += 1;
+        } else if split_trailer(line).is_some() {
+            trailers += 1;
+            continuations = 0;
+        } else {
+            others += 1 + continuations;
+            continuations = 0;
         }
     }
-    // After the colon must come a space (and then the value, which
-    // is unconstrained — git accepts pretty much anything to the
-    // right of the colon-space).
-    rest.starts_with(": ")
+    None
+}
+
+/// Where the message ends, leaving out the parts that Git ignores when it looks
+/// for trailers: blank lines, comments, and the list of conflicts that old
+/// versions of Git added after a merge.
+fn end_of_text(message: &str) -> usize {
+    let mut ignored_from = None;
+    let mut in_conflicts = false;
+    let mut start = 0;
+    for line in message.split_inclusive('\n') {
+        if line.starts_with('#') || line == "\n" {
+            ignored_from.get_or_insert(start);
+        } else if line.trim_end_matches('\n') == "Conflicts:" {
+            in_conflicts = true;
+            ignored_from.get_or_insert(start);
+        } else if !(in_conflicts && line.starts_with('\t')) {
+            in_conflicts = false;
+            ignored_from = None;
+        }
+        start += line.len();
+    }
+    ignored_from.unwrap_or(message.len())
+}
+
+/// Split a trailer into its name and value. As in Git, there can be spaces before
+/// the colon.
+fn split_trailer(line: &str) -> Option<(&str, &str)> {
+    let (key, value) = line.split_once(':')?;
+    let key = key.trim_end_matches([' ', '\t']);
+    let valid = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'-';
+    (!key.is_empty() && key.bytes().all(valid)).then_some((key, value.trim()))
+}
+
+/// Do the message's existing trailers include this one? The agent may have added
+/// it. Git ignores case in trailer names, so we do too.
+fn has_trailer(existing: &str, line: &str) -> bool {
+    let wanted = split_trailer(line).expect("we rendered this trailer");
+    let is_wanted = |trailer: &str| {
+        split_trailer(trailer)
+            .is_some_and(|(key, value)| key.eq_ignore_ascii_case(wanted.0) && value == wanted.1)
+    };
+    // Join each trailer with the lines that continue it.
+    let mut trailer = String::new();
+    for line in existing.lines() {
+        if !line.starts_with(GIT_WHITESPACE) {
+            if is_wanted(&trailer) {
+                return true;
+            }
+            trailer.clear();
+            trailer.push_str(line);
+        } else if !trailer.is_empty() {
+            trailer.truncate(trailer.trim_end().len());
+            trailer.push(' ');
+            trailer.push_str(line.trim());
+        }
+    }
+    is_wanted(&trailer)
 }
 
 // Helpers visible to tests that want to assert against the
@@ -999,7 +1075,7 @@ fn is_trailer_line(line: &str) -> bool {
 // full walker.
 #[cfg(test)]
 pub(crate) fn message_ends_with_trailer_block(message: &str) -> bool {
-    ends_with_trailer_block(message)
+    trailer_block(message).is_some()
 }
 
 #[cfg(test)]
@@ -1109,7 +1185,7 @@ mod spec {
 
         /// When the original message has any non-newline content and
         /// we appended at least one trailer, the rendered output is
-        /// recognised by [`ends_with_trailer_block`]. That is the
+        /// recognised by [`trailer_block`]. That is the
         /// precondition `git interpret-trailers --parse` needs in
         /// order to pick the appended trailers up at all — failing
         /// it would silently strip the replay provenance trailer.

@@ -68,6 +68,8 @@ pub(crate) struct GitHubModel {
     /// Branches to delete while a client is listing them. Each time we serve
     /// the first page, delete one of these before serving the next page.
     delete_while_listing: Vec<String>,
+    /// The body of each request to create a commit, in order.
+    commit_bodies: Vec<serde_json::Value>,
     next_sha: u64,
 }
 
@@ -79,6 +81,7 @@ impl GitHubModel {
             ref_history: HashMap::new(),
             requests: Vec::new(),
             delete_while_listing: Vec::new(),
+            commit_bodies: Vec::new(),
             next_sha: 1,
         }
     }
@@ -257,6 +260,7 @@ impl FakeGitHub {
                     }
                     let signed = body.get("signature").is_some_and(|s| !s.is_null());
                     let sha = model.mint_sha();
+                    model.commit_bodies.push(body);
                     model
                         .objects
                         .insert(sha.clone(), ObjectRecord::Commit { parents });
@@ -516,6 +520,11 @@ impl FakeGitHub {
             .get(branch)
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// The body of each request to create a commit, in order.
+    pub(crate) fn commit_bodies(&self) -> Vec<serde_json::Value> {
+        self.lock().commit_bodies.clone()
     }
 
     pub(crate) fn requests(&self) -> Vec<RequestRecord> {
