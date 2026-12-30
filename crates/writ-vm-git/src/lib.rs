@@ -1,12 +1,33 @@
-//! VM-facing Git wire types.
+//! Messages that `writ-vm` and the broker exchange to clone a repository, prepare
+//! a Nix environment or propose a Git push.
 //!
-//! This crate validates the request/response shapes used between the guest
-//! CLI and the host broker. Host-side bundle planning and execution live in
-//! the root crate's `vm_git_*` modules, behind its `host` feature.
+//! Use [`VmGitCloneRequest`] to ask for a Git bundle. To send changes back, pair
+//! [`VmGitPushMetadata`] with the bundle in a [`VmGitPushRequest`]. The broker
+//! saves the proposal on the host. A [`VmGitPushStagedReceipt`] tells you what is
+//! waiting for approval. The branch on GitHub hasn't changed yet.
 //!
-//! [`RepoRef`] is the repo-wide "owner/name" shape. [`GitCloneRepo`] layers
-//! GitHub-specific owner/name syntax on top because this endpoint always
-//! targets GitHub repositories.
+//! For example, suppose you cloned `main` at one commit and want to propose
+//! another. Include the original commit so the reviewer knows which branch tip you
+//! started from.
+//!
+//! ```
+//! use writ_vm_git::{GitCloneRepo, GitObjectId, VmGitPushMetadata};
+//!
+//! let repo: GitCloneRepo = "octo/notes".parse().unwrap();
+//! let original = "1".repeat(40).parse().unwrap();
+//! let proposed: GitObjectId = "2".repeat(40).parse().unwrap();
+//! let update = VmGitPushMetadata::new(
+//!     repo.clone(), "main".parse().unwrap(), Some(original), proposed.clone(),
+//! );
+//! assert_eq!(update.branch().as_heads_ref(), "refs/heads/main");
+//!
+//! // For a new branch there is no previous tip.
+//! let create = VmGitPushMetadata::new(
+//!     repo, "topic".parse().unwrap(), None, proposed,
+//! );
+//! let metadata = serde_json::to_value(create).unwrap();
+//! assert_eq!(metadata.get("expected_remote_head"), Some(&serde_json::Value::Null));
+//! ```
 
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -18,101 +39,46 @@ use writ_core::core::{
     CapabilityRequest, GitHubAccess, GitHubRequest, RepoRef, RequestId, UnixMillis,
 };
 
-/// The guest↔broker HTTP contract version. **Bump this** whenever the surface a
-/// guest depends on changes in a way that requires the guest image to be
-/// rebuilt: a moved or renamed endpoint, a changed request/response shape, a
-/// changed auth rule.
+// Bump this when a change to routes, messages or authentication requires
+// a new guest image. The route fingerprint test pins the version alongside
+// the routes. Check BROKER_PROTOCOL_VERSION too if the broker VM must change.
+/// The version of the HTTP API that this build of `writ-vm` expects. Compare it
+/// with the broker's [`VmHttpContract::version`] before asking the broker to do
+/// any work.
 ///
-/// The guest and the broker are built from the same tree and are only ever meant
-/// to ship together — but `writ agent-vm build-image` loads an image into the
-/// local container store, so a rebuilt host can launch a *stale* guest. Before
-/// this handshake the only symptom was a `404` from an endpoint the guest
-/// believed in.
-///
-/// The broker reports this in its `GET /v1/session` response; the guest compares
-/// it against its own compiled value at startup and refuses to run on a
-/// mismatch, naming both versions and [`GUEST_IMAGE_REBUILD_COMMAND`].
-///
-/// A CI test (`broker_contract_fingerprint_is_pinned`) folds the guest-facing
-/// route surface into a pinned fingerprint alongside this constant, so a path
-/// change that forgets to bump it fails the build rather than a guest.
-///
-/// This is the guest-side sibling of `writ::broker_protocol::BROKER_PROTOCOL_VERSION`,
-/// which guards the host↔broker-VM axis. A guest-visible change generally moves
-/// both: one forces the broker image to be rebuilt, the other the guest image.
+/// For example, upgrading `writd` can leave a guest image that still calls an old
+/// endpoint. Use [`contract_mismatch_remedy`] to tell the operator which component
+/// to update.
 pub const VM_HTTP_CONTRACT_VERSION: u32 = 5;
 
-/// The command an operator runs to rebuild the guest image, quoted back to them
-/// whenever the broker refuses a stale one.
-///
-/// A `const` rather than a literal in each message because advice naming a CLI
-/// command rots silently — an early draft of a refusal body named a subcommand
-/// that never existed, so an operator following it failed at argument parsing.
-/// `the_guest_image_rebuild_advice_names_a_real_command` (in `bin/writ.rs`)
-/// parses this against the real CLI, so renaming the subcommand breaks the build
-/// rather than the advice.
+/// Run this on the host to rebuild the image that contains `writ-vm`.
 pub const GUEST_IMAGE_REBUILD_COMMAND: &str = "writ agent-vm build-image";
 
-/// The command that rebuilds the *broker* VM image, quoted back when the broker
-/// is the stale side. Same rot risk, same guard as
-/// [`GUEST_IMAGE_REBUILD_COMMAND`] — both are parsed against the real CLI.
+/// Run this on the host to rebuild the broker image when the broker runs in a VM.
 pub const BROKER_IMAGE_REBUILD_COMMAND: &str = "writ agent-vm build-broker-image";
 
-/// The version field the guest reads out of `GET /v1/session`.
-///
-/// Deliberately **not** `deny_unknown_fields`, and deliberately not the whole
-/// session response: an older guest reading a newer broker must still recover
-/// `version` — and report the mismatch — rather than fail to parse and report
-/// nothing. Same forward-compatibility reasoning as `BrokerReadyDoc`.
+/// The part of `GET /v1/session` that the guest needs to check compatibility. You
+/// can still read the version if a newer broker sends extra fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub struct VmHttpContract {
+    /// The broker's value of [`VM_HTTP_CONTRACT_VERSION`].
     pub version: u32,
 }
 
-/// Header through which `writ-vm` declares [`VM_HTTP_CONTRACT_VERSION`] on every
-/// request it originates.
-///
-/// The `GET /v1/session` handshake only lets the *guest* detect a skew, so it
-/// protects a guest that has the check — not a guest image built before it,
-/// which is the stale side the handshake exists for. This header is the other
-/// direction: it lets the broker refuse a guest whose contract differs, before
-/// any effect runs.
-///
-/// It cannot be demanded of every request, because most guest traffic is not
-/// ours: Claude Code, codex, and `nix` speak to the proxies and the binary cache
-/// and will never send a writ header. So the broker requires it only on the
-/// routes `writ-vm` itself originates — see [`WRIT_VM_ORIGINATED_TARGETS`].
-///
-/// No `x-` prefix, per RFC 6648.
+/// Send [`VM_HTTP_CONTRACT_VERSION`] in this header on requests from `writ-vm`.
+/// The broker can then reject an incompatible guest before acting on the request.
+/// A matching version tells you nothing about the guest's identity.
 pub const VM_HTTP_CONTRACT_HEADER: &str = "writ-contract-version";
 
-/// Every guest-facing `(method, target)` that `writ-vm` itself requests.
+/// The HTTP methods and paths that `writ-vm` calls directly. The broker requires a
+/// matching version header for each one except `GET /v1/session`. A guest needs
+/// that endpoint to find out which version the broker speaks.
 ///
-/// This is the boundary between "ours" and "a third-party client's" traffic, and
-/// it lives here — in the crate both the guest client and the host broker depend
-/// on — because both sides must agree on it. Nobody checked that the guest's
-/// idea of what it originates matched the host's idea of what it serves before,
-/// which is how the proxy namespaces drifted in the first place.
-///
-/// It is *not* the same set as "the routes the broker demands the header on",
-/// and the difference is load-bearing: `GET /v1/session` is ours and still
-/// exempt, because it is the endpoint a guest reads the broker's version out of
-/// — gate it and a skew becomes undiagnosable. So the host pins two implications
-/// rather than an equality:
-///
-/// 1. every route resolved from this list demands the header, *or* is the
-///    handshake — no writ-vm route may be exempted for a reason belonging to
-///    somebody else's client; and
-/// 2. every route that demands the header appears here — so the broker cannot
-///    require a declaration on a route the guest never declares on.
-///
-/// The guest, for its part, asserts it declares on exactly these.
-///
-/// The agent-run targets carry a sample id: the route is templated, and a fixed
-/// sample keeps this a table of literals that both sides can resolve. The guest
-/// test drives its client calls with this very id, so a change to
-/// `vm_agent_run_config_path`'s shape moves the observed target and fails there.
+/// Nix and the model clients make their own requests without this header. The
+/// agent run paths below use a sample run ID.
 pub const WRIT_VM_ORIGINATED_TARGETS: &[(&str, &str)] = &[
+    // The guest tests exercise these paths with the same run ID. The broker
+    // tests check that every route requiring a version appears here.
     ("GET", VM_SESSION_PATH),
     ("POST", VM_GIT_CLONE_PATH),
     ("POST", VM_GIT_PUSH_PATH),
@@ -127,36 +93,23 @@ pub const WRIT_VM_ORIGINATED_TARGETS: &[(&str, &str)] = &[
     ),
 ];
 
-/// What a guest declared about its contract version, parsed from
-/// [`VM_HTTP_CONTRACT_HEADER`] at the broker's boundary.
-///
-/// A DU rather than an `Option<u32>` because "said nothing" and "said something
-/// that is not a version" are different guests with the same remedy but
-/// different diagnostics, and because the broker must be able to *state* which
-/// it saw. `Malformed` deliberately carries nothing: quoting a guest-controlled
-/// string back into a response or a host log buys no diagnosis that "this guest
-/// is stale" does not already give, and costs an injection surface.
+/// What the guest sent in [`VM_HTTP_CONTRACT_HEADER`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GuestContract {
-    /// A well-formed declaration.
+    /// The single version number the guest supplied.
     Version(u32),
-    /// No declaration at all — necessarily a guest built before the version
-    /// that introduced the header.
+    /// The request had no version header.
     Absent,
-    /// A declaration that is not a version, or more than one of them.
+    /// The guest sent multiple values or one that couldn't be read as a version.
+    // Keep raw guest input out of replies and host logs.
     Malformed,
 }
 
 impl GuestContract {
-    /// Parse the header's values. More than one is [`Malformed`](Self::Malformed)
-    /// rather than first-wins: a request carrying two contradictory declarations
-    /// is not one the broker should have to pick a winner for.
-    ///
-    /// Takes **bytes**, not `&str`, and decides for itself whether each
-    /// occurrence decodes. A header value is opaque octets, so a caller that
-    /// filtered undecodable ones out first would hand this a valid declaration
-    /// plus nothing where the guest in fact sent two — and the duplicate would
-    /// go unnoticed. The judgement of what is well-formed belongs in one place.
+    /// Pass every occurrence of the version header as raw bytes. Even two
+    /// identical values give [`Self::Malformed`]. If you discard unreadable values
+    /// first, a request with one valid and one unreadable header could appear
+    /// valid.
     pub fn parse<'a>(values: impl IntoIterator<Item = &'a [u8]>) -> Self {
         let mut values = values.into_iter();
         let Some(first) = values.next() else {
@@ -182,20 +135,10 @@ impl std::fmt::Display for GuestContract {
     }
 }
 
-/// Which side is behind, and therefore what to do about it.
+/// Explain how to fix a version mismatch. Call this only after detecting one.
 ///
-/// The version ordering says who is stale: telling an operator to rebuild the
-/// guest when the *broker* is the old one sends them round a loop that changes
-/// nothing (the rebuild produces the same guest, and does not restart the
-/// daemon).
-///
-/// Shared by both sides — the guest reaches it from a version mismatch it
-/// detected at startup, the broker from a header it refused — so the same skew
-/// cannot be described two ways depending on who noticed it.
-///
-/// [`GuestContract::Absent`] and [`GuestContract::Malformed`] name the guest,
-/// soundly: the header ships with the contract version that introduced it, so a
-/// guest that does not send one necessarily predates that version.
+/// For example, a guest on version 6 talking to a broker on version 5 needs an
+/// updated broker. A missing or malformed header prompts a guest rebuild.
 pub fn contract_mismatch_remedy(guest: GuestContract, broker: u32) -> String {
     let broker_is_older = match guest {
         GuestContract::Version(guest) => broker < guest,
@@ -213,34 +156,30 @@ pub fn contract_mismatch_remedy(guest: GuestContract, broker: u32) -> String {
     }
 }
 
-/// Base path of the guest-facing Anthropic proxy. Each model vendor gets its
-/// own namespace because `/v1/models` is a real endpoint of *both* vendor APIs:
-/// sharing one namespace made the two backends' classifications overlap, so
-/// whichever was matched first silently shadowed the other's models routes —
-/// answering from the wrong proxy and recording the attempt against the wrong
-/// vendor's audit table. `writ-vm` points Claude Code's `ANTHROPIC_BASE_URL`
-/// here; the broker's route table classifies only under this prefix.
+/// The broker routes Anthropic requests under this path. Both vendors serve
+/// `/v1/models`, so the prefix tells the broker which one to ask.
 pub const VM_ANTHROPIC_PROXY_PREFIX: &str = "/anthropic";
-/// Base path of the guest-facing OpenAI proxy; see [`VM_ANTHROPIC_PROXY_PREFIX`].
-/// `writ-vm` points codex's `model_providers.writ-broker.base_url` at
-/// `<broker>/openai/v1`.
+/// The broker routes OpenAI requests under this path.
 pub const VM_OPENAI_PROXY_PREFIX: &str = "/openai";
 
-/// The base URL Claude Code is pointed at (`ANTHROPIC_BASE_URL`): the broker's
-/// Anthropic namespace. The SDK appends `/v1/messages`, `/v1/models/{id}`, and
-/// so on, which is why a *prefix* — not a full path — belongs here.
+/// The value to use for Claude Code's `ANTHROPIC_BASE_URL`. The client adds the
+/// API version when it appends a path such as `/v1/messages`.
 ///
-/// Lives beside the prefixes, and in a crate both the guest binary and the host
-/// broker depend on, so the host's route table can be tested against the very
-/// string the guest is configured with.
+/// ```
+/// use writ_vm_git::anthropic_proxy_base_url;
+/// assert_eq!(anthropic_proxy_base_url("http://broker/"), "http://broker/anthropic");
+/// ```
 pub fn anthropic_proxy_base_url(broker_url: &str) -> String {
     join_broker_path(broker_url, VM_ANTHROPIC_PROXY_PREFIX)
 }
 
-/// The base URL codex is pointed at (`model_providers.writ-broker.base_url`).
-/// codex's base URL includes the API version segment — it appends bare
-/// `responses` and `models` — so unlike [`anthropic_proxy_base_url`] this
-/// carries the `/v1` itself.
+/// The value to use for `model_providers.writ-broker.base_url` in Codex. It
+/// includes `/v1` because Codex appends just `responses` or `models`.
+///
+/// ```
+/// use writ_vm_git::openai_proxy_base_url;
+/// assert_eq!(openai_proxy_base_url("http://broker"), "http://broker/openai/v1");
+/// ```
 pub fn openai_proxy_base_url(broker_url: &str) -> String {
     format!(
         "{}/v1",
@@ -248,8 +187,7 @@ pub fn openai_proxy_base_url(broker_url: &str) -> String {
     )
 }
 
-/// Join a broker-relative path onto the broker URL, which carries a trailing
-/// slash. One place, so the two base URLs cannot drift in how they handle it.
+/// Append a path starting with `/`, allowing a trailing slash in the base URL.
 fn join_broker_path(broker_url: &str, path: &str) -> String {
     format!("{}{}", broker_url.trim_end_matches('/'), path)
 }
@@ -264,47 +202,24 @@ pub const DEFAULT_WORKSPACE_ROOT: &str = "/workspace";
 pub const DEFAULT_WORKSPACE_BRANCH: &str = "main";
 pub const DEFAULT_DEVSHELL_ATTR: &str = ".#default";
 
-/// Environment variable through which the daemon injects the broker base URL
-/// into the guest. The guest CLI reads it; the host daemon sets it. It lives
-/// here — a host↔guest wire contract — rather than in the guest client, so the
-/// host can name it without depending on the guest client module.
+/// Where the guest reads the broker's base URL from its environment.
 pub const VM_BROKER_URL_ENV: &str = "WRIT_BROKER_URL";
-/// Environment variable through which the daemon injects the broker bearer
-/// token into the guest. See [`VM_BROKER_URL_ENV`] for why it lives here.
+/// Where the guest reads the bearer token for this broker session.
 pub const VM_BROKER_TOKEN_ENV: &str = "WRIT_BROKER_TOKEN";
-/// The strict, pre-warm-only substituter URL, injected by the daemon exactly
-/// when the broker serves a pre-warm cache dir. When present, the devShell
-/// warm's nix invocations replace their substituters with this URL, so the warm
-/// never reaches the upstream-proxying cache view.
+/// When set, use this cache as the only substituter while preparing the
+/// development shell. The agent can use the session's usual cache afterwards.
 pub const VM_NIX_PREWARM_URL_ENV: &str = "WRIT_NIX_PREWARM_URL";
 const GIT_PUSH_METADATA_LENGTH_BYTES: usize = 8;
 const GIT_OBJECT_ID_HEX_BYTES: usize = 40;
 
-/// Local build jobs the no-egress guest may run while warming the devShell.
-///
-/// The motivating case is `allowSubstitutes = false` / `preferLocalBuild`
-/// setup-hook derivations (e.g. `cargoHelperFunctionsHook`): Nix refuses to
-/// *substitute* these and insists on building them, so under a strictly
-/// substitute-only (`max-jobs = 0`) guest they are unrealisable and the warm
-/// fails even when every other path substitutes fine. Their inputs are
-/// themselves substitutable, so building them needs no egress.
-///
-/// This deliberately widens the warm envelope from "substitute only" to
-/// "substitute, plus build anything that has no substituter". Substitution is
-/// still always preferred, and `fallback` stays `false` so a *failed*
-/// substitution (a substituter that has the path but errors) is a hard error
-/// rather than a from-source rebuild. But a path with *no* substituter — a
-/// local package or `runCommand` in the devShell — will now build locally
-/// during warm rather than failing fast. That residual is bounded by the
-/// no-egress sandbox (any build needing to fetch sources/FODs still fails) and
-/// by the workspace-bootstrap timeout; `builders` stays empty so no work is
-/// offloaded. A guest that must never run flake build code needs the closure
-/// pre-realised in an egress builder (the deferred egress-VM provisioner)
-/// instead, which is a separate, larger change.
-///
-/// Kept at 1 to bound the work and keep guest resource use predictable.
+/// Some Nix setup hooks must build locally even when all their inputs are cached.
+/// Allow one job at a time in the guest. Remote builders are disabled, and a
+/// failed download from a cache still fails the command.
 const GUEST_DEVSHELL_WARM_MAX_JOBS: &str = "1";
 
+/// Arguments for running a command inside the flake's development shell. Pass a
+/// shell such as `.#default` as `attr`. Append the program and its arguments after
+/// the final `--command`. Nix leaves the lock file alone.
 pub fn nix_develop_command_args(attr: &str) -> Vec<String> {
     vec![
         "--option".to_string(),
@@ -323,14 +238,10 @@ pub fn nix_develop_command_args(attr: &str) -> Vec<String> {
     ]
 }
 
-/// Replace the session's substituters for one `nix` invocation, pinning it to
-/// `substituter_url` — the broker's pre-warm-only `/v1/nix/prewarm` view during
-/// a strict devShell warm. `substituters` (not `extra-substituters`) so the
-/// session nix.conf default (the upstream-proxying `/v1/nix/cache`) is
-/// *removed*, not augmented: a path absent from the pre-warmed closure then
-/// fails the warm instead of silently substituting from the public upstream.
-/// Scoped to the warm's own invocations; the session nix.conf — and so the
-/// agent's later Nix usage — keeps the proxied default.
+/// Prepend these arguments to use just `substituter_url` for one Nix command. For
+/// example, when preparing a shell from a signed cache, use the URL from
+/// [`VM_NIX_PREWARM_URL_ENV`]. This leaves the agent's Nix configuration
+/// unchanged.
 pub fn nix_substituters_override_args(substituter_url: &str) -> Vec<String> {
     vec![
         "--option".to_string(),
@@ -339,22 +250,12 @@ pub fn nix_substituters_override_args(substituter_url: &str) -> Vec<String> {
     ]
 }
 
-/// The *strict* devShell warm realisation: `nix print-dev-env` under the same
-/// envelope as [`nix_develop_command_args`].
-///
-/// A strict warm must demand exactly the closure the pre-warm builder signed —
-/// and the builder realises via `nix print-dev-env --profile`. `nix develop`
-/// demands MORE than that closure: it also resolves an interactive shell
-/// (`nixpkgs#bashInteractive` from the flake's nixpkgs input), which is not in
-/// the dev-env closure, so under a pre-warm-only substituter it 404s and
-/// `max-jobs = 1` then attempts a from-source bash build whose fixed-output
-/// fetches need egress (verified empirically: a fresh-store, egress-denied
-/// `nix develop` against a pre-warmed cache queued the whole bash+bison build
-/// graph). `print-dev-env` realises the identical environment without spawning
-/// a shell, so warm-demands ≡ signed-closure holds by construction. The
-/// agent-run wrapper still uses `nix develop` on the session's proxied
-/// substituter, where the shell substitutes from the public upstream as today.
+/// Arguments for preparing the development environment without starting a shell or
+/// writing the lock file. Use these with [`nix_substituters_override_args`] when
+/// the guest must use the cache prepared by the host.
 pub fn nix_print_dev_env_command_args(attr: &str) -> Vec<String> {
+    // Match the builder's print-dev-env invocation. Running nix develop here
+    // can also request bashInteractive, which the signed cache may lack.
     vec![
         "--option".to_string(),
         "builders".to_string(),
@@ -371,6 +272,7 @@ pub fn nix_print_dev_env_command_args(attr: &str) -> Vec<String> {
     ]
 }
 
+/// Ask the broker for a bundle containing one ref or all the repository's refs.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct VmGitCloneRequest {
     repo: GitCloneRepo,
@@ -378,38 +280,42 @@ pub struct VmGitCloneRequest {
     git_ref: Option<GitCloneRef>,
 }
 
-/// Coordinates the guest sends to provision a flake's committed, locked inputs
-/// from the broker's retained `(repo, rev)` mirror. The guest sends only these
-/// coordinates — never flake content: the broker re-derives the checkout from
-/// its own mirror, so the request surface stays a repository and a commit.
+/// Ask the broker to prepare the inputs pinned in `flake.lock` at a specific
+/// commit. Send the repository and commit ID. The broker reads the lock file from
+/// its own mirror.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct VmFlakeProvisionRequest {
     repo: GitCloneRepo,
     rev: GitObjectId,
 }
 
-/// Successful outcome of a provision request. `MirrorNotCached` is a success,
-/// not an error: no mirror is retained for `(repo, rev)` (retention is off, or
-/// the clone that would have populated it has not run), so the guest proceeds
-/// without the optimisation rather than failing.
+/// What the broker could prepare for this checkout. Both outcomes let the guest
+/// continue setting up the workspace.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum VmFlakeProvisionResponse {
+    /// The broker prepared the inputs. The counts describe the work it recorded
+    /// for `request_id`.
     Provisioned {
         request_id: RequestId,
         input_count: u64,
         archived_path_count: u64,
         archived_bytes: u64,
     },
+    /// The broker has no mirror for this commit. Continue without the cached
+    /// inputs.
     MirrorNotCached,
 }
 
+/// Why the broker couldn't prepare the inputs. Use [`Self::error`] to decide what
+/// to do and [`Self::message`] to explain it to the operator.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct VmFlakeProvisionErrorResponse {
     error: VmFlakeProvisionErrorCode,
     message: String,
 }
 
+/// Reasons the broker can reject a request to prepare flake inputs.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VmFlakeProvisionErrorCode {
@@ -417,11 +323,8 @@ pub enum VmFlakeProvisionErrorCode {
     InvalidRequest,
     /// The session is not active (unknown or closed).
     Denied,
-    /// The repository's committed lock cannot be auto-provisioned: no
-    /// `flake.lock`, or an input the broker refuses to fetch (local, private,
-    /// credential-requiring, or unpinned). A property of the repository, not
-    /// the broker — the guest degrades and lets the warm step surface the
-    /// original failure.
+    /// The repository has no usable lock file, or an input is local, private or
+    /// unpinned. The guest can still try preparing the shell itself.
     Unprovisionable,
     /// The broker failed to provision the inputs (a git, nix, or I/O failure
     /// on the host).
@@ -459,38 +362,39 @@ impl VmFlakeProvisionErrorResponse {
     }
 }
 
-/// Wire-validated push metadata. `expected_remote_head` must be present on
-/// the wire, `null` included: serde's derive would otherwise read a missing
-/// `Option` key as `None`, letting a stale or buggy client drop the key and
-/// silently mean "branch creation". `deserialize_with` turns that default
-/// off, so absence is an error and only an explicit `null` is `None`: the
-/// honest representation of "the guest is creating a new branch", with no
-/// upstream head to fast-forward from. Persisting that distinction is what
-/// lets the staging area separate genuine no-op pushes from
-/// branch-creation pushes during human review.
+/// The repository, branch and commits proposed for a push.
+///
+/// Supply `expected_remote_head` even when creating a branch. In JSON, `null`
+/// means the branch should be new. Omitting the field is an error. See the [crate
+/// example](crate).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VmGitPushMetadata {
     repo: GitCloneRepo,
     branch: GitBranchName,
+    // Serde normally treats a missing Option as None. Only an explicit
+    // null may request branch creation.
     #[serde(deserialize_with = "Option::deserialize")]
     expected_remote_head: Option<GitObjectId>,
     new_head: GitObjectId,
 }
 
+/// A proposed branch change and a nonempty Git bundle. Constructing a request
+/// checks the bundle's length. The broker still has to verify its contents.
 #[derive(Clone, Eq, PartialEq)]
 pub struct VmGitPushRequest {
     metadata: VmGitPushMetadata,
     bundle: Vec<u8>,
 }
 
+/// A GitHub repository in `owner/name` form, such as `octo/notes`. Leave off the
+/// URL and the `.git` suffix.
 #[derive(Clone, Eq, Hash, PartialEq)]
 pub struct GitCloneRepo(RepoRef);
 
 writ_core::validated_string! {
-    /// A ref a guest may ask to clone at: a branch, tag or other ref name
-    /// in the shape git accepts, without the forbidden sequences that let a
-    /// name act as an option or escape its namespace.
+    /// A ref to include in a clone, such as `refs/heads/main` or `refs/tags/v1`.
+    /// Writ accepts ASCII names up to 255 bytes.
     pub struct GitCloneRef;
     error = GitCloneRefError;
     constructor = new;
@@ -498,8 +402,8 @@ writ_core::validated_string! {
 }
 
 writ_core::validated_string! {
-    /// A branch name a guest may push to: the part after `refs/heads/`,
-    /// never a full ref or `HEAD`, in the shape git accepts.
+    /// The short name of a branch to update. For example, pass `topic/docs` and
+    /// use [`Self::as_heads_ref`] to obtain `refs/heads/topic/docs`.
     pub struct GitBranchName;
     error = GitBranchNameError;
     constructor = new;
@@ -507,8 +411,8 @@ writ_core::validated_string! {
 }
 
 writ_core::validated_string! {
-    /// A full 40-hex-digit git object id, held lowercase so two spellings
-    /// of one object compare equal.
+    /// A Git object ID with exactly 40 hexadecimal digits. Uppercase and lowercase
+    /// input produce the same lowercase ID.
     pub struct GitObjectId;
     error = GitObjectIdError;
     constructor = new;
@@ -516,6 +420,8 @@ writ_core::validated_string! {
     normalise = |raw: String| raw.to_ascii_lowercase();
 }
 
+/// Independent limits on the whole request body, its JSON metadata and its Git
+/// bundle. The total includes the eight bytes that specify the metadata length.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct VmGitPushBodyLimits {
     max_body_bytes: ByteSize,
@@ -523,31 +429,29 @@ pub struct VmGitPushBodyLimits {
     max_bundle_bytes: ByteSize,
 }
 
+/// The broker's error code and explanation for a failed clone.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct VmGitCloneErrorResponse {
     error: VmGitCloneErrorCode,
     message: String,
 }
 
+/// The broker's error code and explanation when it couldn't stage a push.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct VmGitPushErrorResponse {
     error: VmGitPushErrorCode,
     message: String,
 }
 
-/// Receipt returned to the guest after a push has been written to the host
-/// staging area. The broker does not contact GitHub during a VM-initiated
-/// push: the bundle and metadata sit on the host, awaiting human-driven
-/// promotion. The receipt therefore carries `staged_at` (the wall-clock
-/// time at which the staging entry was durable) rather than any GitHub-
-/// observed result; `expected_remote_head` is `None` exactly when the push
-/// is creating the branch, and the key is required on the wire for the
-/// reason given on [`VmGitPushMetadata`].
+/// Confirmation that the host saved the proposed push for review. Use
+/// [`Self::push_request_id`] to identify it during approval. [`Self::staged_at`]
+/// records when the host saved it. Staging leaves the remote branch untouched.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VmGitPushStagedReceipt {
     repo: GitCloneRepo,
     branch: GitBranchName,
+    // Require the same explicit field as VmGitPushMetadata.
     #[serde(deserialize_with = "Option::deserialize")]
     expected_remote_head: Option<GitObjectId>,
     new_head: GitObjectId,
@@ -555,20 +459,28 @@ pub struct VmGitPushStagedReceipt {
     staged_at: UnixMillis,
 }
 
+/// Which repository to check out in the guest and how much to prepare before
+/// starting the agent.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AgentVmWorkspaceBootstrap {
     pub repo: GitCloneRepo,
+    /// The checkout directory in the guest. Leave this unset for
+    /// [`default_workspace_destination`].
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub destination: Option<PathBuf>,
     #[serde(default)]
     pub warm: WorkspaceWarmMode,
 }
 
+/// How much Nix setup to do after cloning the workspace.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkspaceWarmMode {
+    /// Stop after cloning.
     None,
+    /// Ask Nix to resolve the flake's inputs.
     Sources,
+    /// Prepare the development shell. This is the default.
     #[default]
     DevShell,
 }
@@ -578,10 +490,14 @@ impl WorkspaceWarmMode {
     pub const ALL: [Self; 3] = [Self::None, Self::Sources, Self::DevShell];
 }
 
+/// The guest directory for this repository. For example, `octo/notes` becomes
+/// `/workspace/notes`. Choose an explicit destination if two owners have
+/// repositories with the same name.
 pub fn default_workspace_destination(repo: &GitCloneRepo) -> PathBuf {
     PathBuf::from(DEFAULT_WORKSPACE_ROOT).join(&repo.as_repo_ref().name)
 }
 
+/// Which part of the clone request failed.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VmGitCloneErrorCode {
@@ -590,6 +506,7 @@ pub enum VmGitCloneErrorCode {
     CloneFailed,
 }
 
+/// Which part of staging the push failed.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VmGitPushErrorCode {
@@ -706,6 +623,8 @@ pub enum VmGitPushBodyError {
 }
 
 impl VmGitCloneRequest {
+    /// Pass `None` to include all refs. Pass `Some` with a ref such as
+    /// `refs/heads/main` to request just that ref.
     pub fn new(repo: GitCloneRepo, git_ref: Option<GitCloneRef>) -> Self {
         Self { repo, git_ref }
     }
@@ -720,6 +639,7 @@ impl VmGitCloneRequest {
 }
 
 impl VmGitPushMetadata {
+    /// Use `Some(current_tip)` for an update and `None` for a new branch.
     pub fn new(
         repo: GitCloneRepo,
         branch: GitBranchName,
@@ -742,14 +662,19 @@ impl VmGitPushMetadata {
         &self.branch
     }
 
+    /// The current tip the guest expects, or `None` if it wants to create a
+    /// branch.
     pub fn expected_remote_head(&self) -> Option<&GitObjectId> {
         self.expected_remote_head.as_ref()
     }
 
+    /// The commit the guest proposes as the new branch tip.
     pub fn new_head(&self) -> &GitObjectId {
         &self.new_head
     }
 
+    /// The GitHub contents permission the broker needs to write to this
+    /// repository. The broker must still check whether the session can use it.
     pub fn authorization_request(&self) -> CapabilityRequest {
         CapabilityRequest::GitHub(GitHubRequest::Contents {
             access: GitHubAccess::Write,
@@ -759,6 +684,8 @@ impl VmGitPushMetadata {
 }
 
 impl VmGitPushRequest {
+    /// Pair the proposal with its Git bundle. Returns
+    /// [`VmGitPushRequestError::EmptyBundle`] if the byte vector is empty.
     pub fn new(
         metadata: VmGitPushMetadata,
         bundle: Vec<u8>,
@@ -840,12 +767,15 @@ impl<'de> Deserialize<'de> for GitCloneRepo {
 }
 
 impl GitBranchName {
+    /// The full Git ref for this branch, including `refs/heads/`.
     pub fn as_heads_ref(&self) -> String {
         format!("refs/heads/{}", self.0)
     }
 }
 
 impl VmGitPushBodyLimits {
+    /// Set the three byte limits. Each must be positive. A body can exceed the
+    /// total limit even if each part fits its own limit.
     pub fn new(
         max_body_bytes: ByteSize,
         max_metadata_bytes: ByteSize,
@@ -941,10 +871,13 @@ impl VmGitPushStagedReceipt {
         &self.branch
     }
 
+    /// The current tip the guest expects, or `None` if it wants to create a
+    /// branch.
     pub fn expected_remote_head(&self) -> Option<&GitObjectId> {
         self.expected_remote_head.as_ref()
     }
 
+    /// The commit the guest proposes as the new branch tip.
     pub fn new_head(&self) -> &GitObjectId {
         &self.new_head
     }
@@ -958,6 +891,11 @@ impl VmGitPushStagedReceipt {
     }
 }
 
+/// Decode the body of a request to stage a push. Check the three size limits, the
+/// JSON fields and the presence of a bundle. The caller must still check that the
+/// Git objects support the proposed update.
+///
+/// See [`encode_vm_git_push_request_body`] for the byte layout.
 pub fn parse_vm_git_push_request_body(
     body: &[u8],
     limits: VmGitPushBodyLimits,
@@ -1014,6 +952,9 @@ pub fn parse_vm_git_push_request_body(
     })
 }
 
+/// Write the length of the JSON metadata as an eight-byte big-endian integer,
+/// followed by the JSON and the raw Git bundle. The receiver applies its own
+/// [`VmGitPushBodyLimits`].
 pub fn encode_vm_git_push_request_body(
     request: &VmGitPushRequest,
 ) -> Result<Vec<u8>, serde_json::Error> {

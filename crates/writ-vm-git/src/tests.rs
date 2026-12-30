@@ -1,4 +1,6 @@
-//! Tests for the host<->guest VM-git wire types (clone/push request shapes, object-id/branch parsing). Split out of `lib.rs` (an inline `#[cfg(test)]` module); tests unchanged.
+//! Check the messages that the guest and broker exchange. Compare branch names
+//! with the names Git accepts, and check how each request survives a round trip
+//! through JSON or a binary body.
 
 use super::*;
 use proptest::prelude::*;
@@ -756,10 +758,9 @@ const PUSH_RECEIPT_FIELDS: &[(&str, &str)] = &[
     ("staged_at", "1700000000123"),
 ];
 
-/// Which keys a JSON object carries, in order: index `i < fields.len()`
-/// names `fields[i]`, and `fields.len()` names a key the struct does not
-/// have. Half the cases are a permutation of every required key (the
-/// accepted shape); the rest may omit, repeat or invent keys.
+/// Generate a sequence of JSON keys. Each slot selects a field by index, and
+/// `fields.len()` selects an unknown key. Half the cases use every field exactly
+/// once.
 fn key_slots(fields: &[(&str, &str)]) -> impl Strategy<Value = Vec<usize>> {
     let n = fields.len();
     prop_oneof![
@@ -856,7 +857,7 @@ fn clone_route_and_bundle_content_type_are_pinned() {
 }
 
 #[test]
-fn nix_develop_command_args_pin_bounded_build_no_lockfile_envelope() {
+fn develop_limits_local_builds_and_leaves_the_lock_file_alone() {
     assert_eq!(
         nix_develop_command_args(DEFAULT_DEVSHELL_ATTR),
         vec![
@@ -878,7 +879,7 @@ fn nix_develop_command_args_pin_bounded_build_no_lockfile_envelope() {
 }
 
 #[test]
-fn nix_print_dev_env_command_args_pin_bounded_build_no_lockfile_no_shell_envelope() {
+fn print_dev_env_uses_the_same_build_limits_without_starting_a_shell() {
     // Identical envelope to the develop warm, but `print-dev-env`: the
     // strict warm must never invoke `nix develop`'s interactive-shell
     // resolution (nixpkgs#bashInteractive), which demands paths outside
@@ -903,7 +904,7 @@ fn nix_print_dev_env_command_args_pin_bounded_build_no_lockfile_no_shell_envelop
 }
 
 #[test]
-fn nix_substituters_override_args_pin_full_replacement_envelope() {
+fn the_prewarm_cache_replaces_the_session_substituters() {
     // `substituters`, not `extra-substituters`: the strict warm must
     // *replace* the session default, or the upstream-proxying substituter
     // would remain reachable and the override would enforce nothing.
@@ -953,15 +954,8 @@ fn nix_develop_warm_substitutes_first_but_permits_bounded_local_build() {
     assert!(max_jobs > 0, "max-jobs must be non-zero, got {max_jobs}");
 }
 
-/// Every way a guest can fail to declare a version it speaks, and the one way
-/// it can succeed.
-///
-/// Duplicates are [`GuestContract::Malformed`] rather than first-wins: a request
-/// carrying two contradictory declarations is not one the broker should pick a
-/// winner for. That is only true if *undecodable* occurrences are counted too —
-/// dropping them before counting would let a valid header plus a junk one look
-/// like a single valid declaration, which is why `parse` takes bytes and decides
-/// for itself rather than being handed pre-filtered strings.
+/// Even an unreadable header counts as a second declaration. Discarding it could
+/// make a duplicate look like a single valid version.
 #[test]
 fn a_contract_declaration_is_well_formed_only_when_it_is_a_single_version() {
     use crate::GuestContract;
