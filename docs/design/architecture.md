@@ -1473,8 +1473,12 @@ address the guest can reassign. That is also why the ipv4-only profile is the
 gets no host mounts (tmpfs only); only the broker VM bind-mounts
 session/secrets(ro)/audit. Idempotent restart: `Probe*Absent` steps refuse to
 touch infra this call didn't create. On boot, `reconcile_one_session` closes
-broker authority in the audit log *before* unbounded teardown, and the daemon
+broker authority in the audit log *before* teardown, and the daemon
 refuses to start while an obligation remains (`agent_vm_daemon/daemon_impl.rs:704`).
+Cleaning up a session can take dozens of commands, so they share one time limit
+(`CleanupDeadline`), and a command that is still running then is killed. A command that
+`sudo` runs as root can survive that. `writd` doesn't wait for it, but won't run the same
+command again until it has exited.
 
 **Invariants.** Fail-closed firewall (`ensure_pf_enabled` +
 `ensure_session_bootstrap_anchor` before install; `ensure_session_anchor_empty`
