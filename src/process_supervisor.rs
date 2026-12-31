@@ -23,7 +23,7 @@ use capture::{Absorb, CaptureBuffer, CapturePolicy};
 
 const CHILD_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
-/// How long the async supervisor waits to reap a child after sending `SIGKILL`. A
+/// How long the supervisor waits to reap a child after sending `SIGKILL`. A
 /// command run through `sudo` can become a privileged process the parent cannot
 /// signal. On macOS the resulting `EPERM` can also mean the group is empty. Bound
 /// the wait in case the child is still running.
@@ -307,6 +307,24 @@ async fn reap_after_kill(child: &mut tokio::process::Child) {
     let _ = tokio::time::timeout(POST_KILL_REAP_GRACE, child.wait()).await;
 }
 
+/// Like [`reap_after_kill`]. If the child is still running after the grace period,
+/// leave a thread to reap it whenever it does exit, and return an error.
+fn reap_after_kill_blocking(mut child: std::process::Child) -> std::io::Result<ExitStatus> {
+    let deadline = std::time::Instant::now() + POST_KILL_REAP_GRACE;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if std::time::Instant::now() >= deadline {
+            // If this fails, a finished child stays in the process table until writd
+            // exits. That does no other harm.
+            let _ = std::thread::Builder::new().spawn(move || child.wait());
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        std::thread::sleep(CHILD_EXIT_POLL_INTERVAL);
+    }
+}
+
 /// Cancel both reads without waiting for EOF. The result discards all output, and a
 /// descendant outside the process group could keep the pipe open.
 fn abort_captures(
@@ -433,8 +451,9 @@ pub(crate) fn matches_born_dead_signature(pid_absent: bool, status: &ExitStatus)
 /// for a null input stream.
 ///
 /// The timeout covers the child and its input and output pipes after spawn. The
-/// supervisor still waits to reap the child after signalling the group. Use this
-/// version for commands the parent can kill.
+/// supervisor then waits up to [`POST_KILL_REAP_GRACE`] for the child to exit. A
+/// command run through `sudo` can ignore the signal and keep running after this
+/// returns.
 pub(crate) fn run_supervised_blocking(
     command: &mut std::process::Command,
     timeout: Duration,
@@ -495,7 +514,7 @@ pub(crate) fn run_supervised_blocking_probed(
         Err(err) => {
             // No pgid means no group to signal; still reap the child we made.
             let _ = child.kill();
-            let _ = child.wait();
+            let _ = reap_after_kill_blocking(child);
             return Err(err);
         }
     };
@@ -522,7 +541,7 @@ pub(crate) fn run_supervised_blocking_probed(
             // Kill the group and reap before surfacing, so a supervision failure
             // costs us an error and not a process-table entry.
             let _ = cleanup_guard.kill_now_io();
-            let _ = child.wait();
+            let _ = reap_after_kill_blocking(child);
             cleanup_guard.disarm();
             return Err(err);
         }
@@ -535,14 +554,14 @@ pub(crate) fn run_supervised_blocking_probed(
         cleanup_guard.tolerate_empty_group();
         // Reap the child even if signalling failed.
         if let Err(err) = cleanup_guard.kill_now() {
-            let _ = child.wait();
+            let _ = reap_after_kill_blocking(child);
             cleanup_guard.disarm();
             return Err(err);
         }
     }
     // The group is dead; nothing is left to SIGPIPE, so the captures may close.
     drop(retained_captures);
-    let status = child.wait();
+    let status = reap_after_kill_blocking(child);
     cleanup_guard.disarm();
 
     match observation {
@@ -1729,6 +1748,55 @@ mod blocking_tests {
             started.elapsed() < Duration::from_secs(10),
             "the run must end at the deadline, took {:?}",
             started.elapsed()
+        );
+    }
+
+    /// The same, for a child that our signal can't reach, such as one that `sudo` runs
+    /// as root. Simulate it by moving the child out of the group that we kill.
+    #[test]
+    fn times_out_a_child_that_cannot_be_killed() {
+        use std::os::unix::process::CommandExt as _;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let pid_file = dir.path().join("escaped.pid");
+        let mut command = sh(&format!(
+            "printf '%s' \"$$\" > {}; exec sleep 60",
+            pid_file.display()
+        ));
+        // SAFETY: `getpgrp` takes no arguments and cannot fail.
+        let parent_pgid = unsafe { libc::getpgrp() };
+        // SAFETY: `setpgid` is async-signal-safe and touches no memory that the child
+        // shares with the parent.
+        unsafe {
+            command.pre_exec(move || match libc::setpgid(0, parent_pgid) {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            });
+        }
+
+        let timeout = Duration::from_millis(500);
+        let started = std::time::Instant::now();
+        let outcome = run_supervised_blocking(
+            &mut command,
+            timeout,
+            None,
+            StdoutMode::Discard,
+            StderrMode::Discard,
+        );
+        let elapsed = started.elapsed();
+
+        // Don't leave the child behind, whatever happened.
+        let pid = std::fs::read_to_string(&pid_file).unwrap().parse().unwrap();
+        // SAFETY: the child is still ours, because nothing has reaped it yet.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        let outcome = outcome.expect("supervised sh run");
+        assert!(
+            matches!(outcome, SupervisedOutcome::TimedOut),
+            "expected TimedOut, got {}",
+            outcome_name(&outcome)
+        );
+        assert!(
+            elapsed < timeout + POST_KILL_REAP_GRACE + Duration::from_secs(20),
+            "took {elapsed:?}"
         );
     }
 
