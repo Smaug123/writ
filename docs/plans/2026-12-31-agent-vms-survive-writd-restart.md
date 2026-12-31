@@ -208,6 +208,9 @@ remove a repository from `writable_repos` and restart, an agent can no longer ge
 permission to push to it. A restart doesn't affect permissions that a session already
 has. They last for as long as they would have without it.
 
+Some settings only reach a VM when it starts, such as the keys that its Nix trusts. A
+resumed VM keeps the old ones, so stop it if you change those.
+
 ### Starting up
 
 The order matters:
@@ -256,16 +259,18 @@ because its VM may still be running. The network health monitor only watches ses
 that `writd` is serving. A detached session may have a closed audit session, or a
 subnet from an old pool.
 
-Two kinds of failure need more care:
+A VM's firewall rules may outlive it, and macOS may give the same interface names to the
+next VM. The old rules then block the new VM's traffic, so it fails to start. That is
+safe, and the next cleanup attempt fixes it.
 
-- **The VM has gone but its firewall rules can't be removed.** `writd` still refuses to
-  start. Those rules name network interfaces, and macOS may give the same names to the
-  next VM.
-- **Installing firewall rules takes too long.** Don't kill the helper and carry on,
-  because it runs as root and can survive that. It could put the rules back after a
-  cleanup has removed them. Wait for it instead. Each command that it runs already has
-  a 30-second limit. Removing rules is different, because it does no harm if that
-  finishes late.
+Installing rules needs more care than removing them, because an install that finishes
+late can put back rules that a cleanup has already removed. The helper runs as root, so
+it can survive being killed, and even the death of `writd`. So:
+
+- never kill an install and carry on. Wait for it. Each command that the helper runs
+  already has a 30-second limit.
+- the helper holds a lock while it changes the rules, so that one left over from a
+  killed `writd` can't interfere with the next. This means installing a new helper.
 
 `writd` also still refuses to start if it can't stop a session that has its own broker VM.
 That broker writes to the audit database directly, so step 4 could mistake a request
@@ -299,7 +304,7 @@ matter once VMs survive a restart.
   broker logs the reason and closes the session. That stops the VM. At the moment it
   would wait forever. The outermost guest script does this after every run, because
   `nix develop` might fail before `writ-vm` starts. The broker ignores it if the run
-  already has a result.
+  already has a result. If a result is still being saved, the guest has to ask again.
 - `RunAgent` stops waiting when the session closes, too. At the moment it waits for its
   whole 30-minute timeout.
 - Don't record such a run as failed. The agent may never have run, and `RunAgent` would
@@ -398,7 +403,6 @@ counting the runs.
 - Test: `writd` still refuses to start if it can't stop a session with a broker VM.
 - Test: with a limit of one, a detached run stops a new run from starting until its
   cleanup succeeds. Its network never appears in the audit log.
-- Test: `writd` refuses to start if the VM has gone but its firewall rules remain.
 
 ### Stage 6: record which sessions can be resumed
 
@@ -422,7 +426,8 @@ prompt until then. `writd` still stops every session when it starts.
 
 ### Stage 7: resume interactive sessions
 
-**Depends on**: stages 5 and 6.
+**Depends on**: stages 5 and 6. Needs a new firewall helper, which has to be installed as
+root.
 
 Add the decision, the startup order and the audit table, which needs schema version
 13. Resume `Workload::Command` sessions, and keep stopping agent runs. The network
@@ -437,6 +442,8 @@ first new session.
   configuration and restart. The guarantees above hold every time. Drive this
   through the crash points that the approve tests already use, with the fake
   `container` and firewall tools.
+- Test: kill `writd` while the helper is about to load a VM's rules, and start it again.
+  Once the VM has been cleaned up, its rules never come back.
 - Test: a client with the old token gets an answer from the new daemon on the same
   port. A client with the wrong token doesn't.
 - Test: each failure in step 3 leaves the session stopped or detached, as described,
