@@ -76,10 +76,17 @@ printf 'machine %s login %s password %s\n' \
 // Limiting local builds while preparing the shell would leave that access
 // intact. The broker must enforce the session’s permissions for every
 // request.
+//
+// The broker only lets a guest download a package after it has served that
+// package's description (its narinfo). A new broker doesn't remember which ones
+// it has served. Nix normally remembers descriptions for 30 days and doesn't ask
+// for them again, so after a restart those downloads would never work. Make it
+// ask again after a minute.
 const GUEST_NIX_PROLOGUE_NIXCONF_REST: &str = r#"  printf 'netrc-file = %s\n' "$WRIT_NIX_NETRC"
   printf 'access-tokens =\n'
   printf 'build-users-group =\n'
   printf 'substituters = %s\n' "$WRIT_NIX_CACHE_URL"
+  printf 'narinfo-cache-positive-ttl = 60\n'
   if [ -n "$WRIT_NIX_TRUSTED_PUBLIC_KEYS" ]; then
     printf 'trusted-public-keys = %s\n' "$WRIT_NIX_TRUSTED_PUBLIC_KEYS"
   else
@@ -313,7 +320,7 @@ fn nix_conf_prologue(positional: &str, mkdir_line: &str, features_line: &str) ->
 /// The two nix.conf-generation tests use this; the real scripts cannot run on
 /// the build host because the gate requires the guest container environment.
 #[cfg(test)]
-pub(super) fn nix_conf_prologue_script_for_test() -> String {
+pub(crate) fn nix_conf_prologue_script_for_test() -> String {
     let mut script = nix_conf_prologue(
         "",
         r#"mkdir -p "$netrc_dir" "$NIX_CONF_DIR""#,
