@@ -441,8 +441,9 @@ result or its session closes, and it waits for as long as that takes.
 
 * `writ-vm agent run` keeps trying to report the result while the broker is away. It
   gives up only on an answer that won't change, such as a 426 for the wrong contract
-  version. It ignores replies without a `writ-broker` header, because another program
-  might be using the port.
+  version. Another program might be using the port, so the guest checks that it has
+  reached the broker before each attempt, and ignores replies without a `writ-broker`
+  header.
 * The guest command always ends with `writ-vm agent abandon`, in case the agent couldn't
   start or `nix develop` failed first. If the run has no result, the broker logs the
   guest's reason and closes the session. It doesn't record a result, because the agent

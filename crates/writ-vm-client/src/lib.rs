@@ -575,30 +575,33 @@ pub async fn verify_broker_contract(config: &VmClientConfig) -> Result<(), VmCli
 
 /// Like [`verify_broker_contract`], but keep trying while the broker is away.
 pub async fn wait_for_broker_contract(config: &VmClientConfig) -> Result<(), VmClientError> {
-    until_answered(retry_delay, async || {
-        let request = config.get(VM_SESSION_PATH).timeout(config.attempt_timeout);
-        let mut response = request.send().await?;
-        if !response.status().is_success() {
-            return require_success(from_broker(response)?).await.map(drop);
+    until_answered(retry_delay, async || check_for_broker(config).await).await
+}
+
+/// Check once whether the right version of the broker is listening. Returns
+/// [`VmClientError::UnexpectedReply`] if another program is using its port.
+async fn check_for_broker(config: &VmClientConfig) -> Result<(), VmClientError> {
+    let request = config.get(VM_SESSION_PATH).timeout(config.attempt_timeout);
+    let mut response = request.send().await?;
+    if !response.status().is_success() {
+        return require_success(from_broker(response)?).await.map(drop);
+    }
+    // An older broker doesn't send the header, but we still want to say that the
+    // versions differ. So recognise the broker by the content of its reply.
+    // The broker's reply is short, but another program's might not be.
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        body.extend_from_slice(&chunk);
+        if body.len() > MAX_SESSION_REPLY_BYTES {
+            return Err(VmClientError::UnexpectedReply);
         }
-        // An older broker doesn't send the header, but we still want to say that the
-        // versions differ. So recognise the broker by the content of its reply.
-        // The broker's reply is short, but another program's might not be.
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            body.extend_from_slice(&chunk);
-            if body.len() > MAX_SESSION_REPLY_BYTES {
-                return Err(VmClientError::UnexpectedReply);
-            }
-        }
-        let session: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
-        let version = session["version"].as_u64().and_then(|v| v.try_into().ok());
-        match version {
-            Some(version) if session["api"] == VM_HTTP_API_NAME => require_contract(version),
-            _ => Err(VmClientError::UnexpectedReply),
-        }
-    })
-    .await
+    }
+    let session: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    let version = session["version"].as_u64().and_then(|v| v.try_into().ok());
+    match version {
+        Some(version) if session["api"] == VM_HTTP_API_NAME => require_contract(version),
+        _ => Err(VmClientError::UnexpectedReply),
+    }
 }
 
 fn require_contract(broker: u32) -> Result<(), VmClientError> {
@@ -721,6 +724,8 @@ pub async fn abandon_agent_run(
     reason: &str,
 ) -> Result<(), VmClientError> {
     until_answered(retry_delay, async || {
+        // The reason can include the end of a log.
+        check_for_broker(config).await?;
         let request = config.post(&vm_agent_run_abandon_path(run_id));
         let response = request
             .timeout(config.attempt_timeout)
@@ -739,6 +744,8 @@ async fn send_outcome(
     upload: &VmAgentRunOutcomeUpload,
 ) -> Result<(), VmClientError> {
     until_answered(retry_delay, async || {
+        // Don't send the agent's output to another program that is using the port.
+        check_for_broker(config).await?;
         let request = config.post(&vm_agent_run_outcome_path(upload.run_id));
         let response = request
             .timeout(config.attempt_timeout)

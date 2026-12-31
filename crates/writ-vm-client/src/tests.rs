@@ -21,14 +21,27 @@ fn repo() -> GitCloneRepo {
 }
 
 async fn serve_once(response: String) -> (String, Arc<Mutex<String>>) {
+    serve_in_turn(vec![response]).await
+}
+
+/// Like [`serve_once`], but for a report about a run. The client first checks that it
+/// is talking to the broker, so answer that too.
+async fn serve_report(response: String) -> (String, Arc<Mutex<String>>) {
+    serve_in_turn(vec![session_reply(), response]).await
+}
+
+/// Serve one connection for each response, and keep the last request.
+async fn serve_in_turn(responses: Vec<String>) -> (String, Arc<Mutex<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let captured = Arc::new(Mutex::new(String::new()));
     let captured_for_task = Arc::clone(&captured);
     tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        *captured_for_task.lock().unwrap() = read_request(&mut stream).await;
-        stream.write_all(response.as_bytes()).await.unwrap();
+        for response in responses {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            *captured_for_task.lock().unwrap() = read_request(&mut stream).await;
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
     });
     (format!("http://{addr}/"), captured)
 }
@@ -369,7 +382,7 @@ async fn upload_agent_run_outcome_posts_stream_metadata_and_retained_bytes() {
             stopped_at_deadline: false,
         },
     };
-    let (broker_url, captured) = serve_once(http_response("200 OK", "text/plain", b"ok")).await;
+    let (broker_url, captured) = serve_report(http_response("200 OK", "text/plain", b"ok")).await;
     let config = VmClientConfig::new(broker_url, "writ-vm-secret").unwrap();
 
     upload_agent_run_outcome(&config, &outcome).await.unwrap();
@@ -394,18 +407,18 @@ async fn upload_agent_run_outcome_posts_stream_metadata_and_retained_bytes() {
     assert!(!request.contains("Hello from Claude"), "{request}");
 }
 
-/// What a fake broker does with one request.
+/// What happens to one report. The broker first says who it is if the client asks.
 enum Broker {
     /// Close the connection without replying, as if writd had been killed.
     Dies,
     /// Keep the connection open but never reply.
     Hangs,
     Replies(&'static str),
-    /// Another program is using the port, and sends this status.
+    /// Another program is using the port. It sends this status, whatever the request.
     IsSomethingElse(&'static str),
 }
 
-/// Serve one connection for each entry in `script`, and return each request's body.
+/// Follow `script`, and return the body that arrived at each step.
 async fn serve_script(script: Vec<Broker>) -> (String, tokio::task::JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
@@ -413,8 +426,15 @@ async fn serve_script(script: Vec<Broker>) -> (String, tokio::task::JoinHandle<V
         let mut bodies = Vec::new();
         let mut hanging = Vec::new();
         for step in script {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let request = read_request(&mut stream).await;
+            let (mut stream, request) = loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let request = read_request(&mut stream).await;
+                let is_broker = !matches!(step, Broker::IsSomethingElse(_));
+                if !(is_broker && request.starts_with("GET /v1/session ")) {
+                    break (stream, request);
+                }
+                stream.write_all(session_reply().as_bytes()).await.unwrap();
+            };
             bodies.push(request.split_once("\r\n\r\n").unwrap().1.to_string());
             match step {
                 Broker::Dies => {}
@@ -469,19 +489,42 @@ async fn a_result_is_sent_again_until_the_broker_accepts_it() {
     assert!(bodies.iter().all(|body| *body == bodies[0]));
 }
 
-/// Another program can use the broker's port while writd is away. Its replies say
-/// nothing about the result, whether they look like success or failure.
+/// Another program can use the broker's port while writd is away. It must not receive
+/// the agent's output, and its replies say nothing about the result, whether they look
+/// like success or failure.
 #[tokio::test]
-async fn a_reply_from_another_program_does_not_count() {
+async fn another_program_on_the_port_gets_no_report_and_its_reply_does_not_count() {
     let run_id: AgentRunId = "00000000-0000-0000-0000-000000000507".parse().unwrap();
-    let send = async |status| {
-        let script = vec![Broker::IsSomethingElse(status), Broker::Replies("200 OK")];
+    let serve = async |status| {
+        let script = vec![
+            Broker::IsSomethingElse(status),
+            Broker::IsSomethingElse(status),
+            Broker::Replies("200 OK"),
+        ];
         let (url, served) = serve_script(script).await;
-        let config = VmClientConfig::new(url, "writ-vm-secret").unwrap();
-        send_sample_outcome(&config, run_id).await.unwrap();
-        assert_eq!(in_time(served).await.unwrap().len(), 2, "{status}");
+        (VmClientConfig::new(url, "writ-vm-secret").unwrap(), served)
     };
-    tokio::join!(send("200 OK"), send("404 Not Found"));
+    let send = async |status| {
+        let (config, served) = serve(status).await;
+        send_sample_outcome(&config, run_id).await.unwrap();
+        let bodies = in_time(served).await.unwrap();
+        assert_eq!(bodies[..2], ["", ""], "{status}");
+        assert!(bodies[2].contains(r#""exit_code":0"#), "{}", bodies[2]);
+    };
+    let abandon = async |status| {
+        let (config, served) = serve(status).await;
+        in_time(abandon_agent_run(&config, run_id, "no agent"))
+            .await
+            .unwrap();
+        let bodies = in_time(served).await.unwrap();
+        assert_eq!(bodies, ["", "", "no agent"], "{status}");
+    };
+    tokio::join!(
+        send("200 OK"),
+        send("404 Not Found"),
+        abandon("200 OK"),
+        abandon("404 Not Found"),
+    );
 }
 
 /// Say that the versions differ, even if the broker is too old to identify itself.
@@ -624,7 +667,7 @@ async fn upload_agent_run_outcome_reports_the_whole_stream_and_sends_only_what_i
             stopped_at_deadline: false,
         },
     };
-    let (broker_url, captured) = serve_once(http_response("200 OK", "text/plain", b"ok")).await;
+    let (broker_url, captured) = serve_report(http_response("200 OK", "text/plain", b"ok")).await;
     let config = VmClientConfig::new(broker_url, "writ-vm-secret").unwrap();
 
     upload_agent_run_outcome(&config, &outcome).await.unwrap();
@@ -2097,8 +2140,11 @@ async fn every_broker_request_the_guest_originates_declares_its_contract_version
     {
         let outcome = sample_agent_run_outcome(dir.path(), sample_run_id);
         observed.insert(
-            capture_originated_request(
-                http_response("200 OK", "text/plain", b"ok"),
+            capture_last_request(
+                vec![
+                    session_reply(),
+                    http_response("200 OK", "text/plain", b"ok"),
+                ],
                 |config| async move {
                     upload_agent_run_outcome(&config, &outcome).await.unwrap();
                 },
@@ -2109,8 +2155,11 @@ async fn every_broker_request_the_guest_originates_declares_its_contract_version
 
     // `POST /v1/agent-runs/{id}/abandon`.
     observed.insert(
-        capture_originated_request(
-            http_response("200 OK", "text/plain", b"ok"),
+        capture_last_request(
+            vec![
+                session_reply(),
+                http_response("200 OK", "text/plain", b"ok"),
+            ],
             |config| async move {
                 abandon_agent_run(&config, sample_run_id, "no agent")
                     .await
@@ -2131,6 +2180,10 @@ async fn every_broker_request_the_guest_originates_declares_its_contract_version
     );
 }
 
+fn session_reply() -> String {
+    http_response("200 OK", "application/json", session_body().as_bytes())
+}
+
 fn session_body() -> String {
     format!(
         r#"{{"api":"writ-vm-http","version":{VM_HTTP_CONTRACT_VERSION},"session_id":"0198c0de-0000-7000-8000-000000000001"}}"#
@@ -2144,7 +2197,17 @@ where
     F: FnOnce(VmClientConfig) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
-    let (broker_url, captured) = serve_once(response).await;
+    capture_last_request(vec![response], drive).await
+}
+
+/// Like [`capture_originated_request`], but for an operation that makes one request
+/// for each response. Only look at the last request.
+async fn capture_last_request<F, Fut>(responses: Vec<String>, drive: F) -> (String, String)
+where
+    F: FnOnce(VmClientConfig) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let (broker_url, captured) = serve_in_turn(responses).await;
     let config = VmClientConfig::new(broker_url, "writ-vm-secret").unwrap();
 
     // Some operations retry forever if they don't recognise the reply.
