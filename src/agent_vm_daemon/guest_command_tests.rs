@@ -7,6 +7,7 @@ use super::*;
 use crate::agent_vm_guest_log::{GuestBootstrapRecord, GuestBootstrapReport, scan_bootstrap_log};
 use crate::vm_git::WorkspaceWarmMode;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
 #[test]
@@ -155,9 +156,12 @@ fn agent_run_guest_command_contains_run_id_and_agent_but_not_prompt() {
     let command =
         build_agent_run_guest_command(AgentKind::Claude, run_id, WorkspaceWarmMode::Sources);
 
+    assert_eq!(command[..2], ["sh", "-c"]);
     assert_eq!(
-        command,
-        vec![
+        command[3..],
+        [
+            "writ-agent-run",
+            "00000000-0000-0000-0000-000000000201",
             "writ-vm",
             "agent",
             "run",
@@ -178,12 +182,7 @@ fn agent_run_devshell_command_wraps_without_adding_prompt() {
     let command =
         build_agent_run_guest_command(AgentKind::Codex, run_id, WorkspaceWarmMode::DevShell);
 
-    assert!(command.starts_with(&[
-        "nix".to_string(),
-        "--option".to_string(),
-        "builders".to_string(),
-        "".to_string(),
-    ]));
+    assert_eq!(command[5..9], ["nix", "--option", "builders", ""]);
     assert!(command.ends_with(&[
         "writ-vm".to_string(),
         "agent".to_string(),
@@ -194,6 +193,86 @@ fn agent_run_devshell_command_wraps_without_adding_prompt() {
         "codex".to_string(),
     ]));
     assert!(!format!("{command:?}").contains(prompt.as_str()));
+}
+
+/// What happens to the command that `nix develop` is given.
+#[derive(Clone, Copy)]
+enum FakeNix {
+    RunsIt,
+    /// The shell exits with this status first. That needn't be a failure.
+    SkipsIt(i32),
+}
+
+/// Run an agent run's guest command with fake `nix` and `writ-vm` programs. `writ-vm
+/// agent run` exits with `run_status`. Return the command's exit status and each set of
+/// arguments that `writ-vm` was given.
+fn run_agent_run_command(nix: FakeNix, run_status: i32) -> (i32, Vec<String>) {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("writ-vm.log");
+    let fake = |name: &str, body: String| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    fake(
+        "nix",
+        match nix {
+            FakeNix::RunsIt => {
+                "while [ \"$1\" != --command ]; do shift; done\nshift\nexec \"$@\"".to_string()
+            }
+            FakeNix::SkipsIt(status) => format!("exit {status}"),
+        },
+    );
+    fake(
+        "writ-vm",
+        format!(
+            "printf '%s\\n' \"$*\" >> {}\n[ \"$2\" != run ] || exit {run_status}",
+            shell_quote_path(&log)
+        ),
+    );
+
+    let run_id: AgentRunId = "00000000-0000-0000-0000-000000000203".parse().unwrap();
+    let command =
+        build_agent_run_guest_command(AgentKind::Codex, run_id, WorkspaceWarmMode::DevShell);
+    let path = format!(
+        "{}:{}",
+        dir.path().display(),
+        std::env::var("PATH").unwrap()
+    );
+    let status = std::process::Command::new(&command[0])
+        .args(&command[1..])
+        .env("PATH", path)
+        .status()
+        .unwrap();
+    let calls = std::fs::read_to_string(&log).unwrap_or_default();
+    (
+        status.code().unwrap(),
+        calls.lines().map(str::to_string).collect(),
+    )
+}
+
+/// The host waits for a result, so it has to hear that there won't be one, even if
+/// `writ-vm agent run` never started.
+#[test]
+fn an_agent_run_never_leaves_the_host_waiting() {
+    let run = "agent run --run-id 00000000-0000-0000-0000-000000000203 --agent codex".to_string();
+    let abandon = |status: i32| {
+        format!(
+            "agent abandon --run-id 00000000-0000-0000-0000-000000000203 \
+             --log /run/writ-agent-vm/agent.stderr \
+             the command that runs the agent exited with status {status}"
+        )
+    };
+    for status in [0, 1] {
+        assert_eq!(
+            run_agent_run_command(FakeNix::RunsIt, status),
+            (status, vec![run.clone(), abandon(status)])
+        );
+        assert_eq!(
+            run_agent_run_command(FakeNix::SkipsIt(status), 0),
+            (status, vec![abandon(status)])
+        );
+    }
 }
 
 #[test]

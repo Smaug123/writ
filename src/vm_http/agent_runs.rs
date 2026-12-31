@@ -3,6 +3,7 @@
 //! The guest reads `/v1/agent-runs/{id}/config` and sends the exit status and
 //! captured output to `/v1/agent-runs/{id}/outcome`. The broker saves the
 //! retained bytes under the run ID and finishes the audit entry opened at launch.
+//! If there won't be an outcome, the guest says so at `/v1/agent-runs/{id}/abandon`.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -10,8 +11,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::agent_run::{
     AgentPrompt, AgentRunId, AgentRunOutcome, AgentRunStreamCapture, AgentRunStreamSummary,
-    AgentRunStreamUpload, VM_AGENT_RUN_OUTCOME_PATH_SUFFIX, VM_AGENT_RUN_PATH_PREFIX,
-    VmAgentRunConfigResponse, VmAgentRunOutcomeUpload,
+    AgentRunStreamUpload, VM_AGENT_RUN_ABANDON_PATH_SUFFIX, VM_AGENT_RUN_OUTCOME_PATH_SUFFIX,
+    VM_AGENT_RUN_PATH_PREFIX, VmAgentRunConfigResponse, VmAgentRunOutcomeUpload,
 };
 use crate::audit::{
     AUDIT_WRITE_FAILURE_TARGET, AgentRunAuditRecord, AgentRunAuditTable,
@@ -132,6 +133,18 @@ pub(super) fn parse_agent_run_outcome_target(target: &str) -> Option<AgentRunId>
     raw_id.parse().ok()
 }
 
+/// Extract the run ID from an exact abandon path.
+pub(super) fn parse_agent_run_abandon_target(target: &str) -> Option<AgentRunId> {
+    let suffix = target
+        .strip_prefix(VM_AGENT_RUN_PATH_PREFIX)?
+        .strip_prefix('/')?;
+    let raw_id = suffix.strip_suffix(&format!("/{VM_AGENT_RUN_ABANDON_PATH_SUFFIX}"))?;
+    if raw_id.contains('/') {
+        return None;
+    }
+    raw_id.parse().ok()
+}
+
 /// Consume the pending configuration. A second request receives 404.
 pub(super) fn route_agent_run_config_request<S: SecretStore>(
     run_id: AgentRunId,
@@ -159,6 +172,55 @@ pub(super) async fn route_agent_run_outcome_request<S: SecretStore>(
         AgentRunOutcomeAdmission::Answered(response) => response.into(),
         AgentRunOutcomeAdmission::Admitted(effect) => {
             broker_effect(&service.broker_state().audit, effect).await
+        }
+    }
+}
+
+/// The guest says that a run won't have an outcome, for example because the agent
+/// couldn't start. Log its reason and close the session, which makes the host stop the
+/// VM. Don't record an outcome, because the agent may never have run. A run in a closed
+/// session with no outcome is one that didn't complete.
+///
+/// Do nothing if there is already an outcome. The guest sends this after every run, in
+/// case something went wrong without it noticing.
+pub(super) fn route_agent_run_abandon_request<S: SecretStore>(
+    run_id: AgentRunId,
+    authenticated_session_id: SessionId,
+    reason: &[u8],
+    service: &VmHttpAgentRunService<S>,
+) -> VmHttpResponse {
+    let audit = &service.broker_state().audit;
+    let outcome = audit.get_agent_run(run_id).and_then(|run| match run {
+        Some(run) if run.session_id == authenticated_session_id => {
+            audit.get_agent_run_outcome(run_id).map(Some)
+        }
+        _ => Ok(None),
+    });
+    match outcome {
+        // Don't say whether another session has this run.
+        Ok(None) => return not_found(),
+        Ok(Some(Some(_))) => return ok(),
+        Ok(Some(None)) => {}
+        Err(err) => return audit_read_failed("agent_run_abandon", run_id, &err),
+    }
+    // Quote the reason, because the guest could put control characters in it.
+    tracing::error!(
+        session_id = %authenticated_session_id,
+        run_id = %run_id,
+        reason = ?String::from_utf8_lossy(reason),
+        "the guest gave up on its agent run",
+    );
+    match audit.close_session(authenticated_session_id, UnixMillis::now()) {
+        Ok(()) => ok(),
+        Err(err) => {
+            tracing::error!(
+                target: AUDIT_WRITE_FAILURE_TARGET,
+                kind = "agent_run_abandon",
+                run_id = %run_id,
+                error = %err,
+                "audit write failed",
+            );
+            VmHttpResponse::text(VmHttpStatus::InternalServerError, "audit write failed")
         }
     }
 }
@@ -616,6 +678,101 @@ mod tests {
             !outcome.outcome.stderr.stopped_at_deadline,
             "the other stream ended normally and must not inherit the flag"
         );
+    }
+
+    /// Open a session with one agent run, and return a service that knows about it.
+    async fn session_with_a_run(
+        temp: &tempfile::TempDir,
+        run_id: AgentRunId,
+    ) -> (
+        VmHttpAgentRunService<Box<dyn SecretStore>>,
+        super::super::VmHttpSession,
+    ) {
+        let github = MockServer::start().await;
+        let (state, session) = broker_with_open_session(&github, loopback_host());
+        state
+            .audit
+            .record_agent_run(&crate::audit::AgentRunAuditRecord {
+                run_id,
+                session_id: session.session_id(),
+                requested_at: UnixMillis::now(),
+                agent_kind: crate::core::AgentKind::Claude,
+                prompt: AgentPrompt::new("prompt").summary(),
+                correlation_id: None,
+                purpose: None,
+            })
+            .unwrap();
+        let service = VmHttpAgentRunService::new(state, temp.path().join("agent-runs"));
+        (service, session)
+    }
+
+    fn is_closed(service: &VmHttpAgentRunService<Box<dyn SecretStore>>, id: SessionId) -> bool {
+        let session = service.broker_state().audit.get_session(id).unwrap();
+        session.unwrap().closed_at.is_some()
+    }
+
+    /// The host stops the VM once the session closes. There must be no outcome, because
+    /// `RunAgent` would sign it as the work of an agent.
+    #[tokio::test]
+    async fn abandoning_a_run_closes_its_session_without_an_outcome() {
+        let temp = tempfile::tempdir().unwrap();
+        let run_id: AgentRunId = "00000000-0000-0000-0000-000000000410".parse().unwrap();
+        let (service, session) = session_with_a_run(&temp, run_id).await;
+        let id = session.session_id();
+
+        // The guest repeats the request if it doesn't get the reply.
+        for _ in 0..2 {
+            let response = route_agent_run_abandon_request(run_id, id, b"no agent", &service);
+            assert_eq!(response.status, VmHttpStatus::Ok);
+        }
+
+        assert!(is_closed(&service, id));
+        let audit = &service.broker_state().audit;
+        assert!(audit.get_agent_run_outcome(run_id).unwrap().is_none());
+    }
+
+    /// The guest sends this after every run, including those that worked.
+    #[tokio::test]
+    async fn abandoning_a_finished_run_does_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let run_id: AgentRunId = "00000000-0000-0000-0000-000000000411".parse().unwrap();
+        let (service, session) = session_with_a_run(&temp, run_id).await;
+        let id = session.session_id();
+        let empty = AgentRunStreamUpload {
+            byte_len: 0,
+            sha256_hex: crate::agent_run::sha256_hex(b""),
+            truncated: false,
+            stopped_at_deadline: false,
+            retained_sha256_hex: crate::agent_run::sha256_hex(b""),
+            retained_base64: String::new(),
+        };
+        let upload = VmAgentRunOutcomeUpload {
+            run_id,
+            status: crate::agent_run::GuestReportedRunStatus::Succeeded,
+            exit_code: 0,
+            stdout: empty.clone(),
+            stderr: empty,
+        };
+        let body = serde_json::to_vec(&upload).unwrap();
+        route_agent_run_outcome_request(run_id, id, &body, &service).await;
+
+        let response = route_agent_run_abandon_request(run_id, id, b"status 0", &service);
+
+        assert_eq!(response.status, VmHttpStatus::Ok);
+        assert!(!is_closed(&service, id));
+    }
+
+    #[tokio::test]
+    async fn a_guest_cannot_abandon_another_sessions_run() {
+        let temp = tempfile::tempdir().unwrap();
+        let run_id: AgentRunId = "00000000-0000-0000-0000-000000000412".parse().unwrap();
+        let (service, session) = session_with_a_run(&temp, run_id).await;
+
+        let response =
+            route_agent_run_abandon_request(run_id, SessionId::new(), b"no agent", &service);
+
+        assert_eq!(response.status, VmHttpStatus::NotFound);
+        assert!(!is_closed(&service, session.session_id()));
     }
 
     /// An upload from a guest binary older than `stopped_at_deadline` must still

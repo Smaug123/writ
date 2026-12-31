@@ -685,6 +685,29 @@ fn authorization_rejects_ipv6_sources() {
     );
 }
 
+/// A guest that loses its connection partway through a request should try again. A
+/// 400 would tell it that the request itself was wrong.
+#[tokio::test]
+async fn a_body_that_never_finishes_is_worth_sending_again() {
+    use http_body_util::StreamBody;
+    type Frames = Vec<std::io::Result<hyper::body::Frame<Bytes>>>;
+    let limit = ByteSize::from_bytes(100);
+    let timeout = std::time::Duration::from_millis(50);
+    let first = || Ok(hyper::body::Frame::data(Bytes::from_static(b"{")));
+
+    let stalled = futures_util::StreamExt::chain(
+        futures_util::stream::iter(vec![first()] as Frames),
+        futures_util::stream::pending(),
+    );
+    let stalled = read_request_body_with_limit(StreamBody::new(stalled), limit, timeout).await;
+    assert_eq!(stalled.unwrap_err().status, VmHttpStatus::RequestTimeout);
+
+    let broken: Frames = vec![first(), Err(std::io::ErrorKind::ConnectionReset.into())];
+    let broken = StreamBody::new(futures_util::stream::iter(broken));
+    let broken = read_request_body_with_limit(broken, limit, timeout).await;
+    assert_eq!(broken.unwrap_err().status, VmHttpStatus::RequestTimeout);
+}
+
 #[test]
 fn parser_rejects_duplicate_authorization_header() {
     let request = http::Request::builder()
