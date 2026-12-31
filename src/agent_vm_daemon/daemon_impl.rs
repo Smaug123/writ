@@ -175,7 +175,7 @@ impl AgentVmDaemon {
         drop(session_lock);
         self.drop_idle_session_lock(session_id).await;
         if outcome.is_err() {
-            self.note_failed_stop(session_id).await;
+            self.note_failed_stop(&state, session_id).await;
         }
         outcome
     }
@@ -362,7 +362,7 @@ impl AgentVmDaemon {
         drop(session_lock);
         self.drop_idle_session_lock(session_id).await;
         if outcome.is_err() {
-            self.note_failed_stop(session_id).await;
+            self.note_failed_stop(&state, session_id).await;
         }
         outcome
     }
@@ -446,13 +446,17 @@ impl AgentVmDaemon {
             Ok(()) => {
                 self.failed_stops.lock().unwrap().remove(&session_id);
             }
-            Err(_) => self.note_failed_stop(session_id).await,
+            Err(_) => self.note_failed_stop(state, session_id).await,
         }
         result
     }
 
     /// Remember to try again if cleaning up a session left its record behind.
-    async fn note_failed_stop(&self, session_id: SessionId) {
+    async fn note_failed_stop<S: SecretStore + Send + Sync + 'static>(
+        &self,
+        state: &BrokerState<S>,
+        session_id: SessionId,
+    ) {
         // If we can't tell whether there is a record, try again. Leave broker VMs alone,
         // because an operator can choose to keep one that failed to start.
         if self.config.lifecycle.broker_placement == BrokerPlacement::Host
@@ -461,7 +465,45 @@ impl AgentVmDaemon {
                 Ok(false)
             )
         {
-            self.failed_stops.lock().unwrap().insert(session_id);
+            self.failed_stops
+                .lock()
+                .unwrap()
+                .entry(session_id)
+                .or_default();
+            self.count_detached_run(state, session_id).await;
+        }
+    }
+
+    /// Count the agent runs among the sessions that [`Self::reconcile_persisted_sessions`]
+    /// couldn't clean up. Call this before accepting any new runs.
+    pub async fn count_detached_runs<S: SecretStore + Send + Sync + 'static>(
+        &self,
+        state: &BrokerState<S>,
+    ) {
+        let detached: Vec<SessionId> = self.failed_stops.lock().unwrap().keys().copied().collect();
+        for session_id in detached {
+            self.count_detached_run(state, session_id).await;
+        }
+    }
+
+    /// Make a session that couldn't be stopped count towards the limit on runs, if it is an
+    /// agent run and doesn't count already.
+    async fn count_detached_run<S: SecretStore + Send + Sync + 'static>(
+        &self,
+        state: &BrokerState<S>,
+        session_id: SessionId,
+    ) {
+        // A session that this daemon started still has its own slot.
+        if self.running.lock().await.contains_key(&session_id) {
+            return;
+        }
+        // If we can't tell, count it. The next attempt to stop it will put that right.
+        let is_run = !matches!(state.audit.agent_run_for_session(session_id), Ok(None));
+        if let Some(run) = self.failed_stops.lock().unwrap().get_mut(&session_id)
+            && is_run
+            && run.is_none()
+        {
+            *run = Some(state.agent_run_slots.count_existing_run());
         }
     }
 
@@ -480,7 +522,7 @@ impl AgentVmDaemon {
         &self,
         state: &Arc<BrokerState<S>>,
     ) {
-        let failed = self.failed_stops.lock().unwrap().clone();
+        let failed: Vec<SessionId> = self.failed_stops.lock().unwrap().keys().copied().collect();
         for session_id in failed {
             match self.stop_session(state, session_id).await {
                 Ok(()) => tracing::info!(session_id = %session_id, "stopped agent VM at last"),
@@ -1069,7 +1111,7 @@ impl AgentVmDaemon {
             if stage == AgentVmReconcileStage::Cleanup
                 && state.broker_placement() == BrokerPlacement::Host
             {
-                self.failed_stops.lock().unwrap().insert(session_id);
+                self.failed_stops.lock().unwrap().insert(session_id, None);
                 report.detached.push(failure);
             } else {
                 report.failed.push(failure);

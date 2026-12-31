@@ -534,6 +534,7 @@ async fn run_host_daemon(
                  broker, and writd will keep trying to stop it",
             );
         }
+        agent_vm.count_detached_runs(&state).await;
         if !report.is_clean() {
             for failure in report.failed() {
                 tracing::error!(

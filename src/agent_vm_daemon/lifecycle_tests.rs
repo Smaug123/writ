@@ -1342,6 +1342,78 @@ async fn a_vm_that_could_not_be_stopped_at_startup_is_stopped_later() {
     assert!(daemon.failed_stops.lock().unwrap().is_empty());
 }
 
+/// A VM that couldn't be stopped may still be running its agent, so it counts towards the
+/// limit until it has gone.
+#[tokio::test]
+async fn a_run_that_could_not_be_stopped_keeps_its_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let args_log = dir.path().join("args.log");
+    let present_file = dir.path().join("present-vms");
+    let fake_tool = write_fake_vm_present_tool(dir.path(), &args_log, &present_file);
+    let (config, state_store) = daemon_config(dir.path(), &fake_tool);
+    // One session ran an agent and the other didn't.
+    occupy_subnet(&state_store, 252);
+    occupy_subnet(&state_store, 253);
+    let ids: Vec<SessionId> = state_store
+        .load_all()
+        .unwrap()
+        .iter()
+        .map(|state| state.session_id())
+        .collect();
+    let present: String = ids
+        .iter()
+        .map(|id| format!("writ-agent-vm-{id}\n"))
+        .collect();
+    fs::write(&present_file, present).unwrap();
+    let daemon = AgentVmDaemon::new(config);
+    let state = make_state_with_one_run_admitted();
+    for session_id in &ids {
+        state
+            .audit
+            .open_session(&SessionRecord {
+                session_id: *session_id,
+                label: None,
+                agent_kind: Some(AgentKind::Claude),
+                agent_model: None,
+                opened_at: UnixMillis::from_millis(1_700_000_000),
+                closed_at: None,
+            })
+            .unwrap();
+    }
+    state
+        .audit
+        .record_agent_run(&AgentRunAuditRecord {
+            run_id: AgentRunId::new(),
+            session_id: ids[0],
+            requested_at: UnixMillis::from_millis(1_700_000_050),
+            agent_kind: AgentKind::Claude,
+            prompt: AgentPrompt::new("test").summary(),
+            correlation_id: None,
+            purpose: None,
+        })
+        .unwrap();
+
+    let report = daemon
+        .reconcile_persisted_sessions(&state.audit)
+        .await
+        .unwrap();
+    assert_eq!(report.detached().len(), 2);
+    daemon.count_detached_runs(&state).await;
+    assert_eq!(state.agent_run_slots.available(), 0);
+    assert_eq!(state.agent_run_slots.admission_available(), 1);
+
+    // Trying again doesn't count it twice.
+    daemon.retry_failed_stops_once(&state).await;
+    assert_eq!(state.agent_run_slots.admission_available(), 1);
+
+    fs::write(&present_file, "").unwrap();
+    daemon.retry_failed_stops_once(&state).await;
+    while state.agent_run_slots.admission_available() < 2 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(state.agent_run_slots.available(), 1);
+}
+
 /// The same goes for a stop that fails while the daemon is running.
 #[tokio::test]
 async fn a_failed_stop_is_retried() {
@@ -1355,12 +1427,18 @@ async fn a_failed_stop_is_retried() {
     let state = make_state();
 
     daemon.stop_session(&state, session_id).await.unwrap_err();
-    assert!(daemon.failed_stops.lock().unwrap().contains(&session_id));
+    assert!(
+        daemon
+            .failed_stops
+            .lock()
+            .unwrap()
+            .contains_key(&session_id)
+    );
 
     // An unknown session has nothing to clean up.
     let unknown = SessionId::new();
     daemon.stop_session(&state, unknown).await.unwrap_err();
-    assert!(!daemon.failed_stops.lock().unwrap().contains(&unknown));
+    assert!(!daemon.failed_stops.lock().unwrap().contains_key(&unknown));
 }
 
 /// One VM that `container` can't remove must not keep the daemon from starting, or from

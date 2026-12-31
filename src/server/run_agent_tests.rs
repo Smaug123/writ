@@ -2206,3 +2206,81 @@ async fn a_run_agent_caller_over_the_queue_bound_is_refused_while_still_connecte
     drop(held_place);
     drop(held_slot);
 }
+
+mod existing_runs {
+    use super::*;
+    use proptest::prelude::*;
+    use std::num::NonZeroUsize;
+
+    #[derive(Clone, Debug)]
+    enum Step {
+        /// Ask to start a new run.
+        Submit,
+        /// End one of the runs that is executing.
+        End(prop::sample::Index),
+    }
+
+    /// A run that is executing. Dropping it ends the run.
+    enum Executing {
+        Existing(#[allow(dead_code)] ExistingAgentRun),
+        New(#[allow(dead_code)] AgentRunSlot),
+    }
+
+    fn step() -> impl Strategy<Value = Step> {
+        prop_oneof![
+            Just(Step::Submit),
+            any::<prop::sample::Index>().prop_map(Step::End),
+        ]
+    }
+
+    proptest! {
+        /// Runs from before a restart can exceed the limits, whatever those are now. Until
+        /// enough runs of either kind have ended, no new run is accepted or started. After
+        /// that, new runs start in the order in which they were accepted.
+        #[test]
+        fn new_runs_wait_until_there_is_room_for_them(
+            limit in 1usize..4,
+            queue_limit in 1usize..4,
+            existing in 0usize..10,
+            steps in prop::collection::vec(step(), 0..40),
+        ) {
+            let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            runtime.block_on(async {
+                let non_zero = |n| NonZeroUsize::new(n).unwrap();
+                let slots = AgentRunSlots::new(non_zero(limit), non_zero(queue_limit)).unwrap();
+                let mut executing: Vec<Executing> = (0..existing)
+                    .map(|_| Executing::Existing(slots.count_existing_run()))
+                    .collect();
+                let mut waiting = std::collections::VecDeque::new();
+
+                for step in steps {
+                    match step {
+                        Step::Submit => {
+                            let has_room = executing.len() + waiting.len() < limit + queue_limit;
+                            let place = slots.enqueue();
+                            prop_assert_eq!(place.is_ok(), has_room);
+                            if let Ok(place) = place {
+                                waiting.push_back(tokio::spawn(place.wait_for_slot()));
+                            }
+                        }
+                        Step::End(_) if executing.is_empty() => {}
+                        Step::End(index) => {
+                            drop(executing.swap_remove(index.index(executing.len())));
+                        }
+                    }
+                    // Let every task notice what has changed.
+                    for _ in 0..20 {
+                        tokio::task::yield_now().await;
+                    }
+                    while executing.len() < limit && !waiting.is_empty() {
+                        let next = waiting.pop_front().unwrap();
+                        prop_assert!(next.is_finished(), "there is room for this run");
+                        executing.push(Executing::New(next.await.unwrap()));
+                    }
+                    prop_assert!(waiting.iter().all(|run| !run.is_finished()));
+                }
+                Ok(())
+            })?;
+        }
+    }
+}

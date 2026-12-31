@@ -177,6 +177,8 @@ struct RunningAgentVm {
     _slot: Option<crate::server::AgentRunSlot>,
 }
 
+type FailedStops = HashMap<SessionId, Option<crate::server::ExistingAgentRun>>;
+
 /// Manage agent VMs on this host. Each daemon needs exclusive use of its
 /// session state directory.
 pub struct AgentVmDaemon {
@@ -203,8 +205,9 @@ pub struct AgentVmDaemon {
     // Start one monitor when the first request supplies an audit log handle.
     health_monitor: std::sync::Mutex<Option<NetworkHealthMonitorHandle>>,
     /// Sessions that should have been stopped but couldn't be. Their VMs might still be
-    /// running. [`Self::retry_failed_stops`] tries again.
-    failed_stops: Arc<std::sync::Mutex<BTreeSet<SessionId>>>,
+    /// running. [`Self::retry_failed_stops`] tries again. An agent run counts towards the
+    /// limit on runs until then.
+    failed_stops: Arc<std::sync::Mutex<FailedStops>>,
     // A dedicated broker VM has no entry in `running`. Keeping its log
     // forwarder here lets us report the session as attached and drain the log
     // when the session ends.
@@ -848,7 +851,7 @@ fn network_health_tick(
 /// host-side; the untrusted guest is never probed.
 async fn run_network_health_monitor<F>(
     state_store: AgentVmSessionStateStore,
-    failed_stops: Arc<std::sync::Mutex<BTreeSet<SessionId>>>,
+    failed_stops: Arc<std::sync::Mutex<FailedStops>>,
     published: Arc<std::sync::Mutex<HashMap<SessionId, NetworkHealth>>>,
     audit: Arc<AuditLog>,
     interval: Duration,
@@ -878,7 +881,8 @@ async fn run_network_health_monitor<F>(
         };
         // Nothing serves a session that we are trying to stop, so its network doesn't
         // matter.
-        let being_stopped = failed_stops.lock().unwrap().clone();
+        let being_stopped: BTreeSet<SessionId> =
+            failed_stops.lock().unwrap().keys().copied().collect();
         let sessions: Vec<(SessionId, Ipv4Addr)> = states
             .iter()
             .filter(|state| state.status() == AgentVmSessionStateStatus::Running)

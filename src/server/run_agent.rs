@@ -116,6 +116,50 @@ impl AgentRunSlots {
     }
 }
 
+impl AgentRunSlots {
+    /// Count a run that is already going, such as one whose VM couldn't be stopped. Unlike
+    /// a new run, it can't be refused or made to wait, so there may be more runs than the
+    /// limits allow. No new run is accepted or started until enough of them have ended.
+    pub(crate) fn count_existing_run(&self) -> ExistingAgentRun {
+        ExistingAgentRun {
+            _slot: hold_permit(&self.slots),
+            _admission: hold_permit(&self.admitted),
+        }
+    }
+}
+
+/// Hold one permit until the returned sender is dropped. If none is free, take the next
+/// one that is.
+fn hold_permit(
+    semaphore: &Arc<tokio::sync::Semaphore>,
+) -> tokio::sync::oneshot::Sender<std::convert::Infallible> {
+    use futures_util::FutureExt as _;
+    let (release, mut released) = tokio::sync::oneshot::channel();
+    let mut permit = Box::pin(Arc::clone(semaphore).acquire_owned());
+    // The semaphore serves callers in the order in which they first asked, so ask now and
+    // not when the task below gets to run.
+    let ready = permit.as_mut().now_or_never();
+    tokio::spawn(async move {
+        let permit = match ready {
+            Some(permit) => permit,
+            None => tokio::select! {
+                permit = permit => permit,
+                _ = &mut released => return,
+            },
+        };
+        let _ = released.await;
+        drop(permit);
+    });
+    release
+}
+
+/// Counts an existing run towards the limits until it is dropped.
+#[derive(Debug)]
+pub(crate) struct ExistingAgentRun {
+    _slot: tokio::sync::oneshot::Sender<std::convert::Infallible>,
+    _admission: tokio::sync::oneshot::Sender<std::convert::Infallible>,
+}
+
 impl Default for AgentRunSlots {
     fn default() -> Self {
         Self::new(
