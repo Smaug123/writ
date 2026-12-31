@@ -1267,11 +1267,15 @@ impl AgentVmDaemon {
                 Arc::new(staging_store),
                 self.config.vm_http.git_push_body_limits(),
             );
+            // Only the guest needs the token itself, so don't give it to the
+            // server.
+            let token = VmHttpBearerToken::generate();
             let prepared = prepare_vm_http_session_with_agent_runs(
                 Arc::clone(&state),
                 &self.config.vm_http,
                 session_id,
                 network.ipv4(),
+                token.hash(),
                 agent_runs,
                 Some(git_push),
             )
@@ -1279,11 +1283,7 @@ impl AgentVmDaemon {
             let broker_port = prepared.broker_port();
             let broker_url = format!("http://{}:{}/", network.ipv4_gateway(), broker_port.get());
             let broker_ports = BrokerPorts::new([broker_port])?;
-            let guest_env = self.build_agent_guest_env(
-                ipv6_mode,
-                &broker_url,
-                prepared.bearer_token().as_str(),
-            )?;
+            let guest_env = self.build_agent_guest_env(ipv6_mode, &broker_url, token.as_str())?;
             let guest_command = wrap_guest_command(ipv6_mode, workspace.as_ref(), guest_command)?;
             let plan = self.build_agent_plan(
                 session_id,
