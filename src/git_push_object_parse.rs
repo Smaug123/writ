@@ -380,16 +380,17 @@ fn tree_entry_cmp(a: &str, a_is_dir: bool, b: &str, b_is_dir: bool) -> std::cmp:
 /// own rules: empty, `.`, `..`, `.git` (case-insensitive), or
 /// containing `/`.
 ///
-/// The staging repo is untrusted, and `git bundle unbundle` together
-/// with `git cat-file --batch` happily ferry malformed tree entries
-/// through (`git fsck` rejects them, but we do not run it). Any
-/// entry name the walker later passes to GitHub's create-tree API
-/// is treated by GitHub as a literal path component. An entry like
-/// `a/b` would silently re-interpret as a nested subtree, laundering
-/// a different valid tree out of an invalid one; `"."` / `".."` /
-/// the empty string would similarly re-shape as directory navigation;
-/// `.git` (and case variants) is what `git fsck` flags as `hasDotgit`
-/// and would, on a checkout, collide with the working-tree metadata.
+/// The objects in the staging repo came from the guest. Git checks them when
+/// approve unpacks the bundle, and its checks cover more names than these. Check
+/// again here, because this is the last step before the upload.
+///
+/// GitHub's create-tree API treats any entry name that the walker sends
+/// as a literal path component. An entry like `a/b` would silently
+/// re-interpret as a nested subtree, laundering a different valid tree out
+/// of an invalid one; `"."` / `".."` / the empty string would similarly
+/// re-shape as directory navigation; `.git` (and case variants) is what
+/// `git fsck` flags as `hasDotgit` and would, on a checkout, collide with
+/// the working-tree metadata.
 /// Reject them at the parser boundary so the rest of the pipeline
 /// only ever sees well-formed path components.
 fn validate_tree_entry_name(name: &str) -> Result<(), ParseObjectError> {
@@ -418,8 +419,8 @@ fn validate_tree_entry_name(name: &str) -> Result<(), ParseObjectError> {
 
 /// True when `name` matches the protected-name family git's
 /// `is_ntfs_dotgit` / HFS check flags as an alias for `.git` on a
-/// case-folding or 8.3-short-name filesystem. We cover the two
-/// shapes `git fsck --strict` actually reports as `hasDotgit`:
+/// case-folding or 8.3-short-name filesystem. We cover two of the
+/// shapes that `git fsck --strict` reports as `hasDotgit`:
 ///
 ///   1. case-insensitive `.git` followed by zero or more ASCII `.`
 ///      / SP characters (trailing dots and spaces are invisible to
