@@ -153,6 +153,13 @@ impl EffectClaims {
             .insert((label, token))
     }
 
+    fn is_held(&self, label: &'static str, token: String) -> bool {
+        self.held
+            .lock()
+            .expect("effect claim lock should not be poisoned")
+            .contains(&(label, token))
+    }
+
     fn release(&self, label: &'static str, token: &str) {
         self.held
             .lock()
@@ -345,6 +352,13 @@ impl AuditLog {
             tx.commit()?;
             Ok(())
         })
+    }
+
+    /// Whether somebody is recording an outcome for `key` right now, after calling
+    /// [`Self::resume_effect`]. If this returns `false`, any outcome that was being
+    /// recorded has been committed.
+    pub fn is_recording_outcome<T: OutcomeOnlyEffect>(&self, key: &T::Key) -> bool {
+        self.effect_claims.is_held(T::LABEL, T::claim_token(key))
     }
 
     /// Obtain a guard to finish a request that the broker has already recorded. For
