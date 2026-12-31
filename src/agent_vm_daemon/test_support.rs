@@ -638,9 +638,30 @@ fn daemon_config_inner_with_profile(
 }
 
 pub(super) fn occupy_subnet(store: &AgentVmSessionStateStore, index: u16) {
+    occupy_subnet_in(store, agent_vm_pool(), index);
+}
+
+/// Try once more to stop every session that couldn't be stopped before.
+pub(super) async fn retry_failed_stops_once(
+    daemon: &Arc<AgentVmDaemon>,
+    state: &Arc<BrokerState<InMemorySecretStore>>,
+) {
+    let mut attempts = HashMap::new();
+    daemon.start_stop_attempts(state, &mut attempts);
+    for (_, attempt) in attempts {
+        attempt.await.unwrap();
+    }
+}
+
+/// Save a session whose subnet is number `index` in `pool`.
+pub(super) fn occupy_subnet_in(
+    store: &AgentVmSessionStateStore,
+    pool: AgentNetworkPool,
+    index: u16,
+) {
     let plan = AgentVmSessionPlan::new(
         SessionId::from_uuid(uuid::Uuid::from_u128(0x1000 + u128::from(index))),
-        agent_vm_pool(),
+        pool,
         index,
         BrokerPorts::new([BrokerPort::new(51375).unwrap()]).unwrap(),
         BrokerPortRange::new(1024, 65535).unwrap(),

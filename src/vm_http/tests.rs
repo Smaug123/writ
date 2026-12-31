@@ -380,6 +380,40 @@ async fn bind_vm_http_listener_binds_the_requested_port() {
     assert_eq!(bound.local_addr().unwrap().port(), port);
 }
 
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    /// A new session never gets a port that an old one's firewall rules still allow.
+    #[test]
+    fn a_reserved_port_is_never_used(
+        min in 20_000u16..60_000,
+        reserved in prop::collection::vec(any::<bool>(), 1..8),
+    ) {
+        let max = min + reserved.len() as u16 - 1;
+        let range = BrokerPortRange::new(min, max).unwrap();
+        let reserved_ports: std::collections::BTreeSet<BrokerPort> = (min..=max)
+            .zip(&reserved)
+            .filter(|(_, reserved)| **reserved)
+            .map(|(port, _)| BrokerPort::new(port).unwrap())
+            .collect();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_io().build().unwrap();
+        let bound = runtime.block_on(bind_unreserved_vm_http_listener(
+            Ipv4Addr::LOCALHOST,
+            range,
+            &reserved_ports,
+        ));
+        match bound {
+            Ok(listener) => {
+                prop_assert!(range.contains(listener.broker_port()));
+                prop_assert!(!reserved_ports.contains(&listener.broker_port()));
+            }
+            // Other programs might be using the ports that aren't reserved.
+            Err(VmHttpBindError::NoAllowedPort { .. }) => {}
+            Err(other) => panic!("{other}"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn prepare_on_listener_uses_the_provided_bearer_and_bound_port() {
     let github = MockServer::start().await;
@@ -1096,6 +1130,7 @@ async fn prepare_vm_http_session_returns_in_range_broker_port_and_redacted_token
         &config,
         session_id,
         source_ipv4,
+        &std::collections::BTreeSet::new(),
         None,
         None,
     )
@@ -1134,6 +1169,7 @@ async fn running_runtime_serves_session_and_shuts_down() {
         &config,
         session_id,
         source_ipv4,
+        &std::collections::BTreeSet::new(),
         None,
         None,
     )
