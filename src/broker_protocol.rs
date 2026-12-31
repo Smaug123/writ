@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 /// to the guest. For example, a change to
 /// [`crate::vm_git::VM_HTTP_CONTRACT_VERSION`] affects what the broker
 /// reports to the agent.
-pub const BROKER_PROTOCOL_VERSION: u32 = 7;
+pub const BROKER_PROTOCOL_VERSION: u32 = 8;
 
 /// Version assigned to a ready file containing only a port. No current broker
 /// uses version zero, so the host can diagnose a stale image.
