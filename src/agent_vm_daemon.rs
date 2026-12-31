@@ -172,9 +172,18 @@ pub struct AgentVmLifecycleRuntimeConfig {
 /// session releases the slot.
 struct RunningAgentVm {
     session: RunningVmHttpSession,
-    /// Only new agent runs consume slots. A reattached session can therefore
-    /// put the daemon over its limit until sessions end.
-    _slot: Option<crate::server::AgentRunSlot>,
+    /// `None` if this isn't an agent run.
+    _slot: Option<Arc<crate::server::AgentRunSlot>>,
+}
+
+type FailedStops = HashMap<SessionId, Option<RunPlace>>;
+
+/// How a session that couldn't be stopped counts towards the limits on runs.
+enum RunPlace {
+    /// It still has the slot that it started with.
+    Original(#[allow(dead_code)] Arc<crate::server::AgentRunSlot>),
+    /// It is from before a restart, so it didn't have a slot.
+    Existing(#[allow(dead_code)] crate::server::ExistingAgentRun),
 }
 
 /// Manage agent VMs on this host. Each daemon needs exclusive use of its
@@ -203,8 +212,9 @@ pub struct AgentVmDaemon {
     // Start one monitor when the first request supplies an audit log handle.
     health_monitor: std::sync::Mutex<Option<NetworkHealthMonitorHandle>>,
     /// Sessions that should have been stopped but couldn't be. Their VMs might still be
-    /// running. [`Self::retry_failed_stops`] tries again.
-    failed_stops: Arc<std::sync::Mutex<BTreeSet<SessionId>>>,
+    /// running. [`Self::retry_failed_stops`] tries again. An agent run counts towards the
+    /// limits on runs until then.
+    failed_stops: Arc<std::sync::Mutex<FailedStops>>,
     // A dedicated broker VM has no entry in `running`. Keeping its log
     // forwarder here lets us report the session as attached and drain the log
     // when the session ends.
@@ -848,7 +858,7 @@ fn network_health_tick(
 /// host-side; the untrusted guest is never probed.
 async fn run_network_health_monitor<F>(
     state_store: AgentVmSessionStateStore,
-    failed_stops: Arc<std::sync::Mutex<BTreeSet<SessionId>>>,
+    failed_stops: Arc<std::sync::Mutex<FailedStops>>,
     published: Arc<std::sync::Mutex<HashMap<SessionId, NetworkHealth>>>,
     audit: Arc<AuditLog>,
     interval: Duration,
@@ -878,7 +888,8 @@ async fn run_network_health_monitor<F>(
         };
         // Nothing serves a session that we are trying to stop, so its network doesn't
         // matter.
-        let being_stopped = failed_stops.lock().unwrap().clone();
+        let being_stopped: BTreeSet<SessionId> =
+            failed_stops.lock().unwrap().keys().copied().collect();
         let sessions: Vec<(SessionId, Ipv4Addr)> = states
             .iter()
             .filter(|state| state.status() == AgentVmSessionStateStatus::Running)
