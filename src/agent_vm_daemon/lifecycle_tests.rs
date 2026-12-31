@@ -1342,6 +1342,146 @@ async fn a_vm_that_could_not_be_stopped_at_startup_is_stopped_later() {
     assert!(daemon.failed_stops.lock().unwrap().is_empty());
 }
 
+/// What the audit log says about a session that couldn't be stopped.
+#[derive(Clone, Copy, Debug)]
+enum AuditedAs {
+    AgentRun,
+    SomethingElse,
+    /// The operator may have configured a different audit log since.
+    Unknown,
+}
+
+/// Save one session, and make a daemon that couldn't stop it at startup.
+async fn daemon_with_a_vm_that_will_not_stop(
+    dir: &Path,
+    audited_as: AuditedAs,
+) -> (
+    Arc<AgentVmDaemon>,
+    Arc<BrokerState<InMemorySecretStore>>,
+    SessionId,
+) {
+    let present_file = dir.join("present-vms");
+    let fake_tool = write_fake_vm_present_tool(dir, &dir.join("args.log"), &present_file);
+    let (config, state_store) = daemon_config(dir, &fake_tool);
+    occupy_subnet(&state_store, 252);
+    let session_id = state_store.load_all().unwrap().pop().unwrap().session_id();
+    fs::write(&present_file, format!("writ-agent-vm-{session_id}\n")).unwrap();
+    let state = make_state_with_one_run_admitted();
+    if !matches!(audited_as, AuditedAs::Unknown) {
+        open_session(&state, session_id);
+    }
+    if matches!(audited_as, AuditedAs::AgentRun) {
+        record_run(&state, session_id);
+    }
+
+    let daemon = Arc::new(AgentVmDaemon::new(config));
+    let report = daemon
+        .reconcile_persisted_sessions(&state.audit)
+        .await
+        .unwrap();
+    assert_eq!(report.detached().len(), 1);
+    daemon.count_detached_runs(&state).await;
+    (daemon, state, session_id)
+}
+
+fn open_session(state: &BrokerState<InMemorySecretStore>, session_id: SessionId) {
+    state
+        .audit
+        .open_session(&SessionRecord {
+            session_id,
+            label: None,
+            agent_kind: Some(AgentKind::Claude),
+            agent_model: None,
+            opened_at: UnixMillis::from_millis(1_700_000_000),
+            closed_at: None,
+        })
+        .unwrap();
+}
+
+fn record_run(state: &BrokerState<InMemorySecretStore>, session_id: SessionId) {
+    state
+        .audit
+        .record_agent_run(&AgentRunAuditRecord {
+            run_id: AgentRunId::new(),
+            session_id,
+            requested_at: UnixMillis::from_millis(1_700_000_050),
+            agent_kind: AgentKind::Claude,
+            prompt: AgentPrompt::new("test").summary(),
+            correlation_id: None,
+            purpose: None,
+        })
+        .unwrap();
+}
+
+async fn wait_until_free(state: &BrokerState<InMemorySecretStore>) {
+    while state.agent_run_slots.available() < 1 || state.agent_run_slots.admission_available() < 2 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// A VM that couldn't be stopped may still be running its agent, so it counts towards the
+/// limits until it has gone.
+#[tokio::test]
+async fn a_run_that_could_not_be_stopped_keeps_its_place() {
+    for (audited_as, counts) in [
+        (AuditedAs::AgentRun, true),
+        (AuditedAs::SomethingElse, false),
+        (AuditedAs::Unknown, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (daemon, state, _) = daemon_with_a_vm_that_will_not_stop(dir.path(), audited_as).await;
+        let slots = &state.agent_run_slots;
+        // Trying again doesn't count it twice.
+        for _ in 0..2 {
+            let expected = if counts { (0, 1) } else { (1, 2) };
+            let free = (slots.available(), slots.admission_available());
+            assert_eq!(free, expected, "{audited_as:?}");
+            retry_failed_stops_once(&daemon, &state).await;
+        }
+
+        fs::write(dir.path().join("present-vms"), "").unwrap();
+        retry_failed_stops_once(&daemon, &state).await;
+        wait_until_free(&state).await;
+    }
+}
+
+/// If the daemon couldn't tell what a session was, it can still find out later.
+#[tokio::test]
+async fn a_session_that_turns_out_not_to_be_a_run_stops_counting() {
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, state, session_id) =
+        daemon_with_a_vm_that_will_not_stop(dir.path(), AuditedAs::Unknown).await;
+    assert_eq!(state.agent_run_slots.available(), 0);
+
+    open_session(&state, session_id);
+    retry_failed_stops_once(&daemon, &state).await;
+    wait_until_free(&state).await;
+}
+
+/// If a run's VM can't be started or cleaned up, the run keeps the slot that it had. If it
+/// had to ask for another, a waiting run could get in first.
+#[tokio::test]
+async fn a_run_that_fails_to_start_and_stop_keeps_its_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, state, session_id) =
+        daemon_with_a_vm_that_will_not_stop(dir.path(), AuditedAs::SomethingElse).await;
+    let place = state.agent_run_slots.enqueue().unwrap();
+    let slot = Arc::new(place.wait_for_slot().await);
+    let waiting = tokio::spawn(state.agent_run_slots.enqueue().unwrap().wait_for_slot());
+
+    daemon
+        .note_failed_stop(&state, session_id, Some(slot))
+        .await;
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!waiting.is_finished());
+
+    fs::write(dir.path().join("present-vms"), "").unwrap();
+    retry_failed_stops_once(&daemon, &state).await;
+    waiting.await.unwrap();
+}
+
 /// The same goes for a stop that fails while the daemon is running.
 #[tokio::test]
 async fn a_failed_stop_is_retried() {
@@ -1355,13 +1495,19 @@ async fn a_failed_stop_is_retried() {
     let state = make_state();
 
     daemon.stop_session(&state, session_id).await.unwrap_err();
-    assert!(daemon.failed_stops.lock().unwrap().contains(&session_id));
+    assert!(
+        daemon
+            .failed_stops
+            .lock()
+            .unwrap()
+            .contains_key(&session_id)
+    );
 
     // An unknown session has nothing to clean up, even if we weren't sure of that before.
     let unknown = SessionId::new();
-    daemon.failed_stops.lock().unwrap().insert(unknown);
+    daemon.failed_stops.lock().unwrap().insert(unknown, None);
     daemon.stop_session(&state, unknown).await.unwrap_err();
-    assert!(!daemon.failed_stops.lock().unwrap().contains(&unknown));
+    assert!(!daemon.failed_stops.lock().unwrap().contains_key(&unknown));
 }
 
 /// One VM that `container` can't remove must not keep the daemon from starting, or from
@@ -1421,7 +1567,13 @@ async fn attempts_to_stop_vms_do_not_wait_for_each_other() {
         .map(|state| state.session_id())
         .collect();
     let daemon = Arc::new(AgentVmDaemon::new(config));
-    daemon.failed_stops.lock().unwrap().extend(&ids);
+    for session_id in &ids {
+        daemon
+            .failed_stops
+            .lock()
+            .unwrap()
+            .insert(*session_id, None);
+    }
     let state = make_state();
     // Hold the first session's lock, so that an attempt to stop it can't get anywhere.
     let lock = daemon.session_lock_handle(ids[0]).await;

@@ -62,7 +62,7 @@ pub use run_agent::{
     AgentRunQueueFull, AgentRunSlots, AgentRunSlotsError, DEFAULT_MAX_CONCURRENT_AGENT_RUNS,
     DEFAULT_MAX_PENDING_AGENT_RUNS,
 };
-pub(crate) use run_agent::{AgentRunQueuePlace, AgentRunSlot};
+pub(crate) use run_agent::{AgentRunQueuePlace, AgentRunSlot, ExistingAgentRun};
 
 /// The command the daemon runs on the host for [`ClientMessage::RunAgent`]. The
 /// operator configures one command at startup. Clients supply the prompt, which the
