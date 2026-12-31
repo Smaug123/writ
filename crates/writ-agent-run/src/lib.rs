@@ -46,6 +46,8 @@ pub const MAX_AGENT_PROMPT_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_AGENT_RUN_STREAM_CAPTURE_BYTES: u64 = 1024 * 1024;
 /// Final path component for uploading a run’s outcome.
 pub const VM_AGENT_RUN_OUTCOME_PATH_SUFFIX: &str = "outcome";
+/// Final path component for saying that a run won’t have an outcome.
+pub const VM_AGENT_RUN_ABANDON_PATH_SUFFIX: &str = "abandon";
 
 /// A [`CorrelationId`] must contain at least one byte. Omit the ID if there is
 /// none.
@@ -343,6 +345,12 @@ pub fn vm_agent_run_config_path(run_id: AgentRunId) -> String {
 /// The broker path for submitting this run’s outcome with `POST`.
 pub fn vm_agent_run_outcome_path(run_id: AgentRunId) -> String {
     format!("{VM_AGENT_RUN_PATH_PREFIX}/{run_id}/{VM_AGENT_RUN_OUTCOME_PATH_SUFFIX}")
+}
+
+/// The broker path for saying that this run won’t have an outcome. Send the reason with
+/// `POST`.
+pub fn vm_agent_run_abandon_path(run_id: AgentRunId) -> String {
+    format!("{VM_AGENT_RUN_PATH_PREFIX}/{run_id}/{VM_AGENT_RUN_ABANDON_PATH_SUFFIX}")
 }
 
 /// Compute the SHA-256 digest of a byte slice as lowercase hexadecimal.

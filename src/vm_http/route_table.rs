@@ -13,7 +13,9 @@ use crate::agent_run::AgentRunId;
 use crate::secret::SecretStore;
 use writ_core::byte_size::ByteSize;
 
-use super::agent_runs::{parse_agent_run_config_target, parse_agent_run_outcome_target};
+use super::agent_runs::{
+    parse_agent_run_abandon_target, parse_agent_run_config_target, parse_agent_run_outcome_target,
+};
 use super::flake_provision::is_flake_provision_target;
 use super::git_clone::is_git_clone_target;
 use super::git_push::is_git_push_target;
@@ -118,6 +120,9 @@ route_enum! {
         /// from memory. The run already has an audit entry that the guest
         /// finishes by uploading its outcome.
         AgentRunConfig(AgentRunId),
+        /// `POST /v1/agent-runs/{id}/abandon` closes the guest's own session, which
+        /// the audit log records. It does nothing if the run already has an outcome.
+        AgentRunAbandon(AgentRunId),
         /// No route matched: answered `404`/`405` without touching any service.
         Unmatched,
     }
@@ -203,6 +208,9 @@ impl VmHttpRoute {
         if let Some(run_id) = parse_agent_run_outcome_target(target) {
             return Self::Brokered(BrokeredRoute::AgentRunOutcome(run_id));
         }
+        if let Some(run_id) = parse_agent_run_abandon_target(target) {
+            return Self::Plain(PlainRoute::AgentRunAbandon(run_id));
+        }
         if target == SESSION_PATH {
             return Self::Plain(PlainRoute::Session);
         }
@@ -219,7 +227,9 @@ impl VmHttpRoute {
                 | BrokeredRoute::AgentRunOutcome(_),
             )
             | Self::HostMinted(HostMintedRoute::GitClone)
-            | Self::Plain(PlainRoute::AgentRunConfig(_)) => ContractCheck::Required,
+            | Self::Plain(PlainRoute::AgentRunConfig(_) | PlainRoute::AgentRunAbandon(_)) => {
+                ContractCheck::Required
+            }
             Self::Brokered(BrokeredRoute::ClaudeProxy) => ContractCheck::Exempt(ThirdPartyClient),
             Self::Brokered(BrokeredRoute::OpenAiProxy) => ContractCheck::Exempt(ThirdPartyClient),
             Self::Brokered(BrokeredRoute::NixCache) => ContractCheck::Exempt(ThirdPartyClient),
@@ -271,6 +281,9 @@ impl VmHttpRoute {
             .then_some(MAX_VM_HTTP_AGENT_RUN_OUTCOME_BODY_BYTES),
             Self::HostMinted(HostMintedRoute::GitClone) => (request.method == "POST"
                 && services.git_clone.is_some())
+            .then_some(MAX_VM_HTTP_BODY_BYTES),
+            Self::Plain(PlainRoute::AgentRunAbandon(_)) => (request.method == "POST"
+                && services.agent_runs.is_some())
             .then_some(MAX_VM_HTTP_BODY_BYTES),
             // Neither reads a body.
             Self::Plain(PlainRoute::Session | PlainRoute::AgentRunConfig(_)) => None,
@@ -420,6 +433,11 @@ pub(crate) mod tests {
             "POST",
             "/v1/agent-runs/00000000-0000-0000-0000-000000000001/outcome",
             "AgentRunOutcome",
+        ),
+        (
+            "POST",
+            "/v1/agent-runs/00000000-0000-0000-0000-000000000001/abandon",
+            "AgentRunAbandon",
         ),
     ];
 

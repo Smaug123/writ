@@ -3,6 +3,7 @@
 //! log, which lets `RunAgent` read it without contacting the guest.
 
 use crate::agent_run::AgentRunId;
+use crate::audit::AgentRunAuditTable;
 use crate::core::SessionId;
 
 /// Why the daemon stopped waiting for a result.
@@ -14,12 +15,16 @@ pub enum WaitForAgentRunOutcomeError {
         run_id: AgentRunId,
         timeout: std::time::Duration,
     },
+    /// Somebody closed the run's session, or the guest gave up on the run. The daemon's
+    /// log has the guest's reason.
+    #[error("agent run {run_id} ended without a result; see writd's log")]
+    NoResult { run_id: AgentRunId },
     #[error("audit lookup failed: {0}")]
     Audit(#[from] crate::audit::AuditError),
 }
 
-/// Poll the audit log for `run_id` until a result appears, a lookup fails or
-/// `timeout` elapses. A timeout leaves the VM running.
+/// Poll the audit log for `run_id` until a result appears, its session closes, a lookup
+/// fails or `timeout` elapses. A timeout leaves the VM running.
 ///
 /// A zero timeout checks once. A zero `poll_interval` polls continuously.
 /// Otherwise each pause lasts at most `poll_interval` or the time left before
@@ -32,8 +37,21 @@ pub async fn wait_for_agent_run_outcome(
 ) -> Result<crate::audit::AgentRunOutcomeAuditRecord, WaitForAgentRunOutcomeError> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
+        // Check these before looking for a result, so that we can't miss one that is
+        // recorded in between. The broker may still be saving a result when somebody
+        // stops the VM.
+        let is_closed = match audit.get_agent_run(run_id)? {
+            Some(run) => audit
+                .get_session(run.session_id)?
+                .is_some_and(|session| session.closed_at.is_some()),
+            None => false,
+        };
+        let is_being_saved = audit.is_recording_outcome::<AgentRunAuditTable>(&run_id);
         if let Some(record) = audit.get_agent_run_outcome(run_id)? {
             return Ok(record);
+        }
+        if is_closed && !is_being_saved {
+            return Err(WaitForAgentRunOutcomeError::NoResult { run_id });
         }
         let now = tokio::time::Instant::now();
         if now >= deadline {

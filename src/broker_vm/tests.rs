@@ -216,6 +216,13 @@ const GUEST_CONTRACT_HISTORY: &[GuestContractRow] = &[
         route_digest: "b82730d9647e75dd51d317f8185bf00c6df1d254b65af4a500eeceb9b94dad04",
         broker_protocol_version: 7,
     },
+    GuestContractRow {
+        // v6: `writ-vm` keeps trying to report the result of a run, and says if
+        // there won't be one (`/v1/agent-runs/{id}/abandon`). An older `writ-vm`
+        // tries once, so a run could be lost if the broker was away at that moment.
+        route_digest: "96fef4762c7211218c5e86bee126eb7f52f262d54ff247cb3614cfae9bfdf79d",
+        broker_protocol_version: 8,
+    },
 ];
 
 struct GuestContractRow {
@@ -305,6 +312,7 @@ const ROUTE_DIGEST_CORPUS: &[&str] = &[
     "/v1/nix/flake/provision",
     "/v1/agent-runs/00000000-0000-0000-0000-000000000001/config",
     "/v1/agent-runs/00000000-0000-0000-0000-000000000001/outcome",
+    "/v1/agent-runs/00000000-0000-0000-0000-000000000001/abandon",
     "/v1/not-a-route",
 ];
 
@@ -359,7 +367,7 @@ fn broker_contract_fingerprint_is_pinned() {
     assert_eq!(
         fingerprint,
         "broker-cli-flags: --config --session-spec --bearer-token-file\n\
-         ready-doc: {\"protocol_version\":7,\"broker_port\":18080,\"writd_build\":\"pinned\"}",
+         ready-doc: {\"protocol_version\":8,\"broker_port\":18080,\"writd_build\":\"pinned\"}",
         "the host↔broker contract changed. Update this snapshot AND bump \
          BROKER_PROTOCOL_VERSION (and rebuild the broker image)."
     );
