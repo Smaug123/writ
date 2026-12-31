@@ -41,6 +41,9 @@ fn guest_nix_setup_script_writes_configured_trusted_public_keys() {
     assert!(status.success());
     let nix_conf = fs::read_to_string(nix_conf_dir.join("nix.conf")).unwrap();
     assert!(nix_conf.contains(&format!("trusted-public-keys = {trusted_public_keys}\n")));
+    // Otherwise some downloads never work after the broker restarts. See
+    // `nix_can_download_a_package_that_it_looked_up_before_the_broker_restarted`.
+    assert!(nix_conf.contains("narinfo-cache-positive-ttl = 60\n"));
     let netrc = fs::read_to_string(netrc).unwrap();
     assert_eq!(
         netrc,

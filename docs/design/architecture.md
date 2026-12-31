@@ -1646,6 +1646,11 @@ now named apart (they were both `nix_cache` until backlog Slice 2):
 
   Data-model-plus-crypto vs. the network service that uses it.
 
+The service only serves a package (a NAR) after it has served that package's narinfo
+to the same session, and it remembers this in memory. Nix also remembers narinfos,
+normally for 30 days. The guest's `nix.conf` cuts that to a minute, so that downloads
+work again soon after the broker restarts.
+
 **Primitives.** Proxy: `ProxyRequestFields`, `ProxyFetch`, `UpstreamAuth`
 (`proxy_common.rs`). Flake: `FlakeLock`/`FlakeProvisionPlan`
 (`flake_lock.rs:49,95`), `MaterializedFlake` (`flake_materialize.rs:46`),

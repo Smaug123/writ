@@ -57,6 +57,9 @@ log "running ignored VM HTTP Nix cache route proof"
   "${CARGO_CMD[@]}" test --lib \
     vm_http::tests::nix_cli_can_authenticate_to_vm_http_nix_cache_route_with_netrc \
     -- --ignored --nocapture
+  "${CARGO_CMD[@]}" test --lib \
+    vm_http::nix_cache::local_cache_tests::nix_can_download_a_package_that_it_looked_up_before_the_broker_restarted \
+    -- --ignored --nocapture
 )
 
 log "VM HTTP Nix cache route proof succeeded"
