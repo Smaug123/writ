@@ -492,11 +492,10 @@ fn materialize_agent_run_stream(
     .to_summary())
 }
 
-/// [`write_new_0600`](writ_core::private_fs::write_new_0600), except that a
-/// file already holding exactly `body` is fine: a retried upload of the same
-/// stream is idempotent rather than an error.
+/// Save `body` at `path`, which must be empty or already hold exactly `body`. If
+/// writd dies partway through, the guest can send the same output again.
 fn write_private_file(path: &Path, body: &[u8]) -> std::io::Result<()> {
-    match writ_core::private_fs::write_new_0600(path, body) {
+    match writ_core::private_fs::create_whole_0600(path, body) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
             if std::fs::read(path)? == body {

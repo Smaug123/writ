@@ -700,6 +700,9 @@ write here: per-run `<root>/<run-id>/stdout.log` and `stderr.log`, pointed at
 by `agent_run_outcome` rows. The host arm reaches it through
 `RunAgentSpawnConfig.log_root`, which is non-optional — a spawn config with
 nowhere to put streams describes a run that could start but never be audited.
+The VM arm writes each file under a temporary name first
+(`private_fs::create_whole_0600`), so if `writd` crashes while saving a guest's
+output, the guest can send it again.
 
 **Default paths.** Every location writ derives from the environment is a
 `DefaultPath` entry in `config::default_paths` — the config file, the audit DB
@@ -1499,6 +1502,10 @@ the request and injects host-held credentials before touching the outside
 world. Nix provisioning lets a no-egress guest still realise a locked flake:
 the broker fetches and content-addresses the flake's inputs host-side, then
 serves them through a substituter the guest trusts, keeping evaluation offline.
+
+Every request needs the session's token and has to come from the session's subnet.
+The server only keeps a SHA-256 hash of the token (`VmHttpTokenHash`). The daemon
+generates the token, gives it to the guest and then forgets it.
 
 **Lives in.** `vm_http/` (`mod.rs` [1677 lines, tests in `vm_http/tests.rs`],
 `claude_proxy.rs`,
