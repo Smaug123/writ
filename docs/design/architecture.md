@@ -228,8 +228,9 @@ provided the recipe fills every slot below the count, which is what
 denial set deliberately does *not* impose this: its callers are nix (operating on
 caches writ does not own) and the guest's git inside the VM (whose filesystem
 dies with the VM). Nor can the env channel reach a `receive-pack` — `git push`
-strips `GIT_CONFIG_COUNT` for a local-transport child — but nothing in writd
-pushes into a repository it owns. Suppression does not remove writ's ability to
+strips `GIT_CONFIG_COUNT` for a local-transport child. Approve pushes into its
+staging repository, so it turns off `receive.autogc` in that repository's own
+config. Suppression does not remove writ's ability to
 compact: the `*.auto` knobs gate only the uninvited run, and an explicit
 `git gc` still packs. Writ now schedules that itself — see
 `NotesRepo::compact_if_needed` below.
@@ -1767,8 +1768,15 @@ lists every branch on GitHub and fetches them all. It never relies on the guest 
 where a new branch started. The push is refused if:
 
 - it has no commits in common with GitHub;
-- the bundle doesn't contain the commit and branch named in the receipt; or
+- the bundle doesn't contain the commit and branch named in the receipt;
+- Git's own checks find something wrong with the new objects, such as a disguised `.git`
+  or a malicious `.gitmodules`; or
 - the new branch's name clashes with an existing one, such as `a` and `a/b`.
+
+To run those checks, the broker unpacks the bundle into a separate quarantine repository.
+It then pushes from there to the staging repository, which has `receive.fsckObjects` turned
+on. Git leaves out every commit that is already on GitHub, so a mistake in one of those
+doesn't matter.
 
 Many files and directories in a new commit are the same as before. `rev-list --objects`
 lists the ones that might be new, and only those are uploaded. The others have the same

@@ -48,6 +48,20 @@ const STAGING_REPO_MAX_OBJECT_BYTES: u64 = 256 << 20;
 /// only in case would overwrite each other on a Mac.
 const REPLAY_BASE_REF_PREFIX: &str = "refs/writ/base/";
 
+/// The staging repository uses this ref for the tip of the staged bundle, once Git
+/// has checked it.
+const CHECKED_TIP_REF: &str = "refs/writ/checked";
+
+/// How the staging repository handles objects that are pushed to it.
+const STAGING_RECEIVE_CONFIG: [(&str, &str); 2] = [
+    // Check objects before accepting them. This refuses files that could attack
+    // people who check them out, such as disguised forms of `.git` or a malicious
+    // `.gitmodules`.
+    ("receive.fsckObjects", "true"),
+    // Don't start a clean-up process that carries on after the push.
+    ("receive.autogc", "false"),
+];
+
 /// The branch tip confirmed by GitHub after approval, including a push that
 /// needed no update.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -140,8 +154,13 @@ pub enum PrepareStagingError {
     GitInit(#[source] CleanGitError),
     #[error("`git fetch` of prerequisite commit into staging dir failed: {0}")]
     GitFetch(#[source] CleanGitError),
+    #[error("could not create a repository to unpack the staged bundle in: {0}")]
+    CreateQuarantine(#[source] std::io::Error),
     #[error("`git bundle unbundle` of staged push bundle failed: {0}")]
     GitUnbundle(#[source] CleanGitError),
+    /// Git found a problem with the objects in the bundle, or couldn't check them.
+    #[error("Git did not accept the contents of the staged bundle: {0}")]
+    GitCheck(#[source] CleanGitError),
     /// The bundle doesn't contain the commit and branch named in its receipt.
     /// `advertised` is what Git found in the bundle for that branch. It is
     /// empty if the bundle doesn't have the branch.
@@ -692,7 +711,38 @@ async fn run_prepare_steps(
     }
     crate::crash_point::point("prepare::prereq_fetched").await;
 
-    let unbundle = build_unbundle_invocation(runtime, staging_dir, &bundle_path, bundle.branch);
+    unpack_bundle(runtime, staging_dir, &bundle_path, bundle).await
+}
+
+/// Copy the objects in the bundle to the staging repository, after Git has checked
+/// them.
+///
+/// Unpack the bundle into a repository of its own first, so that nothing from the
+/// guest is in the staging repository until then. A bundle for an existing branch
+/// builds on commits that aren't in it, so let this repository read them from the
+/// staging one.
+async fn unpack_bundle(
+    runtime: &PromoteRuntimeConfig,
+    staging_dir: &std::path::Path,
+    bundle_path: &std::path::Path,
+    bundle: &StagedBundle<'_>,
+) -> Result<(), PrepareStagingError> {
+    let quarantine = staging_dir.join("quarantine.git");
+    create_exclusive_private_dir(&quarantine)
+        .await
+        .map_err(PrepareStagingError::CreateQuarantine)?;
+    let init = build_init_bare_invocation(runtime, &quarantine);
+    clean_git::run_clean_git(&init, runtime.step_timeout(), None)
+        .await
+        .map_err(PrepareStagingError::GitInit)?;
+    write_private_file(
+        &quarantine.join("objects/info/alternates"),
+        b"../../objects\n",
+    )
+    .await
+    .map_err(PrepareStagingError::CreateQuarantine)?;
+
+    let unbundle = build_unbundle_invocation(runtime, &quarantine, bundle_path, bundle.branch);
     let advertised = clean_git::run_clean_git_capture_stdout(
         &unbundle,
         runtime.step_timeout(),
@@ -712,6 +762,20 @@ async fn run_prepare_steps(
             advertised: String::from_utf8_lossy(&advertised).into_owned(),
         });
     }
+
+    // Git doesn't pass on our environment when it pushes to a local repository, so
+    // these have to be in the repository's own config.
+    for (key, value) in STAGING_RECEIVE_CONFIG {
+        let config = build_config_invocation(runtime, staging_dir, key, value);
+        clean_git::run_clean_git(&config, runtime.step_timeout(), None)
+            .await
+            .map_err(PrepareStagingError::GitInit)?;
+    }
+    let push = build_push_quarantined_invocation(runtime, &quarantine, staging_dir, bundle.tip);
+    clean_git::run_clean_git(&push, runtime.step_timeout(), None)
+        .await
+        .map_err(PrepareStagingError::GitCheck)?;
+    crate::crash_point::point("prepare::bundle_checked").await;
 
     Ok(())
 }
@@ -1120,6 +1184,58 @@ pub(crate) fn build_unbundle_invocation(
             OsString::from("unbundle"),
             bundle_path.as_os_str().to_os_string(),
             OsString::from(branch.as_heads_ref()),
+        ],
+        clean_git_config_env(),
+        Vec::new(),
+    )
+}
+
+/// Build the `git -C <repo> config <key> <value>` invocation.
+pub(crate) fn build_config_invocation(
+    runtime: &PromoteRuntimeConfig,
+    repo: &std::path::Path,
+    key: &str,
+    value: &str,
+) -> CleanGitInvocation {
+    CleanGitInvocation::new(
+        runtime.git_program().to_path_buf(),
+        [
+            OsString::from("-C"),
+            repo.as_os_str().to_os_string(),
+            OsString::from("config"),
+            OsString::from(key),
+            OsString::from(value),
+        ],
+        clean_git_config_env(),
+        Vec::new(),
+    )
+}
+
+/// Build the `git -C <quarantine> push <staging_dir> <tip>:refs/writ/checked`
+/// invocation. The staging repository checks the objects as it receives them,
+/// because of [`STAGING_RECEIVE_CONFIG`].
+///
+/// This leaves out every commit that the staging repository's refs can reach, so
+/// we don't check old commits that are already on GitHub. `git fetch` can't promise
+/// that, because it stops asking about refs once it finds one in common. Fetching
+/// straight from the bundle is no good either, because older versions of Git don't
+/// check bundles.
+pub(crate) fn build_push_quarantined_invocation(
+    runtime: &PromoteRuntimeConfig,
+    quarantine: &std::path::Path,
+    staging_dir: &std::path::Path,
+    tip: &GitObjectId,
+) -> CleanGitInvocation {
+    CleanGitInvocation::new(
+        runtime.git_program().to_path_buf(),
+        [
+            OsString::from("-C"),
+            quarantine.as_os_str().to_os_string(),
+            OsString::from("push"),
+            OsString::from("--quiet"),
+            OsString::from("--"),
+            staging_dir.as_os_str().to_os_string(),
+            OsString::from(format!("{tip}:{CHECKED_TIP_REF}")),
         ],
         clean_git_config_env(),
         Vec::new(),
