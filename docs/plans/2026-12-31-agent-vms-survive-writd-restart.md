@@ -44,7 +44,7 @@ After a restart, each saved session ends up in one of three states:
 
 These guarantees must hold:
 
-1. `writd` never serves a session whose audit session is closed.
+1. `writd` never resumes a session whose audit session is closed.
 2. `writd` never serves a VM until it has reinstalled that VM's firewall rules and
    read them back.
 3. Every VM has a session record until it has been removed.
@@ -180,8 +180,8 @@ It returns `Stop` unless all of these are true:
   recorded result
 - the broker runs on the host, and the IPv6 mode is `ipv4_only_no_guest_ipv6`, both
   in the record and in the current configuration
-- the subnet pool is the one configured now, and the port is in the configured
-  range
+- the subnet pool is the one configured now, and both the subnet's index and the port
+  are in their configured ranges
 
 If they are all true but the contract version has changed, it returns `Detach`.
 Resuming would leave an agent that can think but can't push. (`contract` is the version
@@ -194,6 +194,10 @@ The pool and port matter because the configuration may have changed. Until now n
 session has outlived the configuration it started with. In particular, `writd`
 avoids overlapping subnets by comparing their index within the pool, which only
 works if every session uses the same pool.
+
+Stop all VMs before changing the subnet pool in the firewall helper's own policy file.
+The helper refuses to touch rules for a subnet outside its pool, so it couldn't clean
+up after the old VMs. That is already true today.
 
 New requests from a resumed session follow the new configuration. For example, if you
 remove a repository from `writable_repos` and restart, an agent can no longer get
