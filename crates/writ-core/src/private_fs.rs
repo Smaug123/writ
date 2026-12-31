@@ -100,6 +100,11 @@ fn create_whole_with(
     // Delete an old partial file. Don't truncate it. If the last attempt died just
     // after `hard_link`, it is the same file as the one at `path`.
     remove_file_if_present(partial)?;
+    // `hard_link` checks this too. Checking first means that repeating a finished
+    // write doesn't need space for a second copy.
+    if fs::symlink_metadata(path).is_ok() {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
     let mut file = create_new_0600(partial)?;
     write(&mut file)?;
     file.sync_all()?;
@@ -278,10 +283,8 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let path = tmp.path().join("whole");
             create_whole_0600(&path, &first).unwrap();
-            prop_assert_eq!(
-                create_whole_0600(&path, &second).unwrap_err().kind(),
-                io::ErrorKind::AlreadyExists
-            );
+            let refused = create_whole_with(&path, |_| panic!("no need to write {second:?}"));
+            prop_assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
             prop_assert_eq!(fs::read(&path).unwrap(), first);
         }
     }
