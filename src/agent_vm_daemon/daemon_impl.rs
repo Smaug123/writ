@@ -164,7 +164,7 @@ impl AgentVmDaemon {
             .await;
 
             if start_result.is_err() {
-                self.end_failed_start(&state, session_id).await;
+                self.end_failed_start(&state, session_id, None).await;
             }
             start_result.map_err(|err| AgentVmDaemonError::StartFailed {
                 session_id,
@@ -285,6 +285,7 @@ impl AgentVmDaemon {
                 return Err(AgentVmDaemonError::AgentRunStoppedBeforeStart { session_id });
             }
         };
+        let run_slot = Arc::new(run_slot);
 
         let session_lock = self.session_lock_handle(session_id).await;
         let outcome = async {
@@ -335,14 +336,17 @@ impl AgentVmDaemon {
                     Some(workspace),
                     guest_command,
                     Some(agent_runs),
-                    Some(run_slot),
+                    Some(Arc::clone(&run_slot)),
                 )
                 .await
             }
             .await;
 
             if start_result.is_err() {
-                self.end_failed_start(&state, session_id).await;
+                // Pass on the slot. If we gave it up and asked for another, a new run could
+                // get in between.
+                let slot = Arc::clone(&run_slot);
+                self.end_failed_start(&state, session_id, Some(slot)).await;
             }
             start_result
                 .map(|started| AgentRunStarted {
@@ -447,7 +451,7 @@ impl AgentVmDaemon {
             Ok(()) => {
                 self.failed_stops.lock().unwrap().remove(&session_id);
             }
-            Err(_) => self.note_failed_stop(session_id).await,
+            Err(_) => self.note_failed_stop(state, session_id, None).await,
         }
 
         drop(_session_guard);
@@ -457,21 +461,28 @@ impl AgentVmDaemon {
     }
 
     /// Close the audit session of a VM that didn't start, then remember to try again if its
-    /// cleanup failed as well. Hold the session's lock.
+    /// cleanup failed as well. Hold the session's lock, and pass on its slot if it has one.
     pub(super) async fn end_failed_start<S: SecretStore + Send + Sync + 'static>(
         &self,
         state: &BrokerState<S>,
         session_id: SessionId,
+        slot: Option<Arc<crate::server::AgentRunSlot>>,
     ) {
         // Do this before waiting for anything. The VM may still be running, and if this task
         // gets cancelled, nothing else would close the session.
         close_audit_session_best_effort(state, session_id);
-        self.note_failed_stop(session_id).await;
+        self.note_failed_stop(state, session_id, slot).await;
     }
 
     /// Remember to try again if cleaning up a session left its record behind. Hold the
-    /// session's lock, so that nothing else can clean it up at the same time.
-    async fn note_failed_stop(&self, session_id: SessionId) {
+    /// session's lock, so that nothing else can clean it up at the same time. Pass on its slot
+    /// if it has one that [`Self::running`] doesn't know about.
+    pub(super) async fn note_failed_stop<S: SecretStore + Send + Sync + 'static>(
+        &self,
+        state: &BrokerState<S>,
+        session_id: SessionId,
+        slot: Option<Arc<crate::server::AgentRunSlot>>,
+    ) {
         // Leave broker VMs alone, because an operator can choose to keep one that failed to
         // start.
         if self.config.lifecycle.broker_placement != BrokerPlacement::Host {
@@ -482,17 +493,65 @@ impl AgentVmDaemon {
             self.agent_vm_session_is_managed(session_id).await,
             Ok(false)
         );
+        {
+            let mut failed_stops = self.failed_stops.lock().unwrap();
+            if !has_record {
+                failed_stops.remove(&session_id);
+                return;
+            }
+            let place = failed_stops.entry(session_id).or_default();
+            if let Some(slot) = slot {
+                *place = Some(RunPlace::Original(slot));
+            }
+        }
+        self.count_detached_run(state, session_id).await;
+    }
+
+    /// Count the agent runs among the sessions that [`Self::reconcile_persisted_sessions`]
+    /// couldn't clean up. Call this before accepting any new runs.
+    pub async fn count_detached_runs<S: SecretStore + Send + Sync + 'static>(
+        &self,
+        state: &BrokerState<S>,
+    ) {
+        let detached: Vec<SessionId> = self.failed_stops.lock().unwrap().keys().copied().collect();
+        for session_id in detached {
+            self.count_detached_run(state, session_id).await;
+        }
+    }
+
+    /// Make a session that couldn't be stopped count towards the limits on runs, unless it
+    /// isn't an agent run.
+    async fn count_detached_run<S: SecretStore + Send + Sync + 'static>(
+        &self,
+        state: &BrokerState<S>,
+        session_id: SessionId,
+    ) {
+        // A session that this daemon started still has its own slot.
+        if self.running.lock().await.contains_key(&session_id) {
+            return;
+        }
+        // Count it unless the audit log says that it's something else. The log might be
+        // unreadable, or the configuration might name a different one by now.
+        let is_something_else = matches!(state.audit.agent_run_for_session(session_id), Ok(None))
+            && matches!(state.audit.get_session(session_id), Ok(Some(_)));
         let mut failed_stops = self.failed_stops.lock().unwrap();
-        if has_record {
-            failed_stops.insert(session_id);
-        } else {
-            failed_stops.remove(&session_id);
+        let Some(place) = failed_stops.get_mut(&session_id) else {
+            return;
+        };
+        match place {
+            Some(RunPlace::Original(_)) => {}
+            Some(RunPlace::Existing(_)) if is_something_else => *place = None,
+            None if !is_something_else => {
+                let run = state.agent_run_slots.count_existing_run();
+                *place = Some(RunPlace::Existing(run));
+            }
+            Some(RunPlace::Existing(_)) | None => {}
         }
     }
 
     /// Whether [`Self::retry_failed_stops`] will try to stop this session.
     pub fn will_retry_stop(&self, session_id: SessionId) -> bool {
-        self.failed_stops.lock().unwrap().contains(&session_id)
+        self.failed_stops.lock().unwrap().contains_key(&session_id)
     }
 
     /// Keep trying to stop the sessions that couldn't be stopped before. Never returns.
@@ -516,7 +575,7 @@ impl AgentVmDaemon {
         attempts: &mut HashMap<SessionId, tokio::task::JoinHandle<()>>,
     ) {
         attempts.retain(|_, attempt| !attempt.is_finished());
-        for session_id in self.failed_stops.lock().unwrap().iter().copied() {
+        for session_id in self.failed_stops.lock().unwrap().keys().copied() {
             attempts.entry(session_id).or_insert_with(|| {
                 let daemon = Arc::clone(self);
                 let state = Arc::clone(state);
@@ -1130,7 +1189,7 @@ impl AgentVmDaemon {
             if stage == AgentVmReconcileStage::Cleanup
                 && state.broker_placement() == BrokerPlacement::Host
             {
-                self.failed_stops.lock().unwrap().insert(session_id);
+                self.failed_stops.lock().unwrap().insert(session_id, None);
                 report.detached.push(failure);
             } else {
                 report.failed.push(failure);
@@ -1363,7 +1422,7 @@ impl AgentVmDaemon {
         // `run_slot` is this run's claim on the concurrency bound, released when
         // the session is torn down. `Some` exactly when `agent_runs` is: a
         // session that is not an agent run does not consume an agent-run slot.
-        run_slot: Option<crate::server::AgentRunSlot>,
+        run_slot: Option<Arc<crate::server::AgentRunSlot>>,
     ) -> Result<AgentVmStarted, AgentVmDaemonError> {
         let ipv6_mode = admitted.ipv6_mode();
         // Broker placement seam (see docs/vmnet-accept-bug-and-broker-vm-plan.md):

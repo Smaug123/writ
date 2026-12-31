@@ -457,8 +457,11 @@ afterwards: an error-level log line, plus — for anything downstream of the aud
 session being opened — a closed session with an unpaired `agent_run` row, which
 is this codebase's established reading of "this run did not complete".
 
-A restart does not carry slots over, because it does not carry sessions over:
-boot reconciliation tears down every persisted agent VM before writd serves.
+A restart does not carry slots over, because boot reconciliation tears down every
+persisted agent VM before writd serves. The exception is a VM that it can't tear down
+(§5.5). Its agent may still be running, so it counts towards both limits, even if there
+are now more runs than those allow (`AgentRunSlots::count_existing_run`). No new run is
+accepted or started until enough of them have ended.
 
 **Agent-run deadlines.** A host-spawned run may be bounded by
 `run_agent.spawn_timeout_secs`. It is **absent by default and absent means
@@ -1495,7 +1498,8 @@ touch infra this call didn't create. On boot, `reconcile_one_session` closes
 broker authority in the audit log *before* teardown. The daemon refuses to start if it
 can't do that. If only the teardown fails, the daemon starts anyway and tries again every
 minute (`retry_failed_stops`), and does the same for a stop that fails later. Until that
-works, the session keeps its record, and no new session gets its subnet or port. The VM's
+works, the session keeps its record, and no new session gets its subnet or port. An agent
+run also keeps counting towards the limits on runs (§5.2). The VM's
 firewall rules may outlive it and apply to a new VM with the same interface names. They
 only block traffic, so that VM fails to start. A session with a broker VM is an exception:
 the daemon refuses to start if it can't tear one down, because the broker VM writes to the
