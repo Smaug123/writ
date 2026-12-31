@@ -436,6 +436,21 @@ Two consequences worth stating, because both are load-bearing:
   in-progress start interruptible is its own question — it applies to both start
   paths, and needs an answer for what a stop does to a half-built VM.
 
+**Reporting a run's result.** `writd` stops a run's VM once the guest reports a
+result or its session closes, and it waits for as long as that takes.
+
+* `writ-vm agent run` keeps trying to report the result while the broker is away. It
+  gives up only on an answer that won't change, such as a 426 for the wrong contract
+  version. It ignores replies without a `writ-broker` header, because another program
+  might be using the port.
+* The guest command always ends with `writ-vm agent abandon`, in case the agent couldn't
+  start or `nix develop` failed first. If the run has no result, the broker logs the
+  guest's reason and closes the session. It doesn't record a result, because the agent
+  may never have run, and `RunAgent` would sign that as the agent's work.
+
+Once a session has closed, the broker accepts no new result for its run, but finishes
+saving one that has already arrived.
+
 Failures after the accept have nobody to return to, so they must be legible
 afterwards: an error-level log line, plus — for anything downstream of the audit
 session being opened — a closed session with an unpaired `agent_run` row, which
@@ -1518,7 +1533,7 @@ Nix domain modules `nix_binary_cache.rs` (1345, with its test suite in
 **Endpoint map** (`vm_http/route_table.rs`). writ's own API lives under `/v1/*`:
 `GET /v1/session`; `/v1/nix/cache/*` & `/v1/nix/prewarm/*`; `POST /v1/git/clone`;
 `POST /v1/git/push`; `POST /v1/nix/flake/provision`; `GET/POST
-/v1/agent-runs/{id}/config|outcome`. All of those but `/v1/session` and the Nix
+/v1/agent-runs/{id}/config|outcome|abandon`. All of those but `/v1/session` and the Nix
 cache are `writ-vm`-originated, and require the contract-version header (below). Each **model vendor has its own namespace**:
 Claude proxy `/anthropic/v1/messages`, `/anthropic/v1/messages/count_tokens`,
 `/anthropic/v1/models*`; OpenAI proxy `/openai/v1/responses`,
@@ -1615,7 +1630,8 @@ without a bump. A path change *is* a contract change.
   /v1/git/clone` is the sole member: it mints a `contents:read` installation
   token, clones with it, and returns a bundle.
 - `Plain(PlainRoute)` — a *closed* set of routes that deliberately record no
-  pair: the session endpoint, and the agent-run *config* endpoint.
+  pair: the session endpoint, and the agent-run *config* and *abandon* endpoints.
+  Abandoning a run closes the session that it already has, and records no outcome.
 
 The two audited kinds differ only in which driver holds the guard, and for a
 stated reason: `broker_effect` is shaped around a `VmHttpResponse` and is private

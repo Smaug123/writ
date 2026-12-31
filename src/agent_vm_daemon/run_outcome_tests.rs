@@ -114,6 +114,56 @@ async fn wait_for_agent_run_outcome_returns_when_row_appears_after_delay() {
     writer.await.unwrap();
 }
 
+/// If the guest gives up, don't make `RunAgent`'s caller wait for the whole timeout. But
+/// if there is a result, return it, even though the session has closed since.
+#[tokio::test]
+async fn wait_for_agent_run_outcome_stops_when_the_session_closes() {
+    for has_result in [false, true] {
+        let audit = AuditLog::open_in_memory().unwrap();
+        let run_id = AgentRunId::new();
+        let record = seed_synthetic_outcome(&audit, run_id);
+        if has_result {
+            audit.record_agent_run_outcome(&record).unwrap();
+        }
+        let session_id = audit.get_agent_run(run_id).unwrap().unwrap().session_id;
+        audit.close_session(session_id, UnixMillis::now()).unwrap();
+
+        let hour = Duration::from_secs(3600);
+        let got = wait_for_agent_run_outcome(&audit, run_id, hour, hour).await;
+
+        match got {
+            Ok(got) => assert!(has_result && got == record),
+            Err(WaitForAgentRunOutcomeError::NoResult { run_id: got }) => {
+                assert!(!has_result);
+                assert_eq!(got, run_id);
+            }
+            Err(other) => panic!("{other}"),
+        }
+    }
+}
+
+/// Somebody may stop the VM while the broker is still saving its result.
+#[tokio::test]
+async fn wait_for_agent_run_outcome_does_not_miss_a_result_that_is_being_saved() {
+    let audit = Arc::new(AuditLog::open_in_memory().unwrap());
+    let run_id = AgentRunId::new();
+    let record = seed_synthetic_outcome(&audit, run_id);
+    let upload = audit
+        .resume_effect::<crate::audit::AgentRunAuditTable>(run_id)
+        .unwrap();
+    let session_id = audit.get_agent_run(run_id).unwrap().unwrap().session_id;
+    audit.close_session(session_id, UnixMillis::now()).unwrap();
+
+    let poll = Duration::from_millis(5);
+    let waiting = wait_for_agent_run_outcome(&audit, run_id, Duration::from_secs(60), poll);
+    tokio::pin!(waiting);
+    let early = tokio::time::timeout(Duration::from_millis(100), &mut waiting).await;
+    assert!(early.is_err(), "it should keep waiting, but got {early:?}");
+
+    upload.complete(&record).unwrap();
+    assert_eq!(waiting.await.unwrap(), record);
+}
+
 /// When the outcome row never appears, the wait helper returns
 /// `Timeout` after `timeout` elapses. Pin the run_id and timeout on
 /// the error so the operator surface (the bailiff CLI will format

@@ -21,7 +21,10 @@ mod proxy_common;
 pub(crate) mod route_table;
 
 pub use agent_runs::VmHttpAgentRunService;
-use agent_runs::{route_agent_run_config_request, route_agent_run_outcome_request};
+use agent_runs::{
+    route_agent_run_abandon_request, route_agent_run_config_request,
+    route_agent_run_outcome_request,
+};
 use broker_effect::broker_effect;
 use claude_proxy::VmHttpClaudeProxyService;
 pub use claude_proxy::{
@@ -71,7 +74,8 @@ use crate::core::{BrokerPort, BrokerPortRange, Ipv4Cidr, SessionId, Sha256Hex};
 use crate::secret::SecretStore;
 use crate::server::BrokerState;
 use crate::vm_git::{
-    GuestContract, VM_HTTP_CONTRACT_HEADER, VM_HTTP_CONTRACT_VERSION, VmGitPushBodyLimits,
+    GuestContract, VM_HTTP_API_NAME, VM_HTTP_BROKER_HEADER, VM_HTTP_CONTRACT_HEADER,
+    VM_HTTP_CONTRACT_VERSION, VmGitPushBodyLimits,
 };
 
 const MAX_VM_HTTP_BODY_BYTES: ByteSize = ByteSize::kib(64);
@@ -287,6 +291,8 @@ pub(super) enum VmHttpStatus {
     Forbidden,
     NotFound,
     MethodNotAllowed,
+    /// The body didn't arrive in full. The guest can try again.
+    RequestTimeout,
     Conflict,
     Gone,
     UpgradeRequired,
@@ -1256,7 +1262,7 @@ where
     let limited = Limited::new(body, max_bytes);
     match tokio::time::timeout(read_timeout, limited.collect()).await {
         Err(_) => Err(VmHttpResponse::text(
-            VmHttpStatus::BadRequest,
+            VmHttpStatus::RequestTimeout,
             "incomplete request body",
         )),
         Ok(Ok(collected)) => Ok(collected.to_bytes().to_vec()),
@@ -1271,7 +1277,7 @@ where
                 ))
             } else {
                 Err(VmHttpResponse::text(
-                    VmHttpStatus::BadRequest,
+                    VmHttpStatus::RequestTimeout,
                     "incomplete request body",
                 ))
             }
@@ -1428,6 +1434,15 @@ where
             }
             route_agent_run_config_request(*run_id, &service).into()
         }
+        VmHttpRoute::Plain(PlainRoute::AgentRunAbandon(run_id)) => {
+            let Some(service) = services.agent_runs else {
+                return not_found();
+            };
+            if request.method != "POST" {
+                return method_not_allowed();
+            }
+            route_agent_run_abandon_request(*run_id, session.session_id(), &body, &service).into()
+        }
         VmHttpRoute::Plain(PlainRoute::Session | PlainRoute::Unmatched) => {
             route_session_endpoint(session, request).into()
         }
@@ -1456,7 +1471,7 @@ fn route_session_endpoint(session: &VmHttpSession, request: &VmHttpRequest) -> V
             VmHttpStatus::Ok,
             &SessionResponse {
                 session_id: session.session_id,
-                api: "writ-vm-http",
+                api: VM_HTTP_API_NAME,
                 // Sourced from the constant the guest compares against, so the
                 // reported version cannot drift from the compiled contract.
                 version: VM_HTTP_CONTRACT_VERSION,
@@ -1594,7 +1609,8 @@ impl VmHttpResponse {
         let mut builder = http::Response::builder()
             .status(self.status.code())
             .header(http::header::CONTENT_TYPE, self.content_type)
-            .header(http::header::CONNECTION, "close");
+            .header(http::header::CONNECTION, "close")
+            .header(VM_HTTP_BROKER_HEADER, "writd");
         if let Some(content_length) = self.content_length {
             builder = builder.header(http::header::CONTENT_LENGTH, content_length);
         }
@@ -1662,6 +1678,7 @@ impl VmHttpStatus {
             Self::Forbidden => 403,
             Self::NotFound => 404,
             Self::MethodNotAllowed => 405,
+            Self::RequestTimeout => 408,
             Self::Conflict => 409,
             Self::Gone => 410,
             Self::UpgradeRequired => 426,
@@ -1681,6 +1698,7 @@ impl VmHttpStatus {
             403 => Self::Forbidden,
             404 => Self::NotFound,
             405 => Self::MethodNotAllowed,
+            408 => Self::RequestTimeout,
             409 => Self::Conflict,
             410 => Self::Gone,
             422 => Self::UnprocessableContent,

@@ -16,8 +16,9 @@ use writ::core::AgentKind;
 use writ::vm_client::{
     VM_BROKER_TOKEN_ENV, VM_BROKER_URL_ENV, VM_NIX_PREWARM_URL_ENV, VmClientConfig,
     VmClientConfigError, VmGitCloneCommand, VmGitPushCommand, VmWorkspaceInitCommand,
-    clone_from_broker, fetch_agent_run_config, get_session_json, init_workspace_from_broker,
-    push_to_broker, upload_agent_run_outcome, verify_broker_contract,
+    abandon_agent_run, clone_from_broker, fetch_agent_run_config, get_session_json,
+    init_workspace_from_broker, push_to_broker, upload_agent_run_outcome, verify_broker_contract,
+    wait_for_broker_contract,
 };
 use writ::vm_git::{
     GitBranchName, GitCloneRef, GitCloneRepo, GitObjectId, WorkspaceWarmMode,
@@ -144,6 +145,16 @@ enum AgentCmd {
         #[arg(long, hide = true)]
         fake_agent: Option<PathBuf>,
     },
+    /// Tell the host not to wait for a run's result, unless it already has one. This
+    /// runs after every `agent run`, in case that couldn't start or didn't finish.
+    Abandon {
+        #[arg(long)]
+        run_id: String,
+        /// Send the end of this file along with the reason.
+        #[arg(long)]
+        log: Option<PathBuf>,
+        reason: String,
+    },
     /// Run the agent's interactive interface in this terminal and directory.
     /// `writ agent interactive` on the host runs this.
     Interactive {
@@ -178,8 +189,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Refuse a stale image *before* any real work. `session` is exempt on
     // purpose: it is the diagnostic that shows what the broker reports, and a
     // tool for inspecting a mismatch must keep working during one.
-    if !matches!(args.cmd, Cmd::Session) {
-        verify_broker_contract(&config).await?;
+    //
+    // The host waits for a run to report its result, so a run has to wait for the
+    // broker. Anything else can fail and be tried again.
+    match &args.cmd {
+        Cmd::Session => {}
+        Cmd::Agent {
+            action: AgentCmd::Run { .. } | AgentCmd::Abandon { .. },
+        } => wait_for_broker_contract(&config).await?,
+        _ => verify_broker_contract(&config).await?,
     }
 
     match args.cmd {
@@ -272,6 +290,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .await?;
             }
+            AgentCmd::Abandon {
+                run_id,
+                log,
+                reason,
+            } => {
+                let run_id = parse_agent_run_id(&run_id)?;
+                let reason = match log {
+                    Some(log) => format!("{reason}\n{}", end_of_log(&log)),
+                    None => reason,
+                };
+                abandon_agent_run(&config, run_id, &reason).await?;
+            }
             AgentCmd::Interactive { agent, model } => {
                 use std::os::unix::process::CommandExt;
                 if agent == AgentKind::Claude {
@@ -325,6 +355,24 @@ fn parse_agent_kind(raw: &str) -> Result<AgentKind, String> {
 fn parse_agent_run_id(raw: &str) -> Result<AgentRunId, Box<dyn std::error::Error>> {
     raw.parse()
         .map_err(|error| format!("invalid agent run ID {raw:?}: {error}").into())
+}
+
+/// The last part of a log, to explain why a run was abandoned.
+fn end_of_log(path: &Path) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    const LIMIT: u64 = 16 * 1024;
+    let read = || {
+        let mut log = std::fs::File::open(path)?;
+        let length = log.metadata()?.len();
+        log.seek(SeekFrom::Start(length.saturating_sub(LIMIT)))?;
+        let mut end = Vec::new();
+        log.take(LIMIT).read_to_end(&mut end)?;
+        std::io::Result::Ok(end)
+    };
+    match read() {
+        Ok(end) => String::from_utf8_lossy(&end).into_owned(),
+        Err(error) => format!("cannot read {}: {error}", path.display()),
+    }
 }
 
 async fn run_stage_agent(
@@ -437,6 +485,10 @@ fn claude_env(config: &VmClientConfig) -> AgentEnv {
             // these variables, but the VM image uses the original binary.
             ("DISABLE_AUTOUPDATER", "1".into()),
             ("DISABLE_INSTALLATION_CHECKS", "1".into()),
+            // By default Claude Code gives up after two or three minutes without a
+            // broker. Restarting writd can take longer than that, because macOS may
+            // stop to ask for permission to use the keychain.
+            ("CLAUDE_CODE_MAX_RETRIES", "300".into()),
             // The agent runs as root in the VM. Claude Code refuses to skip its
             // permission prompts as root unless this is set.
             ("IS_SANDBOX", "1".into()),
@@ -613,6 +665,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn end_of_log_keeps_the_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        std::fs::write(&log, format!("{}the reason", "x".repeat(100_000))).unwrap();
+        let end = end_of_log(&log);
+        assert!(end.ends_with("the reason"));
+        assert_eq!(end.len(), 16 * 1024);
+        assert!(end_of_log(&dir.path().join("missing")).contains("cannot read"));
     }
 
     #[test]
@@ -884,6 +947,11 @@ mod tests {
             env.get(&OsString::from("IS_SANDBOX"))
                 .map(|v| v.to_str().unwrap()),
             Some("1"),
+        );
+        assert_eq!(
+            env.get(&OsString::from("CLAUDE_CODE_MAX_RETRIES"))
+                .map(|v| v.to_str().unwrap()),
+            Some("300"),
         );
         assert!(
             !env.contains_key(&OsString::from("CLAUDE_CONFIG_DIR")),
