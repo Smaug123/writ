@@ -4,6 +4,28 @@
 //! so the caller can keep the session record for a retry.
 
 use super::*;
+use std::time::{Duration, Instant};
+
+/// When to give up on one attempt to clean up a session. The attempt can run dozens of
+/// commands, so limiting each of them separately wouldn't limit the whole by much.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CleanupDeadline(Instant);
+
+impl CleanupDeadline {
+    pub(super) fn after(limit: Duration) -> Self {
+        Self(Instant::now() + limit)
+    }
+
+    /// `None` once the time has run out.
+    pub(super) fn time_left(self) -> Option<Duration> {
+        let left = self.0.saturating_duration_since(Instant::now());
+        (!left.is_zero()).then_some(left)
+    }
+
+    fn sleep(self, duration: Duration) {
+        std::thread::sleep(duration.min(self.time_left().unwrap_or_default()));
+    }
+}
 
 pub(super) fn fail_after_cleanup<T>(
     original: StartFailure,
@@ -54,21 +76,24 @@ fn run_cleanup_for_phase(
     phase: Option<CompletedStartStep>,
 ) -> Result<(), CleanupErrors> {
     let stop = plan.stop_plan();
+    let deadline = CleanupDeadline::after(stop.tools.cleanup_time_limit);
     match phase {
         // Network-created phase: the firewall is not yet installed. Host removes
         // the network it created; vm has nothing to clean (the broker arm owns
         // the shared network).
         Some(CompletedStartStep::NetworkCreated) => match plan.broker_placement {
-            BrokerPlacement::Host => single_cleanup_result(run_network_cleanup_until_absent(&stop)),
+            BrokerPlacement::Host => {
+                single_cleanup_result(run_network_cleanup_until_absent(&stop, deadline))
+            }
             BrokerPlacement::Vm => Ok(()),
         },
         // Firewall-installed phase: PF anchor + (host) network, but no VM — the VM
         // was never started (its absence probe failed, or the firewall step did).
         Some(CompletedStartStep::FirewallInstalled) => {
-            finish_cleanup_errors(firewall_then_network_cleanup_errors(&stop))
+            finish_cleanup_errors(firewall_then_network_cleanup_errors(&stop, deadline))
         }
         // Vm-started phase: host removes VM+PF+network, vm removes VM+PF.
-        Some(CompletedStartStep::VmStarted) => run_stop_plan_cleanup(&stop),
+        Some(CompletedStartStep::VmStarted) => run_stop_plan_cleanup(&stop, deadline),
         None => Ok(()),
     }
 }
@@ -77,9 +102,12 @@ fn single_cleanup_result(result: Result<(), ProcessInvocationError>) -> Result<(
     result.map_err(|err| CleanupErrors::new(vec![err]))
 }
 
-pub(super) fn run_stop_plan_cleanup(plan: &AgentVmSessionStopPlan) -> Result<(), CleanupErrors> {
-    let errors = stop_plan_cleanup_errors(run_vm_cleanup_until_absent(plan), || {
-        firewall_then_network_cleanup_errors(plan)
+pub(super) fn run_stop_plan_cleanup(
+    plan: &AgentVmSessionStopPlan,
+    deadline: CleanupDeadline,
+) -> Result<(), CleanupErrors> {
+    let errors = stop_plan_cleanup_errors(run_vm_cleanup_until_absent(plan, deadline), || {
+        firewall_then_network_cleanup_errors(plan, deadline)
     });
     finish_cleanup_errors(errors)
 }
@@ -101,18 +129,19 @@ pub(super) fn stop_plan_cleanup_errors(
 
 fn firewall_then_network_cleanup_errors(
     plan: &AgentVmSessionStopPlan,
+    deadline: CleanupDeadline,
 ) -> Vec<ProcessInvocationError> {
     let mut errors = Vec::new();
     // Both placements remove the host PF anchor (an `--internal` network does not
     // isolate the agent from host services).
-    if let Err(err) = plan.remove_firewall_invocation().run() {
+    if let Err(err) = plan.remove_firewall_invocation().run_before(deadline) {
         errors.push(err);
     }
     // Only host mode removes the network: in vm mode the broker arm owns and
     // tears down the shared network, so removing it here would destroy a resource
     // this session never created.
     if plan.broker_placement == BrokerPlacement::Host
-        && let Err(err) = run_network_cleanup_until_absent(plan)
+        && let Err(err) = run_network_cleanup_until_absent(plan, deadline)
     {
         errors.push(err);
     }
@@ -131,11 +160,13 @@ pub(super) fn finish_cleanup_errors(
 
 fn run_vm_cleanup_until_absent(
     plan: &AgentVmSessionStopPlan,
+    deadline: CleanupDeadline,
 ) -> Result<(), ProcessInvocationError> {
     run_cleanup_until_resource_absent(
         &plan.vm_presence_probe(),
         plan.vm_removal_invocations(),
         "VM still appears in container list after removal attempts",
+        deadline,
     )
 }
 
@@ -148,6 +179,7 @@ pub(super) fn run_broker_vm_cleanup_until_absent(
     session_id: SessionId,
     internal_network: &str,
     remove_shared_network: bool,
+    deadline: CleanupDeadline,
 ) -> Result<(), CleanupErrors> {
     let names = BrokerVmNames::for_session(session_id);
     let list_containers = || {
@@ -199,7 +231,9 @@ pub(super) fn run_broker_vm_cleanup_until_absent(
     };
     let mut errors = Vec::new();
     for ((probe, still_present), removal) in probes.into_iter().zip(removals).take(step_count) {
-        if let Err(err) = run_cleanup_until_resource_absent(&probe, vec![removal], still_present) {
+        if let Err(err) =
+            run_cleanup_until_resource_absent(&probe, vec![removal], still_present, deadline)
+        {
             errors.push(err);
         }
     }
@@ -208,11 +242,13 @@ pub(super) fn run_broker_vm_cleanup_until_absent(
 
 fn run_network_cleanup_until_absent(
     plan: &AgentVmSessionStopPlan,
+    deadline: CleanupDeadline,
 ) -> Result<(), ProcessInvocationError> {
     run_cleanup_until_resource_absent(
         &plan.network_presence_probe(),
         plan.network_removal_invocations(),
         "network still appears in container network list after removal attempts",
+        deadline,
     )
 }
 
@@ -220,21 +256,39 @@ fn run_cleanup_until_resource_absent(
     probe: &ResourcePresenceProbe,
     removals: Vec<ProcessInvocation>,
     still_present: &'static str,
+    deadline: CleanupDeadline,
 ) -> Result<(), ProcessInvocationError> {
     let removals_len = removals.len();
-    run_cleanup_until_resource_absent_with(
+    let mut timed_out_removal = None;
+    let result = run_cleanup_until_resource_absent_with(
         removals_len,
         RESOURCE_ABSENCE_ATTEMPTS,
-        || probe.contains_resource(),
+        || probe.contains_resource_before(deadline),
         |index| {
             // Absence from Apple Container's list output is the cleanup
             // contract; individual removal commands may race or report
             // already-removed resources after an earlier attempt succeeded.
-            let _ = removals[index].run();
+            let has_time = deadline.time_left().is_some();
+            if let Err(err @ ProcessInvocationError::TimedOut { .. }) =
+                removals[index].run_before(deadline)
+                && has_time
+            {
+                timed_out_removal.get_or_insert(err);
+            }
         },
-        || std::thread::sleep(RESOURCE_ABSENCE_DELAY),
+        || deadline.sleep(RESOURCE_ABSENCE_DELAY),
         || probe.resource_still_present(still_present),
-    )
+    );
+    result.map_err(|err| cause_of_failed_cleanup(err, timed_out_removal))
+}
+
+/// Which error to report. If a removal used up the time, that's the command that is stuck.
+/// The error from checking for the resource might only say that there was no time left.
+pub(super) fn cause_of_failed_cleanup(
+    probe_error: ProcessInvocationError,
+    timed_out_removal: Option<ProcessInvocationError>,
+) -> ProcessInvocationError {
+    timed_out_removal.unwrap_or(probe_error)
 }
 
 pub(super) fn run_cleanup_until_resource_absent_with<E>(

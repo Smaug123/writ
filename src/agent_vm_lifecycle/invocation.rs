@@ -320,6 +320,64 @@ impl ProcessInvocation {
         })
     }
 
+    /// Run the command and collect its output, but kill it if it is still running at
+    /// `deadline`. A command run through `sudo` can survive that.
+    pub(super) fn output_before(
+        &self,
+        deadline: CleanupDeadline,
+    ) -> Result<std::process::Output, ProcessInvocationError> {
+        use crate::process_supervisor::{
+            StderrMode, StdoutMode, SupervisedOutcome, SupervisorError, run_supervised_blocking,
+        };
+        /// `container` only lists names. This is far more than it could need.
+        const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+
+        let timed_out = || ProcessInvocationError::TimedOut {
+            program: self.program.display().to_string(),
+            args: self.args_display(),
+        };
+        let time_left = deadline.time_left().ok_or_else(timed_out)?;
+        let outcome = run_supervised_blocking(
+            Command::new(&self.program).args(&self.args),
+            time_left,
+            None,
+            StdoutMode::Capture {
+                byte_cap: MAX_OUTPUT_BYTES,
+            },
+            StderrMode::Capture,
+        );
+        match outcome {
+            Ok(SupervisedOutcome::Exited {
+                status,
+                stdout,
+                stderr,
+                ..
+            }) => Ok(std::process::Output {
+                status,
+                stdout,
+                stderr,
+            }),
+            Ok(SupervisedOutcome::TimedOut) => Err(timed_out()),
+            Ok(SupervisedOutcome::StdoutCapExceeded { cap }) => Err(self.wait_output_error(
+                std::io::Error::other(format!("it wrote more than {cap} bytes")),
+            )),
+            Err(SupervisorError::Spawn(source)) => Err(self.run_error(source)),
+            Err(other) => Err(self.wait_output_error(std::io::Error::other(other.to_string()))),
+        }
+    }
+
+    /// Like [`Self::run`], with the same time limit as [`Self::output_before`].
+    pub(super) fn run_before(
+        &self,
+        deadline: CleanupDeadline,
+    ) -> Result<(), ProcessInvocationError> {
+        let output = self.output_before(deadline)?;
+        if output.status.success() {
+            return Ok(());
+        }
+        Err(self.failed_from_output(output))
+    }
+
     fn args_display(&self) -> String {
         self.args
             .iter()
