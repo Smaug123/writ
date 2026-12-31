@@ -16,6 +16,7 @@ impl AgentVmDaemon {
             accepted_agent_runs: Arc::new(AcceptedAgentRunRegistry::default()),
             network_health: Arc::new(std::sync::Mutex::new(HashMap::new())),
             health_monitor: std::sync::Mutex::new(None),
+            failed_stops: Arc::default(),
             vm_broker_attached: Mutex::new(HashMap::new()),
         }
     }
@@ -32,7 +33,7 @@ impl AgentVmDaemon {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let task = tokio::spawn(run_network_health_monitor(
             self.config.lifecycle.state_store.clone(),
-            self.config.lifecycle.pool,
+            Arc::clone(&self.failed_stops),
             Arc::clone(&self.network_health),
             audit,
             NETWORK_HEALTH_PROBE_INTERVAL,
@@ -45,7 +46,7 @@ impl AgentVmDaemon {
         });
     }
 
-    async fn session_lock_handle(&self, session_id: SessionId) -> Arc<Mutex<()>> {
+    pub(super) async fn session_lock_handle(&self, session_id: SessionId) -> Arc<Mutex<()>> {
         let mut locks = self.session_locks.lock().await;
         Arc::clone(
             locks
@@ -173,6 +174,9 @@ impl AgentVmDaemon {
 
         drop(session_lock);
         self.drop_idle_session_lock(session_id).await;
+        if outcome.is_err() {
+            self.note_failed_stop(session_id).await;
+        }
         outcome
     }
 
@@ -357,6 +361,9 @@ impl AgentVmDaemon {
 
         drop(session_lock);
         self.drop_idle_session_lock(session_id).await;
+        if outcome.is_err() {
+            self.note_failed_stop(session_id).await;
+        }
         outcome
     }
 
@@ -435,7 +442,74 @@ impl AgentVmDaemon {
         drop(_session_guard);
         drop(session_lock);
         self.drop_idle_session_lock(session_id).await;
+        match result {
+            Ok(()) => {
+                self.failed_stops.lock().unwrap().remove(&session_id);
+            }
+            Err(_) => self.note_failed_stop(session_id).await,
+        }
         result
+    }
+
+    /// Remember to try again if cleaning up a session left its record behind.
+    async fn note_failed_stop(&self, session_id: SessionId) {
+        // Leave broker VMs alone, because an operator can choose to keep one that failed to
+        // start.
+        if self.config.lifecycle.broker_placement != BrokerPlacement::Host {
+            return;
+        }
+        // If we can't tell whether there is a record, try again.
+        let has_record = !matches!(
+            self.agent_vm_session_is_managed(session_id).await,
+            Ok(false)
+        );
+        let mut failed_stops = self.failed_stops.lock().unwrap();
+        if has_record {
+            failed_stops.insert(session_id);
+        } else {
+            failed_stops.remove(&session_id);
+        }
+    }
+
+    /// Keep trying to stop the sessions that couldn't be stopped before. Never returns.
+    pub async fn retry_failed_stops<S: SecretStore + Send + Sync + 'static>(
+        self: Arc<Self>,
+        state: Arc<BrokerState<S>>,
+    ) {
+        let mut attempts = HashMap::new();
+        loop {
+            tokio::time::sleep(FAILED_STOP_RETRY_INTERVAL).await;
+            self.start_stop_attempts(&state, &mut attempts);
+        }
+    }
+
+    /// Try again to stop each session that couldn't be stopped before, unless `attempts` says
+    /// that the last attempt is still going. The attempts don't wait for each other, because
+    /// each can take a minute.
+    pub(super) fn start_stop_attempts<S: SecretStore + Send + Sync + 'static>(
+        self: &Arc<Self>,
+        state: &Arc<BrokerState<S>>,
+        attempts: &mut HashMap<SessionId, tokio::task::JoinHandle<()>>,
+    ) {
+        attempts.retain(|_, attempt| !attempt.is_finished());
+        for session_id in self.failed_stops.lock().unwrap().iter().copied() {
+            attempts.entry(session_id).or_insert_with(|| {
+                let daemon = Arc::clone(self);
+                let state = Arc::clone(state);
+                tokio::spawn(async move {
+                    match daemon.stop_session(&state, session_id).await {
+                        Ok(()) => {
+                            tracing::info!(session_id = %session_id, "stopped agent VM at last");
+                        }
+                        Err(err) => tracing::warn!(
+                            session_id = %session_id,
+                            error = %err,
+                            "still cannot stop agent VM; will try again",
+                        ),
+                    }
+                })
+            });
+        }
     }
 
     /// Run the blocking VM/firewall/network teardown for `session_id` on a
@@ -971,7 +1045,7 @@ impl AgentVmDaemon {
     ///
     /// An error loading the records stops cleanup before it begins. Otherwise
     /// the report lists each success and failure. Failed sessions keep their
-    /// records for the next boot.
+    /// records. [`Self::retry_failed_stops`] tries again to stop the detached ones.
     pub async fn reconcile_persisted_sessions(
         &self,
         audit: &Arc<AuditLog>,
@@ -981,16 +1055,43 @@ impl AgentVmDaemon {
             .await?
             .map_err(AgentVmReconcileError::LoadAll)?;
 
+        // Clean up the sessions at the same time, so that one that hangs doesn't delay the
+        // others.
+        let results = futures_util::future::join_all(states.iter().map(async |state| {
+            let result = self.reconcile_one_session(audit, state.session_id()).await;
+            (state, result)
+        }))
+        .await;
+
         let mut report = AgentVmReconcileReport::default();
-        for state in states {
+        for (state, result) in results {
             let session_id = state.session_id();
-            match self.reconcile_one_session(audit, session_id).await {
-                Ok(()) => report.cleaned.push(session_id),
-                Err((stage, error)) => report.failed.push(AgentVmReconcileFailure {
-                    session_id,
-                    stage,
-                    error,
-                }),
+            let (stage, error) = match result {
+                Ok(()) => {
+                    report.cleaned.push(session_id);
+                    continue;
+                }
+                Err(failure) => failure,
+            };
+            let failure = AgentVmReconcileFailure {
+                session_id,
+                stage,
+                error,
+            };
+            // By the time teardown fails, the VM has lost its access to the broker, so the
+            // daemon can start and try again later. The VM's firewall rules might outlive
+            // it. If macOS gives a new VM the same interface names, those rules block its
+            // traffic, so it fails to start until they have gone.
+            //
+            // A broker VM is different. It writes to the audit database directly, so the
+            // daemon must not start while one might be running.
+            if stage == AgentVmReconcileStage::Cleanup
+                && state.broker_placement() == BrokerPlacement::Host
+            {
+                self.failed_stops.lock().unwrap().insert(session_id);
+                report.detached.push(failure);
+            } else {
+                report.failed.push(failure);
             }
         }
         Ok(report)
@@ -1028,12 +1129,18 @@ impl AgentVmDaemon {
             Ok(Ok(())) => None,
         };
         if let Some(failure) = cleanup_failure {
-            if let Err(err) = &audit_close {
+            // The VM might still be running, so it must not keep its access to the broker.
+            // That matters more than the failed teardown.
+            if let Err(_stale) = &audit_close
+                && let Err(err) = audit.close_session(session_id, UnixMillis::now())
+            {
                 tracing::warn!(
                     session_id = %session_id,
-                    error = %err,
-                    "agent VM reconcile could not close audit session (teardown also failed)",
+                    error = %failure.1,
+                    "agent VM reconcile could not tear down the VM (closing its audit session \
+                     also failed)",
                 );
+                return Err((AgentVmReconcileStage::AuditClose, err.into()));
             }
             return Err(failure);
         }
@@ -1250,8 +1357,12 @@ impl AgentVmDaemon {
         let (prepared, plan, starting, broker_url) = {
             let _subnet_guard = self.subnet_allocation_lock.lock().await;
             let lifecycle = self.config.lifecycle.clone();
-            let (subnet_index, network) =
-                tokio::task::spawn_blocking(move || choose_subnet_index(&lifecycle)).await??;
+            let ((subnet_index, network), reserved_ports) =
+                tokio::task::spawn_blocking(move || {
+                    let ports = saved_broker_ports(&lifecycle.state_store)?;
+                    Ok::<_, AgentVmDaemonError>((choose_subnet_index(&lifecycle)?, ports))
+                })
+                .await??;
             let staging_root = self.config.vm_http.git_push_staging_root().to_path_buf();
             let staging_store = {
                 let path = staging_root.clone();
@@ -1272,6 +1383,7 @@ impl AgentVmDaemon {
                 &self.config.vm_http,
                 session_id,
                 network.ipv4(),
+                &reserved_ports,
                 agent_runs,
                 Some(git_push),
             )

@@ -526,6 +526,14 @@ async fn run_host_daemon(
                 tracing::warn!(session_id = %session_id, "reconciled agent VM session");
             }
         }
+        for failure in report.detached() {
+            tracing::warn!(
+                session_id = %failure.session_id(),
+                error = %failure.error(),
+                "could not stop an agent VM from before the restart; it has no access to the \
+                 broker, and writd will keep trying to stop it",
+            );
+        }
         if !report.is_clean() {
             for failure in report.failed() {
                 tracing::error!(
@@ -596,6 +604,12 @@ async fn run_host_daemon(
         // Keep the sender alive for the daemon lifetime so the receiver
         // does not observe `Err` on `changed()` and exit early.
         std::mem::forget(_shutdown_tx);
+    }
+
+    if let Some(agent_vm) = &agent_vm {
+        let agent_vm = Arc::clone(agent_vm);
+        let state = Arc::clone(&state);
+        tokio::spawn(async move { agent_vm.retry_failed_stops(state).await });
     }
 
     serve_broker_with_agent_vm(broker_listener, state, agent_vm).await?;
