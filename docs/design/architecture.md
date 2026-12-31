@@ -1767,8 +1767,15 @@ lists every branch on GitHub and fetches them all. It never relies on the guest 
 where a new branch started. The push is refused if:
 
 - it has no commits in common with GitHub;
-- the bundle doesn't contain the commit and branch named in the receipt; or
+- the bundle doesn't contain the commit and branch named in the receipt;
+- Git's own checks find something wrong with the new objects, such as a disguised `.git`
+  or a malicious `.gitmodules`; or
 - the new branch's name clashes with an existing one, such as `a` and `a/b`.
+
+To run those checks, the broker unpacks the bundle into a separate quarantine repository.
+It then fetches from there into the staging repository with `fetch.fsckObjects` turned on.
+Git only fetches and checks objects that the staging repository doesn't have, so a mistake
+in an old commit on GitHub doesn't matter.
 
 Many files and directories in a new commit are the same as before. `rev-list --objects`
 lists the ones that might be new, and only those are uploaded. The others have the same

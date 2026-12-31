@@ -1642,3 +1642,151 @@ fn a_merge_that_undoes_changes_is_shown() {
     let log = git_stdout(&git, &repo, &args);
     assert!(log.contains("\n-security fix\n+before"), "{log}");
 }
+
+/// Git refuses some files because they could attack whoever checks them out. The
+/// VM can put any bytes in a bundle, so check that approve refuses them too.
+///
+/// Each of these passes our own checks of commits and trees, but not Git's. The
+/// history that they build on has a commit that Git would refuse, but it is
+/// already on GitHub.
+#[tokio::test]
+async fn prepare_refuses_files_that_git_considers_dangerous() {
+    use crate::fake_origin::FakeOrigin;
+    let git = required_tool("git");
+    let origin = FakeOrigin::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let work_root = tmp.path().join("work-root");
+    std::fs::create_dir(&work_root).unwrap();
+    let runtime = PromoteRuntimeConfig::new(
+        git.clone(),
+        origin.clone_base_url(),
+        GitCredentialBoundary::new(
+            PathBuf::from("/usr/local/bin/fake-askpass"),
+            GitSecretEnvVar::new("WRIT_GIT_TOKEN").unwrap(),
+        )
+        .unwrap(),
+        work_root,
+        Duration::from_secs(30),
+    )
+    .unwrap();
+
+    // Start from the same history as the origin.
+    let (_dir, repo, _) = init_test_repo();
+    let history = tmp.path().join("history.bundle");
+    std::fs::write(&history, origin.full_history_bundle_bytes()).unwrap();
+    let new_branch = format!("refs/heads/{}", crate::fake_origin::NEW_BRANCH);
+    run_git(
+        &git,
+        &repo,
+        &["fetch", "--quiet", history.to_str().unwrap(), &new_branch],
+    );
+    let write = |kind: &str, bytes: &[u8]| {
+        let file = tmp.path().join("object");
+        std::fs::write(&file, bytes).unwrap();
+        let file = file.to_str().unwrap();
+        // Without `--literally`, Git refuses to write a tree like these.
+        git_stdout(
+            &git,
+            &repo,
+            &["hash-object", "-w", "--literally", "-t", kind, file],
+        )
+    };
+    let harmless = write("blob", b"hello\n");
+    let submodule = write(
+        "blob",
+        b"[submodule \"x\"]\n\tpath = x\n\turl = -u./payload\n",
+    );
+
+    let branch = GitBranchName::new("agent/topic").unwrap();
+    let head = origin.prereq();
+    for (mode, name, blob, complaint) in [
+        ("100644", "harmless", &harmless, None),
+        // An invisible character, which some Mac file systems ignore.
+        ("100644", ".g\u{200c}it", &harmless, Some("hasDotgit")),
+        // Windows reads this as a file called `git~1` in `dir`, and `git~1` is
+        // another name for `.git`.
+        ("100644", "dir\\git~1", &harmless, Some("hasDotgit")),
+        // Windows can use this name for `.gitmodules`.
+        ("120000", "gi7eba~1", &harmless, Some("gitmodulesSymlink")),
+        // Old versions of Git run this URL as an option.
+        ("100644", ".gitmodules", &submodule, Some("gitmodulesUrl")),
+    ] {
+        let mut tree = format!("{mode} {name}\0").into_bytes();
+        tree.extend(
+            (0..40)
+                .step_by(2)
+                .map(|at| u8::from_str_radix(&blob[at..at + 2], 16).unwrap()),
+        );
+        crate::git_push_object_parse::parse_tree_object(&tree)
+            .expect("our own checks don't catch this");
+        let tree = write("tree", &tree);
+        let commit = ["commit-tree", &tree, "-p", head.as_str(), "-m", "commit"];
+        let tip = GitObjectId::new(git_stdout(&git, &repo, &commit)).unwrap();
+        let branch_ref = branch.as_heads_ref();
+        run_git(&git, &repo, &["update-ref", &branch_ref, tip.as_str()]);
+
+        // An update only sends the new commit, but a new branch sends everything.
+        let only_new = format!("{head}..{branch_ref}");
+        for (base, range) in [
+            (ReplayBase::ExpectedHead(head.clone()), &only_new),
+            (published_at(head.clone()), &branch_ref),
+        ] {
+            let bundle = tmp.path().join("bundle");
+            let create = ["bundle", "create", bundle.to_str().unwrap(), range];
+            run_git(&git, &repo, &create);
+            let result = prepare_staging_repo(
+                &runtime,
+                ApproveAttemptId::new(),
+                base.clone(),
+                &sample_repo(),
+                &sample_token(),
+                &StagedBundle {
+                    branch: &branch,
+                    tip: &tip,
+                    bytes: &std::fs::read(&bundle).unwrap(),
+                },
+            )
+            .await;
+            match (complaint, result) {
+                (None, Ok(staging)) => {
+                    let found = rev_parse(&git, staging.path(), &format!("{tip}^{{commit}}"));
+                    assert_eq!(found, tip);
+                }
+                (Some(complaint), Err(PrepareStagingError::GitCheck(err))) => {
+                    let err = err.to_string();
+                    assert!(err.contains(complaint), "{name:?}, {base:?}: {err}");
+                }
+                (_, other) => panic!("{name:?}, {base:?}: {other:?}"),
+            }
+        }
+    }
+
+    // Git doesn't need the bundle if GitHub already has its tip, but we still
+    // refuse one that is damaged.
+    let branch_ref = branch.as_heads_ref();
+    run_git(&git, &repo, &["update-ref", &branch_ref, head.as_str()]);
+    let bundle = tmp.path().join("bundle");
+    let create = ["bundle", "create", bundle.to_str().unwrap(), &branch_ref];
+    run_git(&git, &repo, &create);
+    let bytes = std::fs::read(&bundle).unwrap();
+    for (bytes, damaged) in [(&bytes[..], false), (&bytes[..bytes.len() - 10], true)] {
+        let result = prepare_staging_repo(
+            &runtime,
+            ApproveAttemptId::new(),
+            published_at(head.clone()),
+            &sample_repo(),
+            &sample_token(),
+            &StagedBundle {
+                branch: &branch,
+                tip: head,
+                bytes,
+            },
+        )
+        .await;
+        match result {
+            Ok(_) => assert!(!damaged),
+            Err(PrepareStagingError::GitUnbundle(_)) => assert!(damaged),
+            Err(err) => panic!("{err}"),
+        }
+    }
+}

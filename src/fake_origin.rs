@@ -66,12 +66,22 @@ impl FakeOrigin {
         let work = tmp.path().join("work");
         std::fs::create_dir(&work).expect("create work dir");
         run_git(&git, &work, &["init", "--quiet", "--initial-branch=main"]);
-        run_git(
-            &git,
-            &work,
-            &["commit", "--quiet", "--allow-empty", "-m", "root"],
-        );
-        let root = rev_parse(&git, &work, "HEAD");
+        // Some real projects have old commits that Git's checks refuse, for
+        // example because of a bad time zone. We must still accept new work on
+        // top of them.
+        let write_object = |kind: &str, bytes: &[u8]| {
+            let file = tmp.path().join("object");
+            std::fs::write(&file, bytes).expect("write object file");
+            let file = file.to_str().expect("tempdir path is UTF-8");
+            let args = ["hash-object", "-w", "--literally", "-t", kind, file];
+            git_stdout(&git, &work, &args)
+        };
+        let tree = write_object("tree", b"");
+        let who = "Test <test@example.invalid> 1700000000 +0";
+        let root = format!("tree {tree}\nauthor {who}\ncommitter {who}\n\nroot\n");
+        let root = write_object("commit", root.as_bytes());
+        run_git(&git, &work, &["update-ref", "refs/heads/main", &root]);
+        let root = GitObjectId::new(root).expect("a commit ID");
         std::fs::create_dir(work.join("dir")).expect("create fixture dir");
         for (path, contents) in [
             ("top", "unchanged\n"),

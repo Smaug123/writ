@@ -48,6 +48,9 @@ const STAGING_REPO_MAX_OBJECT_BYTES: u64 = 256 << 20;
 /// only in case would overwrite each other on a Mac.
 const REPLAY_BASE_REF_PREFIX: &str = "refs/writ/base/";
 
+/// The quarantine repository uses this ref for the tip of the staged bundle.
+const QUARANTINED_TIP_REF: &str = "refs/writ/quarantined";
+
 /// The branch tip confirmed by GitHub after approval, including a push that
 /// needed no update.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -140,8 +143,13 @@ pub enum PrepareStagingError {
     GitInit(#[source] CleanGitError),
     #[error("`git fetch` of prerequisite commit into staging dir failed: {0}")]
     GitFetch(#[source] CleanGitError),
+    #[error("could not create a repository to unpack the staged bundle in: {0}")]
+    CreateQuarantine(#[source] std::io::Error),
     #[error("`git bundle unbundle` of staged push bundle failed: {0}")]
     GitUnbundle(#[source] CleanGitError),
+    /// Git found a problem with the objects in the bundle, or couldn't check them.
+    #[error("Git did not accept the contents of the staged bundle: {0}")]
+    GitCheck(#[source] CleanGitError),
     /// The bundle doesn't contain the commit and branch named in its receipt.
     /// `advertised` is what Git found in the bundle for that branch. It is
     /// empty if the bundle doesn't have the branch.
@@ -692,7 +700,26 @@ async fn run_prepare_steps(
     }
     crate::crash_point::point("prepare::prereq_fetched").await;
 
-    let unbundle = build_unbundle_invocation(runtime, staging_dir, &bundle_path, bundle.branch);
+    // Unpack the bundle into a repository of its own, so that nothing from the
+    // guest is in the staging repository until Git has checked it. A bundle for an
+    // existing branch builds on commits that aren't in it, so let this repository
+    // read them from the staging one.
+    let quarantine = staging_dir.join("quarantine.git");
+    create_exclusive_private_dir(&quarantine)
+        .await
+        .map_err(PrepareStagingError::CreateQuarantine)?;
+    let init = build_init_bare_invocation(runtime, &quarantine);
+    clean_git::run_clean_git(&init, runtime.step_timeout(), None)
+        .await
+        .map_err(PrepareStagingError::GitInit)?;
+    write_private_file(
+        &quarantine.join("objects/info/alternates"),
+        b"../../objects\n",
+    )
+    .await
+    .map_err(PrepareStagingError::CreateQuarantine)?;
+
+    let unbundle = build_unbundle_invocation(runtime, &quarantine, &bundle_path, bundle.branch);
     let advertised = clean_git::run_clean_git_capture_stdout(
         &unbundle,
         runtime.step_timeout(),
@@ -712,6 +739,16 @@ async fn run_prepare_steps(
             advertised: String::from_utf8_lossy(&advertised).into_owned(),
         });
     }
+
+    let name_tip = build_name_quarantined_tip_invocation(runtime, &quarantine, bundle.tip);
+    clean_git::run_clean_git(&name_tip, runtime.step_timeout(), None)
+        .await
+        .map_err(PrepareStagingError::GitUnbundle)?;
+    let release = build_fetch_quarantined_invocation(runtime, staging_dir, &quarantine);
+    clean_git::run_clean_git(&release, runtime.step_timeout(), None)
+        .await
+        .map_err(PrepareStagingError::GitCheck)?;
+    crate::crash_point::point("prepare::bundle_checked").await;
 
     Ok(())
 }
@@ -1120,6 +1157,59 @@ pub(crate) fn build_unbundle_invocation(
             OsString::from("unbundle"),
             bundle_path.as_os_str().to_os_string(),
             OsString::from(branch.as_heads_ref()),
+        ],
+        clean_git_config_env(),
+        Vec::new(),
+    )
+}
+
+/// Build the `git -C <quarantine> update-ref refs/writ/quarantined <tip>`
+/// invocation. `git fetch` needs a ref to ask for.
+pub(crate) fn build_name_quarantined_tip_invocation(
+    runtime: &PromoteRuntimeConfig,
+    quarantine: &std::path::Path,
+    tip: &GitObjectId,
+) -> CleanGitInvocation {
+    CleanGitInvocation::new(
+        runtime.git_program().to_path_buf(),
+        [
+            OsString::from("-C"),
+            quarantine.as_os_str().to_os_string(),
+            OsString::from("update-ref"),
+            OsString::from(QUARANTINED_TIP_REF),
+            OsString::from(tip.as_str()),
+        ],
+        clean_git_config_env(),
+        Vec::new(),
+    )
+}
+
+/// Build the `git -C <staging_dir> -c fetch.fsckObjects=true fetch <quarantine>
+/// refs/writ/quarantined` invocation. It copies the objects that GitHub doesn't
+/// have into the staging repository.
+///
+/// `fetch.fsckObjects` makes Git check those objects first. This refuses files that
+/// could attack people who check them out, such as disguised forms of `.git` or a
+/// malicious `.gitmodules`. Don't fetch straight from the bundle, because older
+/// versions of Git then ignore this setting.
+pub(crate) fn build_fetch_quarantined_invocation(
+    runtime: &PromoteRuntimeConfig,
+    staging_dir: &std::path::Path,
+    quarantine: &std::path::Path,
+) -> CleanGitInvocation {
+    CleanGitInvocation::new(
+        runtime.git_program().to_path_buf(),
+        [
+            OsString::from("-C"),
+            staging_dir.as_os_str().to_os_string(),
+            OsString::from("-c"),
+            OsString::from("fetch.fsckObjects=true"),
+            OsString::from("fetch"),
+            OsString::from("--no-tags"),
+            OsString::from("--quiet"),
+            OsString::from("--"),
+            quarantine.as_os_str().to_os_string(),
+            OsString::from(QUARANTINED_TIP_REF),
         ],
         clean_git_config_env(),
         Vec::new(),
