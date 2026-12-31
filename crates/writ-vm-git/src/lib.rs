@@ -49,7 +49,7 @@ use writ_core::core::{
 /// For example, upgrading `writd` can leave a guest image that still calls an old
 /// endpoint. Use [`contract_mismatch_remedy`] to tell the operator which component
 /// to update.
-pub const VM_HTTP_CONTRACT_VERSION: u32 = 5;
+pub const VM_HTTP_CONTRACT_VERSION: u32 = 6;
 
 /// Run this on the host to rebuild the image that contains `writ-vm`.
 pub const GUEST_IMAGE_REBUILD_COMMAND: &str = "writ agent-vm build-image";
@@ -65,10 +65,19 @@ pub struct VmHttpContract {
     pub version: u32,
 }
 
+/// How the broker names its API in the reply to `GET /v1/session`.
+pub const VM_HTTP_API_NAME: &str = "writ-vm-http";
+
 /// Send [`VM_HTTP_CONTRACT_VERSION`] in this header on requests from `writ-vm`.
 /// The broker can then reject an incompatible guest before acting on the request.
 /// A matching version tells you nothing about the guest's identity.
 pub const VM_HTTP_CONTRACT_HEADER: &str = "writ-contract-version";
+
+/// The broker puts this header in every reply. While the broker is away, some other
+/// program might be using its port, and `writ-vm` can tell the difference. The header
+/// says nothing about the version, because the broker sends it before it has checked who
+/// is asking.
+pub const VM_HTTP_BROKER_HEADER: &str = "writ-broker";
 
 /// The HTTP methods and paths that `writ-vm` calls directly. The broker requires a
 /// matching version header for each one except `GET /v1/session`. A guest needs
@@ -90,6 +99,10 @@ pub const WRIT_VM_ORIGINATED_TARGETS: &[(&str, &str)] = &[
     (
         "POST",
         "/v1/agent-runs/00000000-0000-0000-0000-000000000501/outcome",
+    ),
+    (
+        "POST",
+        "/v1/agent-runs/00000000-0000-0000-0000-000000000501/abandon",
     ),
 ];
 
