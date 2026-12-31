@@ -146,31 +146,36 @@ fn fetch_prereq_invocation_pins_credential_wiring() {
 }
 
 #[test]
-fn unbundle_invocation_pins_argv_and_takes_no_secret() {
+fn bundle_invocations_pin_argv_and_take_no_secret() {
     let runtime = sample_runtime(PathBuf::from("/tmp/promote"));
     let staging = PathBuf::from("/tmp/promote/approve/abc");
     let bundle = staging.join("staged.bundle");
     let branch = GitBranchName::new("agent/topic").unwrap();
-    let inv = build_unbundle_invocation(&runtime, &staging, &bundle, &branch);
+    let list = build_list_bundle_heads_invocation(&runtime, &staging, &bundle, &branch);
+    let unpack = build_unpack_bundle_invocation(&runtime, &staging, &bundle, &branch);
+    let (staging, bundle) = (staging.to_str().unwrap(), bundle.to_str().unwrap());
+    let branch = "refs/heads/agent/topic";
     assert_eq!(
-        inv.display_args_lossy(),
-        vec![
-            "-C".to_string(),
-            staging.display().to_string(),
-            "bundle".to_string(),
-            "unbundle".to_string(),
-            bundle.display().to_string(),
-            "refs/heads/agent/topic".to_string(),
+        list.display_args_lossy(),
+        ["-C", staging, "bundle", "list-heads", bundle, branch],
+    );
+    assert_eq!(
+        unpack.display_args_lossy(),
+        [
+            "-C",
+            staging,
+            "-c",
+            "fetch.fsckObjects=true",
+            "fetch",
+            "--no-tags",
+            "--quiet",
+            "--",
+            bundle,
+            branch,
         ],
     );
-    // `--quiet` must not appear: `git bundle unbundle` rejects it as
-    // an unknown flag and the subprocess would exit with usage
-    // status, which would mask the real approve outcome.
-    assert!(
-        !inv.display_args_lossy().iter().any(|a| a == "--quiet"),
-        "`git bundle unbundle` does not accept --quiet",
-    );
-    assert!(inv.required_secret_env().is_empty());
+    assert!(list.required_secret_env().is_empty());
+    assert!(unpack.required_secret_env().is_empty());
 }
 
 #[test]
@@ -1020,11 +1025,10 @@ async fn prepare_staging_repo_fetches_prereq_from_fake_origin() {
 
 // ---------- prepare-side real-git regression tests ----------
 
-/// Run the unbundle command on a real bundle and check for the commit in the
-/// staging repository. This catches arguments such as `--quiet` that Git rejects
-/// for `bundle unbundle`.
+/// Unpack a real bundle and check for the commit in the staging repository. This
+/// catches arguments that Git rejects.
 #[tokio::test]
-async fn unbundle_invocation_runs_against_real_git() {
+async fn unpack_bundle_invocation_runs_against_real_git() {
     let git = required_tool("git");
     let tmp = tempfile::tempdir().unwrap();
     let work = tmp.path().join("work");
@@ -1057,7 +1061,7 @@ async fn unbundle_invocation_runs_against_real_git() {
     );
 
     let runtime = runtime_pointed_at(tmp.path());
-    let inv = build_unbundle_invocation(
+    let inv = build_unpack_bundle_invocation(
         &runtime,
         &staging,
         &bundle_path,
@@ -1065,7 +1069,7 @@ async fn unbundle_invocation_runs_against_real_git() {
     );
     clean_git::run_clean_git(&inv, runtime.step_timeout(), None)
         .await
-        .expect("`git bundle unbundle` must succeed against a real staging repo");
+        .expect("unpacking must succeed against a real staging repo");
 
     // The bundled commit must now be present in the staging repo's
     // object database (no ref is created — that's the planner's
@@ -1641,4 +1645,121 @@ fn a_merge_that_undoes_changes_is_shown() {
         .collect();
     let log = git_stdout(&git, &repo, &args);
     assert!(log.contains("\n-security fix\n+before"), "{log}");
+}
+
+/// Git refuses some files because they could attack whoever checks them out. The
+/// VM can put any bytes in a bundle, so check that approve refuses them too.
+///
+/// Each of these passes our own checks of commits and trees, but not Git's.
+#[tokio::test]
+async fn prepare_refuses_files_that_git_considers_dangerous() {
+    use crate::fake_origin::FakeOrigin;
+    let git = required_tool("git");
+    let origin = FakeOrigin::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let work_root = tmp.path().join("work-root");
+    std::fs::create_dir(&work_root).unwrap();
+    let runtime = PromoteRuntimeConfig::new(
+        git.clone(),
+        origin.clone_base_url(),
+        GitCredentialBoundary::new(
+            PathBuf::from("/usr/local/bin/fake-askpass"),
+            GitSecretEnvVar::new("WRIT_GIT_TOKEN").unwrap(),
+        )
+        .unwrap(),
+        work_root,
+        Duration::from_secs(30),
+    )
+    .unwrap();
+
+    // Start from the same history as the origin.
+    let (_dir, repo, _) = init_test_repo();
+    let history = tmp.path().join("history.bundle");
+    std::fs::write(&history, origin.full_history_bundle_bytes()).unwrap();
+    let new_branch = format!("refs/heads/{}", crate::fake_origin::NEW_BRANCH);
+    run_git(
+        &git,
+        &repo,
+        &["fetch", "--quiet", history.to_str().unwrap(), &new_branch],
+    );
+    let write = |kind: &str, bytes: &[u8]| {
+        let file = tmp.path().join("object");
+        std::fs::write(&file, bytes).unwrap();
+        let file = file.to_str().unwrap();
+        // Without `--literally`, Git refuses to write a tree like these.
+        git_stdout(
+            &git,
+            &repo,
+            &["hash-object", "-w", "--literally", "-t", kind, file],
+        )
+    };
+    let harmless = write("blob", b"hello\n");
+    let submodule = write(
+        "blob",
+        b"[submodule \"x\"]\n\tpath = x\n\turl = -u./payload\n",
+    );
+
+    let branch = GitBranchName::new("agent/topic").unwrap();
+    let head = origin.prereq();
+    for (mode, name, blob, complaint) in [
+        ("100644", "harmless", &harmless, None),
+        // An invisible character, which some Mac file systems ignore.
+        ("100644", ".g\u{200c}it", &harmless, Some("hasDotgit")),
+        // Windows reads this as a file called `git~1` in `dir`, and `git~1` is
+        // another name for `.git`.
+        ("100644", "dir\\git~1", &harmless, Some("hasDotgit")),
+        // Windows can use this name for `.gitmodules`.
+        ("120000", "gi7eba~1", &harmless, Some("gitmodulesSymlink")),
+        // Old versions of Git run this URL as an option.
+        ("100644", ".gitmodules", &submodule, Some("gitmodulesUrl")),
+    ] {
+        let mut tree = format!("{mode} {name}\0").into_bytes();
+        tree.extend(
+            (0..40)
+                .step_by(2)
+                .map(|at| u8::from_str_radix(&blob[at..at + 2], 16).unwrap()),
+        );
+        crate::git_push_object_parse::parse_tree_object(&tree)
+            .expect("our own checks don't catch this");
+        let tree = write("tree", &tree);
+        let commit = ["commit-tree", &tree, "-p", head.as_str(), "-m", "commit"];
+        let tip = GitObjectId::new(git_stdout(&git, &repo, &commit)).unwrap();
+        let branch_ref = branch.as_heads_ref();
+        run_git(&git, &repo, &["update-ref", &branch_ref, tip.as_str()]);
+
+        // An update only sends the new commit, but a new branch sends everything.
+        let only_new = format!("{head}..{branch_ref}");
+        for (base, range) in [
+            (ReplayBase::ExpectedHead(head.clone()), &only_new),
+            (published_at(head.clone()), &branch_ref),
+        ] {
+            let bundle = tmp.path().join("bundle");
+            let create = ["bundle", "create", bundle.to_str().unwrap(), range];
+            run_git(&git, &repo, &create);
+            let result = prepare_staging_repo(
+                &runtime,
+                ApproveAttemptId::new(),
+                base.clone(),
+                &sample_repo(),
+                &sample_token(),
+                &StagedBundle {
+                    branch: &branch,
+                    tip: &tip,
+                    bytes: &std::fs::read(&bundle).unwrap(),
+                },
+            )
+            .await;
+            match (complaint, result) {
+                (None, Ok(staging)) => {
+                    let found = rev_parse(&git, staging.path(), &format!("{tip}^{{commit}}"));
+                    assert_eq!(found, tip);
+                }
+                (Some(complaint), Err(PrepareStagingError::GitUnbundle(err))) => {
+                    let err = err.to_string();
+                    assert!(err.contains(complaint), "{name:?}, {base:?}: {err}");
+                }
+                (_, other) => panic!("{name:?}, {base:?}: {other:?}"),
+            }
+        }
+    }
 }

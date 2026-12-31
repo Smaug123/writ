@@ -140,7 +140,8 @@ pub enum PrepareStagingError {
     GitInit(#[source] CleanGitError),
     #[error("`git fetch` of prerequisite commit into staging dir failed: {0}")]
     GitFetch(#[source] CleanGitError),
-    #[error("`git bundle unbundle` of staged push bundle failed: {0}")]
+    /// This includes Git refusing something that the bundle contains.
+    #[error("could not unpack the staged bundle: {0}")]
     GitUnbundle(#[source] CleanGitError),
     /// The bundle doesn't contain the commit and branch named in its receipt.
     /// `advertised` is what Git found in the bundle for that branch. It is
@@ -692,16 +693,16 @@ async fn run_prepare_steps(
     }
     crate::crash_point::point("prepare::prereq_fetched").await;
 
-    let unbundle = build_unbundle_invocation(runtime, staging_dir, &bundle_path, bundle.branch);
+    let list =
+        build_list_bundle_heads_invocation(runtime, staging_dir, &bundle_path, bundle.branch);
     let advertised = clean_git::run_clean_git_capture_stdout(
-        &unbundle,
+        &list,
         runtime.step_timeout(),
         SMALL_STDOUT_CAP,
         None,
     )
     .await
     .map_err(PrepareStagingError::GitUnbundle)?;
-    crate::crash_point::point("prepare::unbundled").await;
     // Git prints one line for the branch we asked about. Without this check, a
     // receipt could name a commit that we fetched from GitHub, and we would
     // accept it whatever the bundle contained.
@@ -712,6 +713,12 @@ async fn run_prepare_steps(
             advertised: String::from_utf8_lossy(&advertised).into_owned(),
         });
     }
+
+    let unpack = build_unpack_bundle_invocation(runtime, staging_dir, &bundle_path, bundle.branch);
+    clean_git::run_clean_git(&unpack, runtime.step_timeout(), None)
+        .await
+        .map_err(PrepareStagingError::GitUnbundle)?;
+    crate::crash_point::point("prepare::unbundled").await;
 
     Ok(())
 }
@@ -1097,15 +1104,10 @@ async fn verify_bundle_tip_is_commit(
     }
 }
 
-/// `git -C <staging_dir> bundle unbundle <bundle_path> refs/heads/<branch>`.
-///
-/// This unpacks all the objects in the bundle but doesn't create any refs. It
-/// prints the commit ID and name of the given branch, or nothing if the bundle
-/// doesn't contain that branch.
-///
-/// `git bundle unbundle` has no `--quiet` option. It only prints progress if
-/// asked, so anything on stderr is a real error.
-pub(crate) fn build_unbundle_invocation(
+/// Build the `git -C <staging_dir> bundle list-heads <bundle_path>
+/// refs/heads/<branch>` invocation. It prints `<commit> refs/heads/<branch>`, or
+/// nothing if the bundle doesn't have the branch.
+pub(crate) fn build_list_bundle_heads_invocation(
     runtime: &PromoteRuntimeConfig,
     staging_dir: &std::path::Path,
     bundle_path: &std::path::Path,
@@ -1117,7 +1119,42 @@ pub(crate) fn build_unbundle_invocation(
             OsString::from("-C"),
             staging_dir.as_os_str().to_os_string(),
             OsString::from("bundle"),
-            OsString::from("unbundle"),
+            OsString::from("list-heads"),
+            bundle_path.as_os_str().to_os_string(),
+            OsString::from(branch.as_heads_ref()),
+        ],
+        clean_git_config_env(),
+        Vec::new(),
+    )
+}
+
+/// Build the `git -C <staging_dir> fetch <bundle_path> refs/heads/<branch>`
+/// invocation, which unpacks the bundle.
+///
+/// Use `fetch` and not `git bundle unbundle`, because only `fetch` can check the
+/// objects as it unpacks them. The checks refuse files that could attack people who
+/// check them out, such as other spellings of `.git` or a malicious
+/// `.gitmodules`.
+///
+/// A bundle that creates a branch has the whole history of the repository, so
+/// this checks old commits too.
+pub(crate) fn build_unpack_bundle_invocation(
+    runtime: &PromoteRuntimeConfig,
+    staging_dir: &std::path::Path,
+    bundle_path: &std::path::Path,
+    branch: &GitBranchName,
+) -> CleanGitInvocation {
+    CleanGitInvocation::new(
+        runtime.git_program().to_path_buf(),
+        [
+            OsString::from("-C"),
+            staging_dir.as_os_str().to_os_string(),
+            OsString::from("-c"),
+            OsString::from("fetch.fsckObjects=true"),
+            OsString::from("fetch"),
+            OsString::from("--no-tags"),
+            OsString::from("--quiet"),
+            OsString::from("--"),
             bundle_path.as_os_str().to_os_string(),
             OsString::from(branch.as_heads_ref()),
         ],
