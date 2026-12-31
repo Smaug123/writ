@@ -700,6 +700,9 @@ write here: per-run `<root>/<run-id>/stdout.log` and `stderr.log`, pointed at
 by `agent_run_outcome` rows. The host arm reaches it through
 `RunAgentSpawnConfig.log_root`, which is non-optional — a spawn config with
 nowhere to put streams describes a run that could start but never be audited.
+The VM arm writes each file under a temporary name first
+(`private_fs::create_whole_0600`), so if `writd` crashes while saving a guest's
+output, the guest can send it again.
 
 **Default paths.** Every location writ derives from the environment is a
 `DefaultPath` entry in `config::default_paths` — the config file, the audit DB
