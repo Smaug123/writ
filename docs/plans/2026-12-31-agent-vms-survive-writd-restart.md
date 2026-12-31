@@ -139,7 +139,7 @@ Add an optional section to the record, and raise the schema version to 4:
 /// Present once the session can be resumed.
 struct Resumable {
     token_hash: TokenHash, // SHA-256
-    contract: u32,         // VM_HTTP_CONTRACT_VERSION when the VM started
+    contract: u32,         // writd's VM_HTTP_CONTRACT_VERSION when the VM started
     workload: Workload,
 }
 enum Workload { Command, AgentRun(AgentRunId) }
@@ -184,7 +184,10 @@ It returns `Stop` unless all of these are true:
   range
 
 If they are all true but the contract version has changed, it returns `Detach`.
-Resuming would leave an agent that can think but can't push. If the VM turns out to
+Resuming would leave an agent that can think but can't push. (`contract` is the version
+that `writd` had, not one that the guest reported. If the guest was already out of
+date when it started, it couldn't push before the restart either, so resuming it
+doesn't make anything worse.) If the VM turns out to
 have gone, stop the session instead, because there is nothing left to keep.
 
 The pool and port matter because the configuration may have changed. Until now no
@@ -203,7 +206,9 @@ restart is involved.
 The order matters:
 
 1. Load the records and decide what to do with each one.
-2. Stop the sessions that can't continue.
+2. Stop the sessions that can't continue. First delete the `Resumable` section from the
+   record. If stopping one fails, a later start then can't change its mind, for example
+   because the configuration has changed back.
 3. For each session to resume:
    1. Check with `container` that the VM is running on the expected network.
    2. Listen on the recorded port. Don't answer requests yet.
@@ -264,6 +269,8 @@ matter once VMs survive a restart.
   VM has nothing else to do by then, and stopping the session still ends it. Each
   attempt has a time limit as well, in case the broker accepts a connection and then
   never answers.
+- The broker's reply names the run, and `writ-vm` checks it. While `writd` is away,
+  some other program on the host could be listening on that port.
 - List the responses that are final, and retry everything else. For example, 426
   means the contract version is wrong, which won't change. The broker also uses 400
   for an upload that was cut off, which is worth retrying, so give that case a
