@@ -151,7 +151,8 @@ An agent run must not start work before then, or a crash in between would lose t
 work. So `writd` only hands over the prompt after writing this section, and a guest
 that asks for it earlier has to wait. If `writd` crashes after writing the section
 but before handing over the prompt, the run can't start. `writ-vm` then reports that
-it failed (see stage 1).
+it failed (see stage 1). None of this applies to `RunAgent` runs. They never get this
+section, so they get their prompt straight away, as now.
 
 A record without this section is always stopped. That covers old records, VMs that
 were still starting, and `RunAgent` runs, which never get one. No separate rules
@@ -232,6 +233,11 @@ keep its record and carry on. Its audit session has already been closed, so it c
 never be served again. If closing the audit session is what failed, `writd` still
 refuses to start.
 
+A detached agent run still uses memory and may still be working, so it counts towards
+the limit on runs until its VM has gone. The network health monitor only watches
+sessions that `writd` is serving. A detached session may have a closed audit session,
+or a subnet from an old pool.
+
 It also still refuses to start if it can't stop a session that has its own broker VM.
 That broker writes to the audit database directly, so step 4 could mistake a request
 that is still in progress for one that was abandoned.
@@ -255,8 +261,11 @@ matter once VMs survive a restart.
   means the contract version is wrong, which won't change. The broker also uses 400
   for an upload that was cut off, which is worth retrying, so give that case a
   different status.
-- If it can't fetch the prompt or start the agent, it reports a failed run. At the
-  moment the VM waits forever.
+- A run that can't start is reported as failed. At the moment the VM waits forever.
+  This includes failing to fetch the prompt, to start the agent, or to open the
+  development shell in which `writ-vm` itself runs.
+- `writ-vm agent run` also keeps trying when it checks the broker's version, which it
+  does before anything else.
 - Set `CLAUDE_CODE_MAX_RETRIES=300` for Claude, so that it waits longer than two
   minutes for the broker.
 - Increase `VM_HTTP_CONTRACT_VERSION`. Otherwise `writd` could later resume a run
@@ -272,7 +281,9 @@ matter once VMs survive a restart.
   so that the test doesn't need to sleep.
 - Test: a server that is down when the agent finishes gets the result once it is
   back.
-- Test: if the prompt is missing, the server gets a failed result.
+- Test: if the prompt is missing, the agent can't start, or `writ-vm` never runs, the
+  server gets a failed result.
+- Test: `writ-vm agent run` waits for a broker that isn't there yet.
 
 ### Stage 2: make saving a run's output safe to retry
 
@@ -329,7 +340,8 @@ the list to disk instead.
 
 Add the time limits to stopping a session, leave a session detached if stopping it
 fails, and don't give its port or subnet to a new session. This only applies when the
-broker runs on the host.
+broker runs on the host. Count detached runs towards the limit, and stop monitoring
+the network of detached sessions.
 
 **How we know it works**
 
@@ -339,6 +351,8 @@ broker runs on the host.
 - Property: a new session never gets a port that is in a saved record, or a subnet
   that overlaps one, even if the pool has changed since.
 - Test: `writd` still refuses to start if it can't stop a session with a broker VM.
+- Test: with a limit of one, a detached run stops a new run from starting until its VM
+  has gone. Its network never appears in the audit log.
 
 ### Stage 6: record which sessions can be resumed
 
@@ -388,17 +402,18 @@ first new session.
 Resume `Workload::AgentRun` sessions, and start the task that waits for the run and
 then stops its VM.
 
-Each run takes a slot. If the limit was lowered and there aren't enough, the other
-resumed runs continue anyway, because stopping them would lose work, and each waits
-at the front of the queue for a slot. When a run ends, its slot therefore goes to a
-resumed run first, and no new run starts until the total is below the limit.
+Every surviving run counts towards both `max_concurrent_agent_runs` and the limit on
+waiting runs, even if there are now more of them than those limits allow. Stopping
+the extra ones would lose work. No new run is accepted or started until enough of
+them have ended.
 
 **How we know it works**
 
 - Extend the stage 7 property to runs. Each run gets at most one result, and its VM
   is stopped once it has one, even if `writd` crashes between the two.
-- Property: no new run starts while the number of runs, including resumed ones, is at
-  or above the limit. This holds whichever run ends first.
+- Property: no new run starts while the number of runs, including resumed and detached
+  ones, is at or above the limit. This holds for any limits, including ones lower than
+  the number of surviving runs, and whichever run ends first.
 
 ### Stage 9: prove it on a real VM
 
