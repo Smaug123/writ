@@ -150,8 +150,8 @@ enum Workload { Command, AgentRun(AgentRunId) }
 An agent run must not start work before then, or a crash in between would lose that
 work. So `writd` only hands over the prompt after writing this section, and a guest
 that asks for it earlier has to wait. If `writd` crashes after writing the section
-but before handing over the prompt, the run can't start. `writ-vm` then reports that
-it failed (see stage 1). None of this applies to `RunAgent` runs. They never get this
+but before handing over the prompt, the run can't start. The guest then abandons it
+(see stage 1). None of this applies to `RunAgent` runs. They never get this
 section, so they get their prompt straight away, as now.
 
 A record without this section is always stopped. That covers old records, VMs that
@@ -195,9 +195,13 @@ session has outlived the configuration it started with. In particular, `writd`
 avoids overlapping subnets by comparing their index within the pool, which only
 works if every session uses the same pool.
 
-Stop all VMs before changing the subnet pool in the firewall helper's own policy file.
+Stop all VMs before changing `state_dir`, or turning off agent VMs in the
+configuration. `writd` only looks for records in the directory that is configured now,
+so it wouldn't know about the old VMs.
+
+Also stop them before changing the subnet pool in the firewall helper's own policy file.
 The helper refuses to touch rules for a subnet outside its pool, so it couldn't clean
-up after the old VMs. That is already true today.
+up after the old VMs. Both of these are already true today.
 
 New requests from a resumed session follow the new configuration. For example, if you
 remove a repository from `writable_repos` and restart, an agent can no longer get
@@ -261,7 +265,7 @@ that is still in progress for one that was abandoned.
 Each stage updates `docs/design/architecture.md` for the behaviour that it changes.
 
 Stages 1 to 5 don't depend on each other. Stage 5 is worth having even if we go no
-further, and so is the part of stage 1 that reports a failed run. The others only
+further, and so is the part of stage 1 that abandons a run. The others only
 matter once VMs survive a restart.
 
 ### Stage 1: make the guest keep trying to report its result
@@ -273,15 +277,20 @@ matter once VMs survive a restart.
   VM has nothing else to do by then, and stopping the session still ends it. Each
   attempt has a time limit as well, in case the broker accepts a connection and then
   never answers.
-- The broker's reply names the run, and `writ-vm` checks it. While `writd` is away,
-  some other program on the host could be listening on that port.
+- The broker puts its contract version in every reply, and `writ-vm` ignores replies
+  without one. While `writd` is away, some other program on the host could be listening
+  on that port.
 - List the responses that are final, and retry everything else. For example, 426
   means the contract version is wrong, which won't change. The broker also uses 400
   for an upload that was cut off, which is worth retrying, so give that case a
   different status.
-- A run that can't start is reported as failed. At the moment the VM waits forever.
-  This includes failing to fetch the prompt, to start the agent, or to open the
-  development shell in which `writ-vm` itself runs.
+- If a run won't have a result, the guest tells the broker to abandon it, and the
+  broker logs the reason and closes the session. That stops the VM. At the moment it
+  would wait forever. The guest does this after every run that ended without a result,
+  whether it couldn't fetch the prompt, start the agent or open the development shell,
+  or because the broker rejected the result.
+- Don't record such a run as failed. The agent may never have run, and `RunAgent` would
+  sign that as the agent's work.
 - `writ-vm agent run` also keeps trying when it checks the broker's version, which it
   does before anything else.
 - Set `CLAUDE_CODE_MAX_RETRIES=300` for Claude, so that it waits longer than two
@@ -299,8 +308,8 @@ matter once VMs survive a restart.
   so that the test doesn't need to sleep.
 - Test: a server that is down, or that stops answering, when the agent finishes gets
   the result once it is back.
-- Test: if the prompt is missing, the agent can't start, or `writ-vm` never runs, the
-  server gets a failed result.
+- Test: if the agent can't start, or `writ-vm` never runs, the session closes without a
+  result. If there is already a result, nothing changes.
 - Test: `writ-vm agent run` waits for a broker that isn't there yet.
 
 ### Stage 2: make saving a run's output safe to retry
@@ -376,8 +385,9 @@ the network of detached sessions.
 
 ### Stage 6: record which sessions can be resumed
 
-**Depends on**: stages 3 and 4. A session that started before stage 4 would have the
-old Nix settings, so it must not be recorded as one that can be resumed.
+**Depends on**: stages 2, 3 and 4. A session that started before stage 4 would have the
+old Nix settings, and a crash before stage 2 could leave a half-written result. Neither
+must be recorded as a session that can be resumed.
 
 Add `Resumable` and schema version 4, write it when setup succeeds, and hold back the
 prompt until then. `writd` still stops every session when it starts.
