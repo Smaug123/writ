@@ -176,7 +176,8 @@ It returns `Stop` unless all of these are true:
 
 - the record has a `Resumable` section
 - the audit session exists and is open
-- the run, if there is one, has no recorded result
+- the run, if there is one, is in the audit log under the same session, and has no
+  recorded result
 - the broker runs on the host, and the IPv6 mode is `ipv4_only_no_guest_ipv6`, both
   in the record and in the current configuration
 - the subnet pool is the one configured now, and the port is in the configured
@@ -226,15 +227,19 @@ broker. `writd` already avoids subnets that have a saved record, but it compares
 their index in the pool. If the pool has changed, the same subnet can have a
 different index, so compare the addresses instead.
 
-One stuck VM must not keep the others offline, so every command in steps 2 and 3
-needs a time limit, and has to be killed when it runs out. If stopping a session
+One stuck VM must not keep the others offline. Steps 2 and 3 therefore have a time
+limit for each session as a whole, because stopping one can take dozens of commands.
+When the time runs out, kill the command that is running. If stopping a session
 fails, `writd` currently refuses to start. Instead, leave that session detached,
 keep its record and carry on. Its audit session has already been closed, so it can
 never be served again. If closing the audit session is what failed, `writd` still
 refuses to start.
 
 A detached agent run still uses memory and may still be working, so it counts towards
-the limit on runs until its VM has gone. The network health monitor only watches
+the limit on runs until its VM has gone. That may happen without `writd` noticing, or
+may already have happened, if only removing the network failed. So `writd` regularly
+asks `container` whether the VM still exists. Once it has gone, the run stops
+counting, but its record stays until everything else has been cleaned up. The network health monitor only watches
 sessions that `writd` is serving. A detached session may have a closed audit session,
 or a subnet from an old pool.
 
@@ -256,7 +261,9 @@ matter once VMs survive a restart.
 
 - `writ-vm` retries when it can't connect or gets a response that might be
   temporary. It waits longer each time, up to 30 seconds, and doesn't give up. The
-  VM has nothing else to do by then, and stopping the session still ends it.
+  VM has nothing else to do by then, and stopping the session still ends it. Each
+  attempt has a time limit as well, in case the broker accepts a connection and then
+  never answers.
 - List the responses that are final, and retry everything else. For example, 426
   means the contract version is wrong, which won't change. The broker also uses 400
   for an upload that was cut off, which is worth retrying, so give that case a
@@ -279,8 +286,8 @@ matter once VMs survive a restart.
   the same result each time, stops at the first final response, and never waits
   more than 30 seconds. Test this with a pure function that chooses the next step,
   so that the test doesn't need to sleep.
-- Test: a server that is down when the agent finishes gets the result once it is
-  back.
+- Test: a server that is down, or that stops answering, when the agent finishes gets
+  the result once it is back.
 - Test: if the prompt is missing, the agent can't start, or `writ-vm` never runs, the
   server gets a failed result.
 - Test: `writ-vm agent run` waits for a broker that isn't there yet.
@@ -345,14 +352,16 @@ the network of detached sessions.
 
 **How we know it works**
 
-- Test: with one session whose `container` command never returns, `writd` still
-  starts, stops the others and lists that one as detached. The command is killed.
+- Test: with one session for which every `container` command hangs, `writd` still
+  starts within that session's time limit, stops the others and lists that one as
+  detached. No command is left running.
 - Test: if the audit session can't be closed, `writd` refuses to start.
 - Property: a new session never gets a port that is in a saved record, or a subnet
   that overlaps one, even if the pool has changed since.
 - Test: `writd` still refuses to start if it can't stop a session with a broker VM.
 - Test: with a limit of one, a detached run stops a new run from starting until its VM
-  has gone. Its network never appears in the audit log.
+  has gone, even if its network can't be removed. Its network never appears in the
+  audit log.
 
 ### Stage 6: record which sessions can be resumed
 
