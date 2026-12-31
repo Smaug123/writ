@@ -75,6 +75,56 @@ pub fn write_new_0600(path: &Path, contents: &[u8]) -> io::Result<()> {
     file.sync_all()
 }
 
+/// Create a file with mode `0600` that holds all of `contents` from the moment it
+/// appears at `path`. If the process dies partway through, there is either no file
+/// at `path` or a complete one, so the caller can simply try again.
+///
+/// Returns [`io::ErrorKind::AlreadyExists`] if anything is already at `path`.
+///
+/// The contents are first written to a file next to `path`, whose name ends in
+/// `.partial`. A crash can leave that file behind, and the next attempt removes it.
+/// Two callers must not create the same `path` at the same time.
+pub fn create_whole_0600(path: &Path, contents: &[u8]) -> io::Result<()> {
+    use std::io::Write as _;
+    create_whole_with(path, |file| file.write_all(contents))
+}
+
+fn create_whole_with(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut partial = path.as_os_str().to_owned();
+    partial.push(".partial");
+    let partial = Path::new(&partial);
+
+    // Delete an old partial file. Don't truncate it. If the last attempt died just
+    // after `hard_link`, it is the same file as the one at `path`.
+    remove_file_if_present(partial)?;
+    // `hard_link` checks this too. Checking first means that repeating a finished
+    // write doesn't need space for a second copy.
+    if fs::symlink_metadata(path).is_ok() {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    let mut file = create_new_0600(partial)?;
+    write(&mut file)?;
+    file.sync_all()?;
+
+    // Unlike a rename, this fails if there is already a file at `path`.
+    let linked = fs::hard_link(partial, path);
+    remove_file_if_present(partial)?;
+    linked?;
+
+    let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty());
+    File::open(parent.unwrap_or(Path::new(".")))?.sync_all()
+}
+
+fn remove_file_if_present(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
 /// Create or truncate a file, set its mode to `0600` and write `contents`. For
 /// example, a retried launch can replace an earlier token. This does not sync the
 /// file.
@@ -161,6 +211,81 @@ mod tests {
             write_0600(&rewritten, &second).unwrap();
             prop_assert_eq!(mode_of(&rewritten), 0o600);
             prop_assert_eq!(fs::read(&rewritten).unwrap(), second.clone());
+        }
+    }
+
+    /// Everything that [`create_whole_0600`] can leave behind when it dies.
+    #[derive(Clone, Copy, Debug)]
+    enum Crash {
+        /// It had written this much of the contents.
+        WhileWriting(prop::sample::Index),
+        /// The complete file was in place, but the partial one was still there.
+        BeforeCleaningUp,
+    }
+
+    proptest! {
+        /// Whenever the process dies, there is no incomplete file at `path`, and
+        /// trying again works.
+        #[test]
+        fn a_whole_file_survives_a_crash_at_any_point(
+            contents in proptest::collection::vec(any::<u8>(), 0..512),
+            crashes in proptest::collection::vec(
+                prop_oneof![
+                    any::<prop::sample::Index>().prop_map(Crash::WhileWriting),
+                    Just(Crash::BeforeCleaningUp),
+                ],
+                0..4,
+            ),
+        ) {
+            use std::io::Write as _;
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("whole");
+            let partial = tmp.path().join("whole.partial");
+
+            for crash in crashes {
+                match crash {
+                    Crash::WhileWriting(at) => {
+                        let written = &contents[..at.index(contents.len() + 1)];
+                        create_whole_with(&path, |file| {
+                            file.write_all(written)?;
+                            Err(io::Error::other("the process died"))
+                        })
+                        .unwrap_err();
+                    }
+                    Crash::BeforeCleaningUp => {
+                        if !path.exists() {
+                            create_whole_0600(&path, &contents).unwrap();
+                        }
+                        let _ = fs::remove_file(&partial);
+                        fs::hard_link(&path, &partial).unwrap();
+                    }
+                }
+                if path.exists() {
+                    prop_assert_eq!(fs::read(&path).unwrap(), contents.clone());
+                }
+            }
+
+            match create_whole_0600(&path, &contents) {
+                Ok(()) => {}
+                Err(err) => prop_assert_eq!(err.kind(), io::ErrorKind::AlreadyExists),
+            }
+            prop_assert_eq!(fs::read(&path).unwrap(), contents);
+            prop_assert_eq!(mode_of(&path), 0o600);
+            prop_assert!(!partial.exists());
+        }
+
+        /// A second file never replaces the first.
+        #[test]
+        fn a_whole_file_is_never_replaced(
+            first in proptest::collection::vec(any::<u8>(), 0..64),
+            second in proptest::collection::vec(any::<u8>(), 0..64),
+        ) {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("whole");
+            create_whole_0600(&path, &first).unwrap();
+            let refused = create_whole_with(&path, |_| panic!("no need to write {second:?}"));
+            prop_assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+            prop_assert_eq!(fs::read(&path).unwrap(), first);
         }
     }
 
