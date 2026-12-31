@@ -216,6 +216,15 @@ const GUEST_CONTRACT_HISTORY: &[GuestContractRow] = &[
         route_digest: "b82730d9647e75dd51d317f8185bf00c6df1d254b65af4a500eeceb9b94dad04",
         broker_protocol_version: 7,
     },
+    GuestContractRow {
+        // v6: `writ-vm` keeps trying to report the result of a run, and reports
+        // runs that couldn't start. An older `writ-vm` tries once, so a run could
+        // be lost if the broker was away at that moment. The routes are the same
+        // as in v5, but a request body that never fully arrives now gets a 408,
+        // which `writ-vm` retries.
+        route_digest: "b82730d9647e75dd51d317f8185bf00c6df1d254b65af4a500eeceb9b94dad04",
+        broker_protocol_version: 8,
+    },
 ];
 
 struct GuestContractRow {
@@ -359,7 +368,7 @@ fn broker_contract_fingerprint_is_pinned() {
     assert_eq!(
         fingerprint,
         "broker-cli-flags: --config --session-spec --bearer-token-file\n\
-         ready-doc: {\"protocol_version\":7,\"broker_port\":18080,\"writd_build\":\"pinned\"}",
+         ready-doc: {\"protocol_version\":8,\"broker_port\":18080,\"writd_build\":\"pinned\"}",
         "the host↔broker contract changed. Update this snapshot AND bump \
          BROKER_PROTOCOL_VERSION (and rebuild the broker image)."
     );

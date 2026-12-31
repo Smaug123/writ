@@ -212,7 +212,7 @@ impl AgentRunOutcomeEffect {
         // upload could finish after this lookup, so `resume_effect` checks again
         // when it claims the run.
         match audit.get_agent_run_outcome(run_id) {
-            Ok(Some(_)) => return AgentRunOutcomeAdmission::Answered(ok()),
+            Ok(Some(_)) => return AgentRunOutcomeAdmission::Answered(accepted(run_id)),
             Ok(None) => {}
             Err(err) => {
                 return AgentRunOutcomeAdmission::Answered(audit_read_failed(
@@ -274,7 +274,9 @@ impl BrokeredEffect for AgentRunOutcomeEffect {
                 ResumeEffectError::NotBegun => AcquireFailure::Answered(not_found()),
                 // Another upload finished during admission. The outcome is
                 // durable, so this retry can succeed without writing it again.
-                ResumeEffectError::AlreadyCompleted => AcquireFailure::Answered(ok()),
+                ResumeEffectError::AlreadyCompleted => {
+                    AcquireFailure::Answered(accepted(self.run_id))
+                }
                 // A concurrent upload may yet fail. Tell the guest to retry
                 // instead of promising that the result has been recorded.
                 ResumeEffectError::AlreadyClaimed => {
@@ -289,12 +291,14 @@ impl BrokeredEffect for AgentRunOutcomeEffect {
 
     async fn perform(self) -> EffectCompletion<Self> {
         let AgentRunOutcomeEffect {
-            upload, log_root, ..
+            run_id,
+            upload,
+            log_root,
         } = self;
         match materialize_agent_run_outcome_upload(upload, &log_root) {
             Ok(outcome) => EffectCompletion::Buffered {
                 outcome,
-                response: ok(),
+                response: accepted(run_id),
             },
             // The upload was rejected, or its logs could not be written: there is
             // no truthful outcome for this run, so abandon rather than fabricate
@@ -319,8 +323,9 @@ impl BrokeredEffect for AgentRunOutcomeEffect {
     }
 }
 
-fn ok() -> VmHttpResponse {
-    VmHttpResponse::text(VmHttpStatus::Ok, "ok")
+/// Name the run, so that the guest can tell this from a reply by some other program.
+fn accepted(run_id: AgentRunId) -> VmHttpResponse {
+    VmHttpResponse::text(VmHttpStatus::Ok, run_id.to_string())
 }
 
 fn not_found() -> VmHttpResponse {
@@ -352,6 +357,10 @@ fn materialize_agent_run_outcome_upload(
             "agent run log root is invalid",
         ));
     }
+    // Check everything before writing anything. If the broker rejects a result, the
+    // guest reports a failure instead, and that report has its own output to save.
+    let stdout = check_agent_run_stream(&upload.stdout)?;
+    let stderr = check_agent_run_stream(&upload.stderr)?;
     let run_dir = log_root.join(upload.run_id.to_string());
     writ_core::private_fs::create_dir_all_0700(&run_dir).map_err(|err| {
         tracing::error!(
@@ -369,8 +378,8 @@ fn materialize_agent_run_outcome_upload(
     })?;
     let stdout_path = run_dir.join("stdout.log");
     let stderr_path = run_dir.join("stderr.log");
-    let stdout = materialize_agent_run_stream(upload.stdout, &stdout_path)?;
-    let stderr = materialize_agent_run_stream(upload.stderr, &stderr_path)?;
+    let stdout = save_agent_run_stream(upload.stdout, &stdout, &stdout_path)?;
+    let stderr = save_agent_run_stream(upload.stderr, &stderr, &stderr_path)?;
     Ok(AgentRunOutcome {
         run_id: upload.run_id,
         // Widening, not trusting: the guest's enum has no `TimedOut` to widen
@@ -383,10 +392,8 @@ fn materialize_agent_run_outcome_upload(
     })
 }
 
-fn materialize_agent_run_stream(
-    upload: AgentRunStreamUpload,
-    path: &Path,
-) -> Result<AgentRunStreamSummary, VmHttpResponse> {
+/// Decode a stream and check that the guest's description of it is consistent.
+fn check_agent_run_stream(upload: &AgentRunStreamUpload) -> Result<Vec<u8>, VmHttpResponse> {
     let retained = {
         use base64::Engine as _;
         base64::engine::general_purpose::STANDARD
@@ -432,8 +439,16 @@ fn materialize_agent_run_stream(
             "untruncated outcome stream hash mismatch",
         ));
     }
+    Ok(retained)
+}
 
-    write_private_file(path, &retained).map_err(|err| {
+/// Save a stream that has passed [`check_agent_run_stream`].
+fn save_agent_run_stream(
+    upload: AgentRunStreamUpload,
+    retained: &[u8],
+    path: &Path,
+) -> Result<AgentRunStreamSummary, VmHttpResponse> {
+    write_private_file(path, retained).map_err(|err| {
         tracing::error!(
             target: AUDIT_WRITE_FAILURE_TARGET,
             kind = "agent_run_log_stream",
@@ -461,7 +476,7 @@ fn materialize_agent_run_stream(
     // it cannot disagree with the bytes on disk.
     Ok(AgentRunStreamCapture {
         path: path.to_path_buf(),
-        retained_byte_len: retained_len,
+        retained_byte_len: retained.len() as u64,
         retained_sha256_hex: upload.retained_sha256_hex,
         full_byte_len: upload.byte_len,
         full_sha256_hex: upload.sha256_hex,
@@ -616,6 +631,59 @@ mod tests {
             !outcome.outcome.stderr.stopped_at_deadline,
             "the other stream ended normally and must not inherit the flag"
         );
+    }
+
+    /// The guest reports a failure if the broker rejects a run's output. That only works
+    /// if the rejected output left nothing on disk.
+    #[tokio::test]
+    async fn a_failure_can_be_reported_after_the_output_was_rejected() {
+        let github = MockServer::start().await;
+        let (state, session) = broker_with_open_session(&github, loopback_host());
+        let run_id: AgentRunId = "00000000-0000-0000-0000-000000000410".parse().unwrap();
+        state
+            .audit
+            .record_agent_run(&crate::audit::AgentRunAuditRecord {
+                run_id,
+                session_id: session.session_id(),
+                requested_at: UnixMillis::now(),
+                agent_kind: crate::core::AgentKind::Claude,
+                prompt: AgentPrompt::new("prompt").summary(),
+                correlation_id: None,
+                purpose: None,
+            })
+            .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let service =
+            VmHttpAgentRunService::new(Arc::clone(&state), temp.path().join("agent-runs"));
+        let stream = |text: &[u8], byte_len: u64| AgentRunStreamUpload {
+            byte_len,
+            sha256_hex: crate::agent_run::sha256_hex(text),
+            truncated: byte_len > text.len() as u64,
+            stopped_at_deadline: false,
+            retained_sha256_hex: crate::agent_run::sha256_hex(text),
+            retained_base64: base64::engine::general_purpose::STANDARD.encode(text),
+        };
+        let upload = async |stdout, stderr| {
+            let upload = VmAgentRunOutcomeUpload {
+                run_id,
+                status: crate::agent_run::GuestReportedRunStatus::Failed,
+                exit_code: 1,
+                stdout,
+                stderr,
+            };
+            let body = serde_json::to_vec(&upload).unwrap();
+            route_agent_run_outcome_request(run_id, session.session_id(), &body, &service)
+                .await
+                .into_buffered()
+                .status
+        };
+
+        let too_long = MAX_AGENT_RUN_STREAM_AUDIT_BYTES + 1;
+        let rejected = upload(stream(b"output", 6), stream(b"errors", too_long)).await;
+        assert_eq!(rejected, VmHttpStatus::BadRequest);
+
+        let reported = upload(stream(b"", 0), stream(b"the output was too long", 23)).await;
+        assert_eq!(reported, VmHttpStatus::Ok);
     }
 
     /// An upload from a guest binary older than `stopped_at_deadline` must still
@@ -912,7 +980,7 @@ mod tests {
         let response = broker_effect(&state.audit, stale).await.into_buffered();
 
         assert_eq!(response.status, VmHttpStatus::Ok);
-        assert_eq!(response.body, b"ok");
+        assert_eq!(response.body, run_id.to_string().as_bytes());
         assert!(
             !temp
                 .path()

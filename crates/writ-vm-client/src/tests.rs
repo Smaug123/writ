@@ -27,43 +27,47 @@ async fn serve_once(response: String) -> (String, Arc<Mutex<String>>) {
     let captured_for_task = Arc::clone(&captured);
     tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
-        let mut request = Vec::new();
-        let mut buf = [0u8; 256];
-        loop {
-            let read = stream.read(&mut buf).await.unwrap();
-            if read == 0 {
-                break;
-            }
-            request.extend_from_slice(&buf[..read]);
-            if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                let header = String::from_utf8_lossy(&request);
-                let content_length = header
-                    .lines()
-                    .find_map(|line| {
-                        line.strip_prefix("content-length: ")
-                            .or_else(|| line.strip_prefix("Content-Length: "))
-                    })
-                    .and_then(|value| value.trim().parse::<usize>().ok())
-                    .unwrap_or(0);
-                let body_start = request
-                    .windows(4)
-                    .position(|window| window == b"\r\n\r\n")
-                    .unwrap()
-                    + 4;
-                while request.len() < body_start + content_length {
-                    let read = stream.read(&mut buf).await.unwrap();
-                    if read == 0 {
-                        break;
-                    }
-                    request.extend_from_slice(&buf[..read]);
-                }
-                break;
-            }
-        }
-        *captured_for_task.lock().unwrap() = String::from_utf8_lossy(&request).into_owned();
+        *captured_for_task.lock().unwrap() = read_request(&mut stream).await;
         stream.write_all(response.as_bytes()).await.unwrap();
     });
     (format!("http://{addr}/"), captured)
+}
+
+async fn read_request(stream: &mut tokio::net::TcpStream) -> String {
+    let mut request = Vec::new();
+    let mut buf = [0u8; 256];
+    loop {
+        let read = stream.read(&mut buf).await.unwrap();
+        if read == 0 {
+            break;
+        }
+        request.extend_from_slice(&buf[..read]);
+        if request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let header = String::from_utf8_lossy(&request);
+            let content_length = header
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("content-length: ")
+                        .or_else(|| line.strip_prefix("Content-Length: "))
+                })
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let body_start = request
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+                .unwrap()
+                + 4;
+            while request.len() < body_start + content_length {
+                let read = stream.read(&mut buf).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buf[..read]);
+            }
+            break;
+        }
+    }
+    String::from_utf8_lossy(&request).into_owned()
 }
 
 fn http_response(status: &str, content_type: &str, body: &[u8]) -> String {
@@ -365,7 +369,12 @@ async fn upload_agent_run_outcome_posts_stream_metadata_and_retained_bytes() {
             stopped_at_deadline: false,
         },
     };
-    let (broker_url, captured) = serve_once(http_response("200 OK", "text/plain", b"ok")).await;
+    let (broker_url, captured) = serve_once(http_response(
+        "200 OK",
+        "text/plain",
+        run_id.to_string().as_bytes(),
+    ))
+    .await;
     let config = VmClientConfig::new(broker_url, "writ-vm-secret").unwrap();
 
     upload_agent_run_outcome(&config, &outcome).await.unwrap();
@@ -388,6 +397,145 @@ async fn upload_agent_run_outcome_posts_stream_metadata_and_retained_bytes() {
         "{request}"
     );
     assert!(!request.contains("Hello from Claude"), "{request}");
+}
+
+/// What a fake broker does with one request.
+enum Broker {
+    /// Close the connection without replying, as if writd had been killed.
+    Dies,
+    /// Keep the connection open but never reply.
+    Hangs,
+    /// Send this status and body.
+    Replies(&'static str, &'static str),
+}
+
+/// Serve one connection for each entry in `script`, and return each request's body.
+async fn serve_script(script: Vec<Broker>) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let served = tokio::spawn(async move {
+        let mut bodies = Vec::new();
+        let mut hanging = Vec::new();
+        for step in script {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut stream).await;
+            bodies.push(request.split_once("\r\n\r\n").unwrap().1.to_string());
+            match step {
+                Broker::Dies => {}
+                Broker::Hangs => hanging.push(stream),
+                Broker::Replies(status, body) => {
+                    let reply = http_response(status, "text/plain", body.as_bytes());
+                    stream.write_all(reply.as_bytes()).await.unwrap();
+                }
+            }
+        }
+        bodies
+    });
+    (url, served)
+}
+
+/// Restarting writd while a guest reports its result must not lose the result.
+#[tokio::test]
+async fn a_result_is_sent_again_until_the_broker_accepts_it() {
+    let (url, served) = serve_script(vec![
+        Broker::Dies,
+        Broker::Replies("503 Busy", ""),
+        // Another program has taken the port.
+        Broker::Replies("200 OK", "welcome"),
+        Broker::Replies("200 OK", "00000000-0000-0000-0000-000000000504"),
+    ])
+    .await;
+    let config = VmClientConfig::new(url, "writ-vm-secret").unwrap();
+    let run_id: AgentRunId = "00000000-0000-0000-0000-000000000504".parse().unwrap();
+
+    report_failed_agent_run(&config, run_id, "no agent")
+        .await
+        .unwrap();
+
+    let bodies = served.await.unwrap();
+    assert!(bodies[0].contains(r#""status":"failed""#), "{}", bodies[0]);
+    assert!(bodies.iter().all(|body| *body == bodies[0]));
+}
+
+/// A broken connection can look open, so an attempt that gets no answer has to end.
+#[tokio::test]
+async fn a_result_is_sent_again_if_the_broker_never_answers() {
+    let (url, served) = serve_script(vec![
+        Broker::Hangs,
+        Broker::Replies("200 OK", "00000000-0000-0000-0000-000000000506"),
+    ])
+    .await;
+    let mut config = VmClientConfig::new(url, "writ-vm-secret").unwrap();
+    config.attempt_timeout = Duration::from_millis(500);
+    let run_id: AgentRunId = "00000000-0000-0000-0000-000000000506".parse().unwrap();
+
+    report_failed_agent_run(&config, run_id, "no agent")
+        .await
+        .unwrap();
+
+    assert_eq!(served.await.unwrap().len(), 2);
+}
+
+/// An answer about the request itself won't change, so there's no point in repeating
+/// the request.
+#[tokio::test]
+async fn a_result_that_the_broker_refuses_is_sent_once() {
+    let (url, served) = serve_script(vec![Broker::Replies("410 Gone", "")]).await;
+    let config = VmClientConfig::new(url, "writ-vm-secret").unwrap();
+    let run_id: AgentRunId = "00000000-0000-0000-0000-000000000505".parse().unwrap();
+
+    let error = report_failed_agent_run(&config, run_id, "no agent")
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(error, VmClientError::BrokerHttp { status: 410, .. }),
+        "{error}"
+    );
+    assert_eq!(served.await.unwrap().len(), 1);
+}
+
+proptest! {
+    #[test]
+    fn retries_slow_down_but_never_wait_more_than_30_seconds(failed_attempts in 1u32..) {
+        let delay = retry_delay(failed_attempts);
+        prop_assert!(delay >= Duration::from_secs(1));
+        prop_assert!(delay <= Duration::from_secs(30));
+        prop_assert!(retry_delay(failed_attempts.saturating_add(1)) >= delay);
+    }
+
+    /// The client stops at the first answer that is final, and not before.
+    #[test]
+    fn the_first_final_answer_ends_the_retries(
+        statuses in prop::collection::vec(
+            prop::sample::select(vec![200u16, 400, 401, 403, 404, 408, 409, 410, 426, 500, 502, 503]),
+            0..12,
+        ),
+    ) {
+        let mut answers = statuses.clone();
+        answers.push(200);
+        let is_final = |status: &u16| [200, 400, 401, 404, 410, 426].contains(status);
+        let expected = answers.iter().position(is_final).unwrap();
+
+        let mut attempts = 0;
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let answer = runtime.block_on(until_answered(|_| Duration::ZERO, async || {
+            let status = answers[attempts];
+            attempts += 1;
+            match status {
+                200 => Ok(()),
+                status => Err(VmClientError::BrokerHttp { status, message: String::new() }),
+            }
+        }));
+
+        prop_assert_eq!(attempts, expected + 1);
+        let status = match answer {
+            Ok(()) => 200,
+            Err(VmClientError::BrokerHttp { status, .. }) => status,
+            Err(other) => panic!("{other}"),
+        };
+        prop_assert_eq!(status, answers[expected]);
+    }
 }
 
 /// If the guest keeps only part of a stream, the full stream and the upload have
@@ -422,7 +570,12 @@ async fn upload_agent_run_outcome_reports_the_whole_stream_and_sends_only_what_i
             stopped_at_deadline: false,
         },
     };
-    let (broker_url, captured) = serve_once(http_response("200 OK", "text/plain", b"ok")).await;
+    let (broker_url, captured) = serve_once(http_response(
+        "200 OK",
+        "text/plain",
+        run_id.to_string().as_bytes(),
+    ))
+    .await;
     let config = VmClientConfig::new(broker_url, "writ-vm-secret").unwrap();
 
     upload_agent_run_outcome(&config, &outcome).await.unwrap();
@@ -1896,7 +2049,7 @@ async fn every_broker_request_the_guest_originates_declares_its_contract_version
         let outcome = sample_agent_run_outcome(dir.path(), sample_run_id);
         observed.insert(
             capture_originated_request(
-                http_response("200 OK", "application/json", b"{}"),
+                http_response("200 OK", "text/plain", sample_run_id.to_string().as_bytes()),
                 |config| async move {
                     upload_agent_run_outcome(&config, &outcome).await.unwrap();
                 },
@@ -1932,7 +2085,10 @@ where
     let (broker_url, captured) = serve_once(response).await;
     let config = VmClientConfig::new(broker_url, "writ-vm-secret").unwrap();
 
-    drive(config).await;
+    // Some operations retry forever if they don't recognise the reply.
+    tokio::time::timeout(Duration::from_secs(30), drive(config))
+        .await
+        .expect("the client should accept this reply");
 
     let request = captured.lock().unwrap().clone();
     let lower = request.to_ascii_lowercase();

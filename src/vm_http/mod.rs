@@ -281,6 +281,8 @@ pub(super) enum VmHttpStatus {
     Forbidden,
     NotFound,
     MethodNotAllowed,
+    /// The body didn't arrive in full. The guest can try again.
+    RequestTimeout,
     Conflict,
     Gone,
     UpgradeRequired,
@@ -1254,7 +1256,7 @@ where
     let limited = Limited::new(body, max_bytes);
     match tokio::time::timeout(read_timeout, limited.collect()).await {
         Err(_) => Err(VmHttpResponse::text(
-            VmHttpStatus::BadRequest,
+            VmHttpStatus::RequestTimeout,
             "incomplete request body",
         )),
         Ok(Ok(collected)) => Ok(collected.to_bytes().to_vec()),
@@ -1269,7 +1271,7 @@ where
                 ))
             } else {
                 Err(VmHttpResponse::text(
-                    VmHttpStatus::BadRequest,
+                    VmHttpStatus::RequestTimeout,
                     "incomplete request body",
                 ))
             }
@@ -1660,6 +1662,7 @@ impl VmHttpStatus {
             Self::Forbidden => 403,
             Self::NotFound => 404,
             Self::MethodNotAllowed => 405,
+            Self::RequestTimeout => 408,
             Self::Conflict => 409,
             Self::Gone => 410,
             Self::UpgradeRequired => 426,
@@ -1679,6 +1682,7 @@ impl VmHttpStatus {
             403 => Self::Forbidden,
             404 => Self::NotFound,
             405 => Self::MethodNotAllowed,
+            408 => Self::RequestTimeout,
             409 => Self::Conflict,
             410 => Self::Gone,
             422 => Self::UnprocessableContent,

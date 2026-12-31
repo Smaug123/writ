@@ -10,14 +10,15 @@ use std::path::{Path, PathBuf};
 use clap::{Parser, Subcommand};
 
 use writ::agent_run::{
-    AgentProcessPlan, AgentPrompt, AgentRunId, AgentRunTerminalStatus, run_agent_process,
+    AgentProcessPlan, AgentRunCapture, AgentRunId, AgentRunTerminalStatus, run_agent_process,
 };
 use writ::core::AgentKind;
 use writ::vm_client::{
     VM_BROKER_TOKEN_ENV, VM_BROKER_URL_ENV, VM_NIX_PREWARM_URL_ENV, VmClientConfig,
     VmClientConfigError, VmGitCloneCommand, VmGitPushCommand, VmWorkspaceInitCommand,
     clone_from_broker, fetch_agent_run_config, get_session_json, init_workspace_from_broker,
-    push_to_broker, upload_agent_run_outcome, verify_broker_contract,
+    push_to_broker, report_failed_agent_run, upload_agent_run_outcome, verify_broker_contract,
+    wait_for_broker_contract,
 };
 use writ::vm_git::{
     GitBranchName, GitCloneRef, GitCloneRepo, GitObjectId, WorkspaceWarmMode,
@@ -144,6 +145,16 @@ enum AgentCmd {
         #[arg(long, hide = true)]
         fake_agent: Option<PathBuf>,
     },
+    /// Tell the host that a run failed, unless the run already has a result. The host
+    /// runs this if `agent run` couldn't start or didn't finish.
+    ReportFailure {
+        #[arg(long)]
+        run_id: String,
+        /// Send the end of this file along with the reason.
+        #[arg(long)]
+        log: Option<PathBuf>,
+        reason: String,
+    },
     /// Run the agent's interactive interface in this terminal and directory.
     /// `writ agent interactive` on the host runs this.
     Interactive {
@@ -178,8 +189,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Refuse a stale image *before* any real work. `session` is exempt on
     // purpose: it is the diagnostic that shows what the broker reports, and a
     // tool for inspecting a mismatch must keep working during one.
-    if !matches!(args.cmd, Cmd::Session) {
-        verify_broker_contract(&config).await?;
+    //
+    // The host waits for a run to report its result, so a run has to wait for the
+    // broker. Anything else can fail and be tried again.
+    match &args.cmd {
+        Cmd::Session => {}
+        Cmd::Agent {
+            action: AgentCmd::Run { .. } | AgentCmd::ReportFailure { .. },
+        } => wait_for_broker_contract(&config).await?,
+        _ => verify_broker_contract(&config).await?,
     }
 
     match args.cmd {
@@ -261,16 +279,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 fake_agent,
             } => {
                 let run_id = parse_agent_run_id(&run_id)?;
-                let (prompt, model) = fetch_agent_run_config(&config, run_id).await?;
-                run_stage_agent(
-                    agent,
-                    run_id,
-                    &prompt,
-                    &model,
-                    &config,
-                    fake_agent.as_deref(),
-                )
-                .await?;
+                run_stage_agent(agent, run_id, &config, fake_agent.as_deref()).await?;
+            }
+            AgentCmd::ReportFailure {
+                run_id,
+                log,
+                reason,
+            } => {
+                let run_id = parse_agent_run_id(&run_id)?;
+                let reason = match log {
+                    Some(log) => format!("{reason}\n{}", end_of_log(&log)),
+                    None => reason,
+                };
+                report_failed_agent_run(&config, run_id, &reason).await?;
             }
             AgentCmd::Interactive { agent, model } => {
                 use std::os::unix::process::CommandExt;
@@ -327,27 +348,61 @@ fn parse_agent_run_id(raw: &str) -> Result<AgentRunId, Box<dyn std::error::Error
         .map_err(|error| format!("invalid agent run ID {raw:?}: {error}").into())
 }
 
+/// The last part of a log, to send with a failure report.
+fn end_of_log(path: &Path) -> String {
+    const LIMIT: usize = 16 * 1024;
+    match std::fs::read(path) {
+        Ok(log) => {
+            let end = &log[log.len().saturating_sub(LIMIT)..];
+            String::from_utf8_lossy(end).into_owned()
+        }
+        Err(error) => format!("cannot read {}: {error}", path.display()),
+    }
+}
+
+/// Run the agent and report the result to the broker. The host waits for that
+/// report before it stops the VM, so send one even if the agent couldn't start or
+/// the broker rejected its output.
 async fn run_stage_agent(
     agent: AgentKind,
     run_id: AgentRunId,
-    prompt: &AgentPrompt,
-    model: &str,
     config: &VmClientConfig,
     fake_agent: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let plan = match fake_agent {
-        Some(program) => fake_agent_plan(agent, run_id, program)?,
-        None => agent_process_plan(agent, run_id, model, config)?,
+    let outcome = match run_and_upload(agent, run_id, config, fake_agent).await {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            let error = error.to_string();
+            return Err(
+                match report_failed_agent_run(config, run_id, &error).await {
+                    Ok(()) => error,
+                    Err(report) => format!("{error}; and could not report that: {report}"),
+                }
+                .into(),
+            );
+        }
     };
-    let log_root = std::env::temp_dir().join("writ-vm-agent-runs");
-    let outcome = run_agent_process(&plan, prompt, &log_root)?;
-    let agent_failed = outcome.status != AgentRunTerminalStatus::Succeeded;
-    let exit_code = outcome.exit_code;
-    upload_agent_run_outcome(config, &outcome).await?;
-    if agent_failed {
-        return Err(format!("agent exited with status code {exit_code}").into());
+    if outcome.status != AgentRunTerminalStatus::Succeeded {
+        return Err(format!("agent exited with status code {}", outcome.exit_code).into());
     }
     Ok(())
+}
+
+async fn run_and_upload(
+    agent: AgentKind,
+    run_id: AgentRunId,
+    config: &VmClientConfig,
+    fake_agent: Option<&Path>,
+) -> Result<AgentRunCapture, Box<dyn std::error::Error>> {
+    let (prompt, model) = fetch_agent_run_config(config, run_id).await?;
+    let plan = match fake_agent {
+        Some(program) => fake_agent_plan(agent, run_id, program)?,
+        None => agent_process_plan(agent, run_id, &model, config)?,
+    };
+    let log_root = std::env::temp_dir().join("writ-vm-agent-runs");
+    let outcome = run_agent_process(&plan, &prompt, &log_root)?;
+    upload_agent_run_outcome(config, &outcome).await?;
+    Ok(outcome)
 }
 
 fn fake_agent_plan(
@@ -437,6 +492,10 @@ fn claude_env(config: &VmClientConfig) -> AgentEnv {
             // these variables, but the VM image uses the original binary.
             ("DISABLE_AUTOUPDATER", "1".into()),
             ("DISABLE_INSTALLATION_CHECKS", "1".into()),
+            // By default Claude Code gives up after two or three minutes without a
+            // broker. Restarting writd can take longer than that, because macOS may
+            // stop to ask for permission to use the keychain.
+            ("CLAUDE_CODE_MAX_RETRIES", "300".into()),
             // The agent runs as root in the VM. Claude Code refuses to skip its
             // permission prompts as root unless this is set.
             ("IS_SANDBOX", "1".into()),
@@ -613,6 +672,104 @@ mod tests {
                 }
             }
         }
+    }
+
+    mod reporting {
+        use super::*;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use writ::agent_run::{
+            AgentPrompt, GuestReportedRunStatus, VmAgentRunConfigResponse, VmAgentRunOutcomeUpload,
+            vm_agent_run_config_path, vm_agent_run_outcome_path,
+        };
+
+        const RUN_ID: &str = "00000000-0000-0000-0000-000000000601";
+
+        /// A broker that has a prompt for the run, unless `has_prompt` is false.
+        async fn broker(has_prompt: bool) -> (MockServer, VmClientConfig, AgentRunId) {
+            let run_id: AgentRunId = RUN_ID.parse().unwrap();
+            let server = MockServer::start().await;
+            let prompt = AgentPrompt::try_new("prompt".to_string()).unwrap();
+            let config = VmAgentRunConfigResponse::new(run_id, prompt, "model".to_string());
+            Mock::given(method("GET"))
+                .and(path(vm_agent_run_config_path(run_id)))
+                .respond_with(if has_prompt {
+                    ResponseTemplate::new(200).set_body_json(config)
+                } else {
+                    ResponseTemplate::new(404)
+                })
+                .mount(&server)
+                .await;
+            let client = VmClientConfig::new(server.uri(), "writ-vm-secret").unwrap();
+            (server, client, run_id)
+        }
+
+        async fn results(server: &MockServer, run_id: AgentRunId) -> Vec<VmAgentRunOutcomeUpload> {
+            let requests = server.received_requests().await.unwrap();
+            requests
+                .iter()
+                .filter(|request| request.url.path() == vm_agent_run_outcome_path(run_id))
+                .map(|request| serde_json::from_slice(&request.body).unwrap())
+                .collect()
+        }
+
+        async fn accept_results(server: &MockServer, run_id: AgentRunId) {
+            Mock::given(method("POST"))
+                .and(path(vm_agent_run_outcome_path(run_id)))
+                .respond_with(ResponseTemplate::new(200).set_body_string(run_id.to_string()))
+                .mount(server)
+                .await;
+        }
+
+        #[tokio::test]
+        async fn a_run_without_a_prompt_is_reported_as_failed() {
+            let (server, config, run_id) = broker(false).await;
+            accept_results(&server, run_id).await;
+
+            run_stage_agent(AgentKind::Claude, run_id, &config, None)
+                .await
+                .unwrap_err();
+
+            let [result] = &results(&server, run_id).await[..] else {
+                panic!("expected one result");
+            };
+            assert_eq!(result.status, GuestReportedRunStatus::Failed);
+        }
+
+        #[tokio::test]
+        async fn an_agent_that_cannot_start_is_reported_as_failed() {
+            let (server, config, run_id) = broker(true).await;
+            accept_results(&server, run_id).await;
+
+            let missing = Path::new("/nonexistent/agent");
+            let error = run_stage_agent(AgentKind::Claude, run_id, &config, Some(missing))
+                .await
+                .unwrap_err();
+
+            let [result] = &results(&server, run_id).await[..] else {
+                panic!("expected one result");
+            };
+            assert_eq!(result.status, GuestReportedRunStatus::Failed);
+            let stderr = format!("writ-vm: {error}\n");
+            assert_eq!(
+                result.stderr.sha256_hex,
+                writ::agent_run::sha256_hex(stderr.as_bytes())
+            );
+            let _ = std::fs::remove_dir_all(
+                std::env::temp_dir().join("writ-vm-agent-runs").join(RUN_ID),
+            );
+        }
+    }
+
+    #[test]
+    fn end_of_log_keeps_the_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        std::fs::write(&log, format!("{}the reason", "x".repeat(100_000))).unwrap();
+        let end = end_of_log(&log);
+        assert!(end.ends_with("the reason"));
+        assert_eq!(end.len(), 16 * 1024);
+        assert!(end_of_log(&dir.path().join("missing")).contains("cannot read"));
     }
 
     #[test]
@@ -884,6 +1041,11 @@ mod tests {
             env.get(&OsString::from("IS_SANDBOX"))
                 .map(|v| v.to_str().unwrap()),
             Some("1"),
+        );
+        assert_eq!(
+            env.get(&OsString::from("CLAUDE_CODE_MAX_RETRIES"))
+                .map(|v| v.to_str().unwrap()),
+            Some("300"),
         );
         assert!(
             !env.contains_key(&OsString::from("CLAUDE_CONFIG_DIR")),

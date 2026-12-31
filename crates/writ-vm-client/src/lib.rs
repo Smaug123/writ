@@ -31,13 +31,14 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::time::Duration;
 
 use reqwest::Url;
 
 use writ_agent_run::{
     AgentPrompt, AgentRunCapture, AgentRunId, AgentRunStreamCapture, AgentRunStreamUpload,
-    VmAgentRunConfigResponse, VmAgentRunOutcomeUpload, vm_agent_run_config_path,
-    vm_agent_run_outcome_path,
+    GuestReportedRunStatus, VmAgentRunConfigResponse, VmAgentRunOutcomeUpload,
+    vm_agent_run_config_path, vm_agent_run_outcome_path,
 };
 use writ_core::bearer::is_bearer_token_byte;
 use writ_core::git_env::apply_git_config_denials;
@@ -68,6 +69,8 @@ pub struct VmClientConfig {
     broker_url: Url,
     bearer_token: VmBrokerToken,
     max_bundle_bytes: u64,
+    /// See [`ATTEMPT_TIMEOUT`].
+    attempt_timeout: Duration,
 }
 
 /// A session token for the host broker. `Debug` hides the token.
@@ -209,6 +212,8 @@ pub enum VmClientError {
     Request(#[from] reqwest::Error),
     #[error("VM broker returned HTTP {status}: {message}")]
     BrokerHttp { status: u16, message: String },
+    #[error("the reply did not come from the VM broker")]
+    UnexpectedReply,
     #[error("VM broker returned content type {actual:?}, expected {expected}")]
     UnexpectedContentType {
         actual: Option<String>,
@@ -292,6 +297,7 @@ impl VmClientConfig {
             broker_url,
             bearer_token,
             max_bundle_bytes: DEFAULT_VM_CLIENT_MAX_BUNDLE_BYTES,
+            attempt_timeout: ATTEMPT_TIMEOUT,
         })
     }
 
@@ -558,8 +564,8 @@ pub async fn get_session_json(config: &VmClientConfig) -> Result<serde_json::Val
 /// [`VmClientError::ContractMismatch`] with both versions and advice on which
 /// side to update.
 pub async fn verify_broker_contract(config: &VmClientConfig) -> Result<(), VmClientError> {
-    let response = config.get(VM_SESSION_PATH).send().await?;
-    let response = require_success(response).await?;
+    let request = config.get(VM_SESSION_PATH).timeout(config.attempt_timeout);
+    let response = require_success(request.send().await?).await?;
     // A host upgrade can leave an older image in the container store. Read only
     // the version so that extra fields from a newer broker cannot hide the
     // mismatch.
@@ -573,23 +579,85 @@ pub async fn verify_broker_contract(config: &VmClientConfig) -> Result<(), VmCli
     })
 }
 
-/// Fetch the prompt and model name, in that order, for the specified run.
+/// Like [`verify_broker_contract`], but keep trying while the broker is away.
+pub async fn wait_for_broker_contract(config: &VmClientConfig) -> Result<(), VmClientError> {
+    until_answered(retry_delay, || verify_broker_contract(config)).await
+}
+
+/// The longest pause between two attempts to reach the broker.
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
+
+/// How long one attempt may take. The connection can break without either side
+/// noticing, for example if the host goes to sleep. The broker reads a request for
+/// at most 30 seconds, so this leaves plenty of time for its reply.
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How long to wait before the next attempt, after this many have failed.
+fn retry_delay(failed_attempts: u32) -> Duration {
+    let doubled = 1u64.checked_shl(failed_attempts.saturating_sub(1));
+    doubled.map_or(MAX_RETRY_DELAY, |seconds| {
+        Duration::from_secs(seconds).min(MAX_RETRY_DELAY)
+    })
+}
+
+/// Whether another attempt could go better. The broker may be restarting, so retry
+/// unless its answer is about the request itself.
+fn worth_retrying(error: &VmClientError) -> bool {
+    match error {
+        VmClientError::Request(error) => !error.is_builder(),
+        // Another program can listen on the broker's port while writd is away.
+        VmClientError::UnexpectedReply => true,
+        // The request is malformed, has the wrong token, names an unknown run,
+        // belongs to a closed session, or comes from the wrong version of writ-vm.
+        VmClientError::BrokerHttp { status, .. } => !matches!(status, 400 | 401 | 404 | 410 | 426),
+        _ => false,
+    }
+}
+
+/// Repeat `attempt` until the broker gives an answer that won't change. There is no
+/// limit on the number of attempts. By this point the VM has nothing else to do, and
+/// somebody can always stop it from the host.
+async fn until_answered<T>(
+    delay: impl Fn(u32) -> Duration,
+    mut attempt: impl AsyncFnMut() -> Result<T, VmClientError>,
+) -> Result<T, VmClientError> {
+    let mut failed_attempts = 0;
+    loop {
+        match attempt().await {
+            Err(error) if worth_retrying(&error) => {
+                failed_attempts += 1;
+                let delay = delay(failed_attempts);
+                eprintln!("{error}; trying again in {} seconds", delay.as_secs());
+                tokio::time::sleep(delay).await;
+            }
+            answer => return answer,
+        }
+    }
+}
+
+/// Fetch the prompt and model name, in that order, for the specified run. Keep
+/// trying while the broker is away.
+///
+/// The broker only hands these over once. If its reply gets lost, the next attempt
+/// fails with a 404.
 pub async fn fetch_agent_run_config(
     config: &VmClientConfig,
     run_id: AgentRunId,
 ) -> Result<(AgentPrompt, String), VmClientError> {
-    let response = config.get(&vm_agent_run_config_path(run_id)).send().await?;
-    let response = require_success(response).await?;
-    require_content_type(&response, "application/json")?;
-    response
-        .json::<VmAgentRunConfigResponse>()
-        .await
-        .map(VmAgentRunConfigResponse::into_parts)
-        .map_err(VmClientError::from)
+    until_answered(retry_delay, async || {
+        let request = config.get(&vm_agent_run_config_path(run_id));
+        let response = request.timeout(config.attempt_timeout).send().await?;
+        let response = require_success(response).await?;
+        require_content_type(&response, "application/json")?;
+        let run = response.json::<VmAgentRunConfigResponse>().await?;
+        Ok(run.into_parts())
+    })
+    .await
 }
 
-/// Report a finished run. Keep both capture files readable until the upload
-/// completes.
+/// Report a finished run, and keep trying while the broker is away. The host only
+/// stops this VM once it has the result. Keep both capture files readable until the
+/// upload completes.
 ///
 /// For example, if a process wrote six bytes and the guest kept three, the upload
 /// includes only those three bytes. The guest also reports the length and hash of
@@ -605,13 +673,56 @@ pub async fn upload_agent_run_outcome(
         stdout: agent_run_stream_upload(&capture.stdout)?,
         stderr: agent_run_stream_upload(&capture.stderr)?,
     };
-    let response = config
-        .post(&vm_agent_run_outcome_path(capture.run_id))
-        .json(&upload)
-        .send()
-        .await?;
-    require_success(response).await?;
-    Ok(())
+    send_outcome(config, &upload).await
+}
+
+/// Report that a run failed because of `reason`, before the agent could start or
+/// because its output couldn't be sent. Otherwise the host would wait forever. The
+/// run's standard error is `reason`, and its exit code is 127, which is what a shell
+/// returns when it can't start a program.
+pub async fn report_failed_agent_run(
+    config: &VmClientConfig,
+    run_id: AgentRunId,
+    reason: &str,
+) -> Result<(), VmClientError> {
+    let stream = |text: &[u8]| AgentRunStreamUpload {
+        byte_len: text.len() as u64,
+        sha256_hex: writ_agent_run::sha256_hex(text),
+        truncated: false,
+        stopped_at_deadline: false,
+        retained_sha256_hex: writ_agent_run::sha256_hex(text),
+        retained_base64: base64_standard(text),
+    };
+    let upload = VmAgentRunOutcomeUpload {
+        run_id,
+        status: GuestReportedRunStatus::Failed,
+        exit_code: 127,
+        stdout: stream(b""),
+        stderr: stream(format!("writ-vm: {reason}\n").as_bytes()),
+    };
+    send_outcome(config, &upload).await
+}
+
+/// Send the same bytes each time. The broker ignores a repeat of a result that it
+/// already has, so it doesn't matter if its reply gets lost.
+async fn send_outcome(
+    config: &VmClientConfig,
+    upload: &VmAgentRunOutcomeUpload,
+) -> Result<(), VmClientError> {
+    until_answered(retry_delay, async || {
+        let request = config.post(&vm_agent_run_outcome_path(upload.run_id));
+        let response = request
+            .timeout(config.attempt_timeout)
+            .json(upload)
+            .send()
+            .await?;
+        let reply = require_success(response).await?.bytes().await?;
+        if reply != upload.run_id.to_string().as_bytes() {
+            return Err(VmClientError::UnexpectedReply);
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// Download a Git bundle and return the path to the checkout.

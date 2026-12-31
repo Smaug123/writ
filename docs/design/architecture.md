@@ -436,6 +436,18 @@ Two consequences worth stating, because both are load-bearing:
   in-progress start interruptible is its own question — it applies to both start
   paths, and needs an answer for what a stop does to a half-built VM.
 
+**Reporting a run's result.** `writd` stops a run's VM once the guest reports a
+result, and it waits for as long as that takes. So the guest has to report every run,
+including one that fails:
+
+* `writ-vm agent run` keeps trying while the broker is away. It gives up only on an
+  answer that won't change, such as a 410 for a closed session.
+* If it can't fetch the prompt or start the agent, or the broker rejects the output,
+  it reports a failed run and gives the reason as the run's standard error.
+* `nix develop` can fail before `writ-vm` starts. The guest command therefore ends
+  with `writ-vm agent report-failure` if anything goes wrong. The broker ignores this
+  if the run already has a result.
+
 Failures after the accept have nobody to return to, so they must be legible
 afterwards: an error-level log line, plus — for anything downstream of the audit
 session being opened — a closed session with an unpaired `agent_run` row, which

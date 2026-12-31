@@ -529,12 +529,35 @@ fn shell_wrapped_command(
     wrapped
 }
 
+/// Run the agent, and make sure that the host hears about it if that fails. The host
+/// waits for a result before it stops the VM.
+///
+/// `writ-vm agent run` reports its own failures, but `nix develop` might fail before
+/// it starts, or something might kill it. The broker ignores a report on a run that
+/// already has a result.
+const AGENT_RUN_SCRIPT: &str = r#"run_id="$1"
+shift
+"$@" && exit 0
+code=$?
+writ-vm agent report-failure --run-id "$run_id" --log /run/writ-agent-vm/agent.stderr \
+  "the command that runs the agent exited with status $code"
+exit "$code"
+"#;
+
 pub(super) fn build_agent_run_guest_command(
     agent_kind: AgentKind,
     run_id: AgentRunId,
     warm: WorkspaceWarmMode,
 ) -> Vec<String> {
-    let mut command = vec![
+    let mut command: Vec<String> = ["sh", "-c", AGENT_RUN_SCRIPT, "writ-agent-run"]
+        .map(Into::into)
+        .into();
+    command.push(run_id.to_string());
+    if warm == WorkspaceWarmMode::DevShell {
+        command.push("nix".to_string());
+        command.extend(nix_develop_command_args(DEFAULT_DEVSHELL_ATTR));
+    }
+    command.extend([
         "writ-vm".to_string(),
         "agent".to_string(),
         "run".to_string(),
@@ -542,15 +565,8 @@ pub(super) fn build_agent_run_guest_command(
         run_id.to_string(),
         "--agent".to_string(),
         agent_kind.as_str().to_string(),
-    ];
-    if warm != WorkspaceWarmMode::DevShell {
-        return command;
-    }
-
-    let mut wrapped = vec!["nix".to_string()];
-    wrapped.extend(nix_develop_command_args(DEFAULT_DEVSHELL_ATTR));
-    wrapped.append(&mut command);
-    wrapped
+    ]);
+    command
 }
 
 fn workspace_destination(

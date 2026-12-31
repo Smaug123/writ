@@ -49,7 +49,7 @@ use writ_core::core::{
 /// For example, upgrading `writd` can leave a guest image that still calls an old
 /// endpoint. Use [`contract_mismatch_remedy`] to tell the operator which component
 /// to update.
-pub const VM_HTTP_CONTRACT_VERSION: u32 = 5;
+pub const VM_HTTP_CONTRACT_VERSION: u32 = 6;
 
 /// Run this on the host to rebuild the image that contains `writ-vm`.
 pub const GUEST_IMAGE_REBUILD_COMMAND: &str = "writ agent-vm build-image";
