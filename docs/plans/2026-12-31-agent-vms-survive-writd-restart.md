@@ -18,7 +18,7 @@ in memory:
 | --- | --- |
 | The session's token | Every request to the broker |
 | The listener on the session's port | Every request to the broker |
-| The run's prompt and model | Starting the agent, once |
+| The run's prompt and model | Starting the agent |
 | The task that waits for the run to finish | Stopping the VM afterwards |
 | The run's slot | Enforcing `max_concurrent_agent_runs` |
 | The list of Nix packages the session may download | Nix downloads (see stage 4) |
@@ -62,8 +62,9 @@ but it can again once `writd` is back. To end a session for good, use
 
 - **Runs still waiting for a slot.** They exist only in memory and are lost, as
   they are now. Keeping them would mean storing prompts on disk.
-- **VMs that are still starting.** They are stopped. No agent work has happened
-  yet.
+- **VMs that are still starting.** They are stopped. An agent run hasn't received
+  its prompt at that point. A command may have been running for up to about two
+  seconds, which is how often `writd` checks whether setup has finished.
 - **`RunAgent` runs, which `bailiff` uses.** The caller waits on a connection that
   the restart breaks, and the details needed to sign the result are lost with it.
   These VMs are stopped, as they are now.
@@ -144,11 +145,13 @@ struct Resumable {
 enum Workload { Command, AgentRun(AgentRunId) }
 ```
 
-`writd` writes it once the session no longer depends on anything in memory:
+`writd` writes it when the guest reports that setup succeeded.
 
-- for a command, such as `writ agent interactive`, when the guest reports that
-  setup succeeded
-- for an agent run, when setup has succeeded *and* the guest has fetched its prompt
+An agent run must not start work before then, or a crash in between would lose that
+work. So `writd` only hands over the prompt after writing this section, and a guest
+that asks for it earlier has to wait. If `writd` crashes after writing the section
+but before handing over the prompt, the run can't start. `writ-vm` then reports that
+it failed (see stage 1).
 
 A record without this section is always stopped. That covers old records, VMs that
 were still starting, and `RunAgent` runs, which never get one. No separate rules
@@ -157,9 +160,10 @@ are needed for them.
 Writing this section must fail if the record has been removed. Otherwise it could
 recreate the record of a session that was stopped at the same moment.
 
-An older `writd` refuses to start if it finds a version 4 record. Stop all agent
+An older `writd` refuses to start if it finds a version 4 record, so stop all agent
 VMs before going back to an older version. The change from version 2 to version 3
-had the same restriction.
+had the same restriction. Stage 7 also changes the audit database, which can't be
+undone: an older `writd` can't open it, even with no VMs left.
 
 ### Deciding what to do
 
@@ -186,8 +190,11 @@ session has outlived the configuration it started with. In particular, `writd`
 avoids overlapping subnets by comparing their index within the pool, which only
 works if every session uses the same pool.
 
-Requests from a resumed session follow the new configuration. If you remove a
-repository from the policy and restart, agents lose access to it.
+New requests from a resumed session follow the new configuration. For example, if you
+remove a repository from `writable_repos` and restart, an agent can no longer get
+permission to push to it. Permissions that a session already had when `writd`
+stopped stay valid until they expire or the session ends, as they do today when no
+restart is involved.
 
 ### Starting up
 
@@ -212,10 +219,11 @@ If step 3 finds that the VM is gone, that its network is wrong or that the firew
 rules can't be confirmed, stop the session. If `container` fails or times out, or
 the port is in use, leave the session detached.
 
-New sessions must not use the port of a detached one. The detached VM's firewall
-rules still allow that port, so its requests would reach the wrong broker. Subnets
-are already protected in this way, because `writd` checks the saved records before
-choosing one.
+New sessions must not use the port or the subnet of a detached one. The detached
+VM's firewall rules still allow its old port, so its requests would reach the wrong
+broker. `writd` already avoids subnets that have a saved record, but it compares
+their index in the pool. If the pool has changed, the same subnet can have a
+different index, so compare the addresses instead.
 
 One stuck VM must not keep the others offline, so every command in steps 2 and 3
 needs a time limit, and has to be killed when it runs out. If stopping a session
@@ -224,7 +232,13 @@ keep its record and carry on. Its audit session has already been closed, so it c
 never be served again. If closing the audit session is what failed, `writd` still
 refuses to start.
 
+It also still refuses to start if it can't stop a session that has its own broker VM.
+That broker writes to the audit database directly, so step 4 could mistake a request
+that is still in progress for one that was abandoned.
+
 ## Stages
+
+Each stage updates `docs/design/architecture.md` for the behaviour that it changes.
 
 Stages 1 to 5 don't depend on each other. Stage 5 is worth having even if we go no
 further, and so is the part of stage 1 that reports a failed run. The others only
@@ -232,7 +246,7 @@ matter once VMs survive a restart.
 
 ### Stage 1: make the guest keep trying to report its result
 
-**Depends on**: nothing. Needs a new guest image.
+**Depends on**: nothing. Needs new guest and broker images.
 
 - `writ-vm` retries when it can't connect or gets a response that might be
   temporary. It waits longer each time, up to 30 seconds, and doesn't give up. The
@@ -247,6 +261,8 @@ matter once VMs survive a restart.
   minutes for the broker.
 - Increase `VM_HTTP_CONTRACT_VERSION`. Otherwise `writd` could later resume a run
   whose old `writ-vm` had already tried to report its result, once, and given up.
+  The broker VM uses the same contract, so `BROKER_PROTOCOL_VERSION` has to increase
+  too.
 
 **How we know it works**
 
@@ -312,34 +328,40 @@ the list to disk instead.
 **Depends on**: nothing.
 
 Add the time limits to stopping a session, leave a session detached if stopping it
-fails, and don't give its port to a new session.
+fails, and don't give its port or subnet to a new session. This only applies when the
+broker runs on the host.
 
 **How we know it works**
 
 - Test: with one session whose `container` command never returns, `writd` still
   starts, stops the others and lists that one as detached. The command is killed.
 - Test: if the audit session can't be closed, `writd` refuses to start.
-- Property: a new session never gets a port or subnet from any saved record.
+- Property: a new session never gets a port that is in a saved record, or a subnet
+  that overlaps one, even if the pool has changed since.
+- Test: `writd` still refuses to start if it can't stop a session with a broker VM.
 
 ### Stage 6: record which sessions can be resumed
 
-**Depends on**: stage 3.
+**Depends on**: stages 3 and 4. A session that started before stage 4 would have the
+old Nix settings, so it must not be recorded as one that can be resumed.
 
-Add `Resumable` and schema version 4, and write it at the times given above.
-`writd` still stops every session when it starts.
+Add `Resumable` and schema version 4, write it when setup succeeds, and hold back the
+prompt until then. `writd` still stops every session when it starts.
 
 **How we know it works**
 
 - Property: any record can be written and read back unchanged. Version 2 and 3
   records still load, and never have the new section.
-- Property: for any order of "setup finished", "prompt fetched" and "stopped", the
-  section is written exactly when it should be, and a removed record never comes
-  back.
+- Property: for any order of "setup finished", "prompt requested" and "stopped", the
+  guest never gets its prompt before the section is on disk, and a removed record
+  never comes back.
+- Test: crash on either side of writing the section. Either the guest never got its
+  prompt, or the section is there.
 - The token never appears in the state directory.
 
 ### Stage 7: resume interactive sessions
 
-**Depends on**: stages 4, 5 and 6.
+**Depends on**: stages 5 and 6.
 
 Add the decision, the startup order and the audit table, which needs schema version
 13. Resume `Workload::Command` sessions, and keep stopping agent runs. The network
@@ -364,15 +386,19 @@ first new session.
 **Depends on**: stages 1, 2 and 7.
 
 Resume `Workload::AgentRun` sessions, and start the task that waits for the run and
-then stops its VM. Each run takes a slot if one is free. If the limit was lowered
-and there aren't enough, the run continues without one, because stopping it would
-lose work. New runs still wait for a free slot.
+then stops its VM.
+
+Each run takes a slot. If the limit was lowered and there aren't enough, the other
+resumed runs continue anyway, because stopping them would lose work, and each waits
+at the front of the queue for a slot. When a run ends, its slot therefore goes to a
+resumed run first, and no new run starts until the total is below the limit.
 
 **How we know it works**
 
 - Extend the stage 7 property to runs. Each run gets at most one result, and its VM
   is stopped once it has one, even if `writd` crashes between the two.
-- Property: resumed runs with a slot plus new runs never exceed the limit.
+- Property: no new run starts while the number of runs, including resumed ones, is at
+  or above the limit. This holds whichever run ends first.
 
 ### Stage 9: prove it on a real VM
 
@@ -386,5 +412,4 @@ kill `writd` with `SIGKILL` and start it again. Then check that:
 - neither VM can reach the internet, before, during or after the restart
 - a session whose VM was removed during the outage is cleaned up
 
-Then update `docs/design/architecture.md`, which says that a restart stops every VM,
-and explain in the README what a restart does now.
+Then explain in the README what a restart does now.
