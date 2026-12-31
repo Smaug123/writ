@@ -202,6 +202,9 @@ pub struct AgentVmDaemon {
     network_health: Arc<std::sync::Mutex<HashMap<SessionId, NetworkHealth>>>,
     // Start one monitor when the first request supplies an audit log handle.
     health_monitor: std::sync::Mutex<Option<NetworkHealthMonitorHandle>>,
+    /// Sessions that should have been stopped but couldn't be. Their VMs might still be
+    /// running. [`Self::retry_failed_stops`] tries again.
+    failed_stops: Arc<std::sync::Mutex<BTreeSet<SessionId>>>,
     // A dedicated broker VM has no entry in `running`. Keeping its log
     // forwarder here lets us report the session as attached and drain the log
     // when the session ends.
@@ -499,6 +502,7 @@ pub struct BrokerMaterialRemoveError {
 #[derive(Debug, Default, Eq, PartialEq)]
 pub struct AgentVmReconcileReport {
     cleaned: Vec<SessionId>,
+    detached: Vec<AgentVmReconcileFailure>,
     failed: Vec<AgentVmReconcileFailure>,
 }
 
@@ -735,10 +739,18 @@ impl AgentVmReconcileReport {
         &self.cleaned
     }
 
+    /// Sessions that the daemon couldn't clean up, but that needn't stop it from starting.
+    /// Each has lost its access to the broker and keeps its record.
+    pub fn detached(&self) -> &[AgentVmReconcileFailure] {
+        &self.detached
+    }
+
+    /// Sessions that make it unsafe for the daemon to start.
     pub fn failed(&self) -> &[AgentVmReconcileFailure] {
         &self.failed
     }
 
+    /// Whether the daemon may start.
     pub fn is_clean(&self) -> bool {
         self.failed.is_empty()
     }
@@ -783,6 +795,9 @@ impl Eq for AgentVmReconcileFailure {}
 /// host-side broker reachability. Cheap: one shared `getifaddrs` snapshot per
 /// tick regardless of the number of sessions.
 const NETWORK_HEALTH_PROBE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// How often to try again to stop the sessions that couldn't be stopped before.
+const FAILED_STOP_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Handle to the single daemon-lifetime network-health monitor task. Dropping
 /// the daemon signals shutdown and aborts the task.
@@ -833,7 +848,7 @@ fn network_health_tick(
 /// host-side; the untrusted guest is never probed.
 async fn run_network_health_monitor<F>(
     state_store: AgentVmSessionStateStore,
-    pool: AgentNetworkPool,
+    failed_stops: Arc<std::sync::Mutex<BTreeSet<SessionId>>>,
     published: Arc<std::sync::Mutex<HashMap<SessionId, NetworkHealth>>>,
     audit: Arc<AuditLog>,
     interval: Duration,
@@ -861,14 +876,14 @@ async fn run_network_health_monitor<F>(
             // session's network; try again next tick.
             _ => continue,
         };
+        // Nothing serves a session that we are trying to stop, so its network doesn't
+        // matter.
+        let being_stopped = failed_stops.lock().unwrap().clone();
         let sessions: Vec<(SessionId, Ipv4Addr)> = states
             .iter()
             .filter(|state| state.status() == AgentVmSessionStateStatus::Running)
-            .filter_map(|state| {
-                pool.allocate(state.subnet_index())
-                    .ok()
-                    .map(|network| (state.session_id(), network.ipv4_gateway()))
-            })
+            .filter(|state| !being_stopped.contains(&state.session_id()))
+            .map(|state| (state.session_id(), state.network().ipv4_gateway()))
             .collect();
 
         for (session_id, transition, consecutive_failures) in
@@ -1145,15 +1160,11 @@ mod network_health_monitor_tests {
 fn choose_subnet_index(
     lifecycle: &AgentVmLifecycleRuntimeConfig,
 ) -> Result<(u16, AgentNetwork), AgentVmDaemonError> {
-    let used = lifecycle
-        .state_store
-        .load_all()?
-        .into_iter()
-        .map(|state| state.subnet_index())
-        .collect::<BTreeSet<_>>();
+    let saved = lifecycle.state_store.load_all()?;
     for index in lifecycle.subnet_index_min..=lifecycle.subnet_index_max {
-        if !used.contains(&index) {
-            let network = lifecycle.pool.allocate(index)?;
+        let network = lifecycle.pool.allocate(index)?;
+        // Compare addresses. The pool may have changed since a session was saved.
+        if !saved.iter().any(|state| state.network().overlaps(network)) {
             return Ok((index, network));
         }
     }
@@ -1161,6 +1172,18 @@ fn choose_subnet_index(
         min: lifecycle.subnet_index_min,
         max: lifecycle.subnet_index_max,
     })
+}
+
+/// The ports that saved sessions' firewall rules let them reach. A session might still be
+/// running even though nothing listens on its port, so don't give the port to another.
+fn saved_broker_ports(
+    store: &AgentVmSessionStateStore,
+) -> Result<BTreeSet<BrokerPort>, AgentVmSessionStateError> {
+    let saved = store.load_all()?;
+    let ports = saved
+        .iter()
+        .flat_map(|state| state.broker_ports().as_slice());
+    Ok(ports.copied().collect())
 }
 
 fn nix_cache_url_for_broker_url(broker_url: &str) -> String {
@@ -1390,6 +1413,7 @@ mod test_support;
 mod spec {
     use super::test_support::*;
     use super::*;
+    use crate::core::{Ipv4Cidr, Ipv6Cidr};
     use proptest::prelude::*;
 
     proptest! {
@@ -1429,6 +1453,41 @@ mod spec {
                     other => prop_assert!(false, "unexpected subnet selection result: {other:?}"),
                 },
             }
+        }
+
+        /// The operator may have changed the pool since a session was saved. The new
+        /// session still gets the first subnet that doesn't overlap any saved one.
+        #[test]
+        fn choose_subnet_index_avoids_sessions_from_another_pool(
+            min in 0u16..=250,
+            // The old pool is `192.168.<third>.0/17` with the same or another IPv6 prefix.
+            upper_half in any::<bool>(),
+            same_ipv6 in any::<bool>(),
+            saved in prop::collection::btree_set(0u16..128, 0..6),
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let max = min + 5;
+            let (config, store) =
+                daemon_config_with_subnet_range(dir.path(), Path::new("/unused"), min, max);
+            let third = if upper_half { 128 } else { 0 };
+            let ipv6 = if same_ipv6 { "fd83:b6f2:e57::" } else { "fd83:b6f2:e58::" };
+            let old_pool = AgentNetworkPool::new(
+                Ipv4Cidr::new(Ipv4Addr::new(192, 168, third, 0), 17).unwrap(),
+                Ipv6Cidr::new(ipv6.parse().unwrap(), 48).unwrap(),
+            )
+            .unwrap();
+            for index in &saved {
+                occupy_subnet_in(&store, old_pool, *index);
+            }
+
+            // Subnet `i` of the new pool is `192.168.<i>.0/24`, with IPv6 subnet `i`.
+            let is_free = |index: &u16| {
+                let same_ipv4 = saved.iter().any(|old| old + u16::from(third) == *index);
+                !same_ipv4 && !(same_ipv6 && saved.contains(index))
+            };
+            let expected = (min..=max).find(is_free);
+            let got = AgentVmDaemon::new(config).choose_subnet_index().ok();
+            prop_assert_eq!(got.map(|(index, _)| index), expected);
         }
     }
 }
