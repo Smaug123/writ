@@ -175,13 +175,75 @@ fn broker_vm_cleanup_preserves_shared_network_until_agent_absent() {
 
     // Agent VM not proven absent (`remove_shared_network = false`): the shared
     // network the agent also joins must be preserved, so no `network rm` for it.
-    run_broker_vm_cleanup_until_absent(&tool, session_id(), "writ-shared-net", false).unwrap();
+    let deadline = CleanupDeadline::after(CLEANUP_TIME_LIMIT);
+    run_broker_vm_cleanup_until_absent(&tool, session_id(), "writ-shared-net", false, deadline)
+        .unwrap();
 
     let args = std::fs::read_to_string(&args_log).unwrap();
     assert!(
         !args.contains("network rm"),
         "the shared internal network must be preserved while the agent VM is \
          unproven-absent; args:\n{args}"
+    );
+}
+
+/// Cleaning up a session can take dozens of commands. If they all hang, the time limit
+/// applies to all of them together.
+#[test]
+fn a_cleanup_whose_commands_all_hang_ends_in_time_and_leaves_none_running() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let pids = dir.path().join("pids");
+    let tool = dir.path().join("hangs");
+    let script = format!(
+        "#!/bin/sh\necho $$ >> '{}'\nexec sleep 60\n",
+        pids.display()
+    );
+    std::fs::write(&tool, script).unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let limit = std::time::Duration::from_secs(1);
+    let mut plan = plan(7).stop_plan();
+    plan.tools = AgentVmToolPaths::new(&tool, &tool, &tool).with_cleanup_time_limit(limit);
+
+    let started = std::time::Instant::now();
+    let errors = stop_agent_vm_session(&plan).unwrap_err();
+    let elapsed = started.elapsed();
+
+    assert!(
+        matches!(errors.errors()[0], ProcessInvocationError::TimedOut { .. }),
+        "{errors}"
+    );
+    // Allow for a busy machine, but not for a second command to use up the limit.
+    assert!(elapsed < limit * 10, "took {elapsed:?}");
+    for pid in std::fs::read_to_string(&pids).unwrap().lines() {
+        // SAFETY: signal 0 only checks whether the process exists.
+        let alive = unsafe { libc::kill(pid.parse().unwrap(), 0) } == 0;
+        assert!(!alive, "{pid} is still running");
+    }
+}
+
+/// The error names the command that hung, and not one that had no time left to run.
+#[test]
+fn a_removal_that_hangs_is_reported() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let tool = dir.path().join("hangs-on-rm");
+    let mut plan = plan(7).stop_plan();
+    let script = format!(
+        "#!/bin/sh\n[ \"$1\" != rm ] || exec sleep 60\necho '{}'\n",
+        plan.names.vm()
+    );
+    std::fs::write(&tool, script).unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let limit = std::time::Duration::from_secs(1);
+    plan.tools = AgentVmToolPaths::new(&tool, &tool, &tool).with_cleanup_time_limit(limit);
+
+    let errors = stop_agent_vm_session(&plan).unwrap_err();
+
+    let error = errors.errors()[0].to_string();
+    assert!(
+        error.contains(" rm -f ") && error.contains("did not finish in time"),
+        "{error}"
     );
 }
 
