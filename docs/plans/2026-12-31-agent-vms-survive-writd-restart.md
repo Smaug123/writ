@@ -187,8 +187,8 @@ If they are all true but the contract version has changed, it returns `Detach`.
 Resuming would leave an agent that can think but can't push. (`contract` is the version
 that `writd` had, not one that the guest reported. If the guest was already out of
 date when it started, it couldn't push before the restart either, so resuming it
-doesn't make anything worse.) If the VM turns out to
-have gone, stop the session instead, because there is nothing left to keep.
+doesn't make anything worse.) Still check that the VM exists. If it has gone, stop the
+session instead, because there is nothing left to keep.
 
 The pool and port matter because the configuration may have changed. Until now no
 session has outlived the configuration it started with. In particular, `writd`
@@ -205,9 +205,8 @@ up after the old VMs. Both of these are already true today.
 
 New requests from a resumed session follow the new configuration. For example, if you
 remove a repository from `writable_repos` and restart, an agent can no longer get
-permission to push to it. Permissions that a session already had when `writd`
-stopped stay valid until they expire or the session ends, as they do today when no
-restart is involved.
+permission to push to it. A restart doesn't affect permissions that a session already
+has. They last for as long as they would have without it.
 
 ### Starting up
 
@@ -251,15 +250,24 @@ refuses to start.
 Treat a stop that fails later on in the same way. A run that finishes normally can
 leave a session detached too, if its network can't be removed.
 
-A detached agent run still uses memory and may still be working, so it counts towards
-the limit on runs until its VM has gone. That may happen without `writd` noticing, or
-may already have happened, if only removing the network failed. So `writd` regularly
-asks `container` whether the VM still exists. Once it has gone, the run stops
-counting, but its record stays until everything else has been cleaned up. The network health monitor only watches
-sessions that `writd` is serving. A detached session may have a closed audit session,
-or a subnet from an old pool.
+Every minute, try again to clean up each detached session that is being stopped. Until
+that works, the session keeps its port, its subnet and its place in the limit on runs,
+because its VM may still be running. The network health monitor only watches sessions
+that `writd` is serving. A detached session may have a closed audit session, or a
+subnet from an old pool.
 
-It also still refuses to start if it can't stop a session that has its own broker VM.
+Two kinds of failure need more care:
+
+- **The VM has gone but its firewall rules can't be removed.** `writd` still refuses to
+  start. Those rules name network interfaces, and macOS may give the same names to the
+  next VM.
+- **Installing firewall rules takes too long.** Don't kill the helper and carry on,
+  because it runs as root and can survive that. It could put the rules back after a
+  cleanup has removed them. Wait for it instead. Each command that it runs already has
+  a 30-second limit. Removing rules is different, because it does no harm if that
+  finishes late.
+
+`writd` also still refuses to start if it can't stop a session that has its own broker VM.
 That broker writes to the audit database directly, so step 4 could mistake a request
 that is still in progress for one that was abandoned.
 
@@ -324,7 +332,8 @@ matter once VMs survive a restart.
 `writd` writes the output files directly to their final names. If it crashes
 halfway through, a retry finds a file with different contents and fails every time.
 Until now that couldn't happen, because the VM didn't outlive the crash. Write to a
-temporary file and rename it.
+temporary file, then link it into place. Don't use a rename, because that could replace
+output that is already there.
 
 **How we know it works**
 
@@ -371,9 +380,12 @@ the list to disk instead.
 **Depends on**: nothing.
 
 Add the time limits to stopping a session, leave a session detached if stopping it
-fails, and don't give its port or subnet to a new session. This only applies when the
-broker runs on the host. Count detached runs towards the limit, and stop monitoring
-the network of detached sessions.
+fails, and keep trying to clean it up. Don't give its port or subnet to a new session.
+This only applies when the broker runs on the host. Count detached runs towards the
+limit, and stop monitoring the network of detached sessions.
+
+This is large enough for three PRs: the time limits, then detaching sessions, then
+counting the runs.
 
 **How we know it works**
 
@@ -384,9 +396,9 @@ the network of detached sessions.
 - Property: a new session never gets a port that is in a saved record, or a subnet
   that overlaps one, even if the pool has changed since.
 - Test: `writd` still refuses to start if it can't stop a session with a broker VM.
-- Test: with a limit of one, a detached run stops a new run from starting until its VM
-  has gone, even if its network can't be removed. Its network never appears in the
-  audit log.
+- Test: with a limit of one, a detached run stops a new run from starting until its
+  cleanup succeeds. Its network never appears in the audit log.
+- Test: `writd` refuses to start if the VM has gone but its firewall rules remain.
 
 ### Stage 6: record which sessions can be resumed
 
