@@ -308,7 +308,7 @@ async fn prepare_broker(args: &BrokerArgs) -> Result<PreparedBroker, BrokerRunEr
         &vm_http_config,
         spec.session_id,
         spec.agent_ipv4_cidr,
-        bearer,
+        bearer.hash(),
         listener,
         // No agent-run dispatch route and no git-push staging route in this
         // first broker slice (both deferred).

@@ -1500,6 +1500,10 @@ world. Nix provisioning lets a no-egress guest still realise a locked flake:
 the broker fetches and content-addresses the flake's inputs host-side, then
 serves them through a substituter the guest trusts, keeping evaluation offline.
 
+Every request needs the session's token and has to come from the session's subnet.
+The server only keeps a SHA-256 hash of the token (`VmHttpTokenHash`). The daemon
+generates the token, gives it to the guest and then forgets it.
+
 **Lives in.** `vm_http/` (`mod.rs` [1677 lines, tests in `vm_http/tests.rs`],
 `claude_proxy.rs`,
 `openai_proxy.rs`, `git_clone.rs`, `git_push.rs`, `flake_provision.rs`,

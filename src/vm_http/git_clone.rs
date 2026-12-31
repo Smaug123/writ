@@ -1079,7 +1079,7 @@ work_root=${{work_dir%/*}}
         let session = VmHttpSession::new(
             "51b8fd0f-6c10-454c-b0e6-7df1d60e2e6d".parse().unwrap(),
             loopback_net(),
-            token(),
+            token().hash(),
         );
         open_audit_session(&state, session.session_id());
         Mock::given(method("POST"))
@@ -1183,7 +1183,7 @@ work_root=${{work_dir%/*}}
         let session = VmHttpSession::new(
             "51b8fd0f-6c10-454c-b0e6-7df1d60e2e6d".parse().unwrap(),
             loopback_net(),
-            token(),
+            token().hash(),
         );
         open_audit_session(&state, session.session_id());
         Mock::given(method("POST"))
