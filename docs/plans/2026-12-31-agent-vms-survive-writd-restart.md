@@ -63,8 +63,8 @@ but it can again once `writd` is back. To end a session for good, use
 - **Runs still waiting for a slot.** They exist only in memory and are lost, as
   they are now. Keeping them would mean storing prompts on disk.
 - **VMs that are still starting.** They are stopped. An agent run hasn't received
-  its prompt at that point. A command may have been running for up to about two
-  seconds, which is how often `writd` checks whether setup has finished.
+  its prompt at that point. A command may already have been running, normally for no
+  more than two seconds, which is how often `writd` checks whether setup has finished.
 - **`RunAgent` runs, which `bailiff` uses.** The caller waits on a connection that
   the restart breaks, and the details needed to sign the result are lost with it.
   These VMs are stopped, as they are now.
@@ -248,6 +248,9 @@ keep its record and carry on. Its audit session has already been closed, so it c
 never be served again. If closing the audit session is what failed, `writd` still
 refuses to start.
 
+Treat a stop that fails later on in the same way. A run that finishes normally can
+leave a session detached too, if its network can't be removed.
+
 A detached agent run still uses memory and may still be working, so it counts towards
 the limit on runs until its VM has gone. That may happen without `writd` noticing, or
 may already have happened, if only removing the network failed. So `writd` regularly
@@ -286,9 +289,11 @@ matter once VMs survive a restart.
   different status.
 - If a run won't have a result, the guest tells the broker to abandon it, and the
   broker logs the reason and closes the session. That stops the VM. At the moment it
-  would wait forever. The guest does this after every run that ended without a result,
-  whether it couldn't fetch the prompt, start the agent or open the development shell,
-  or because the broker rejected the result.
+  would wait forever. The outermost guest script does this after every run, because
+  `nix develop` might fail before `writ-vm` starts. The broker ignores it if the run
+  already has a result.
+- `RunAgent` stops waiting when the session closes, too. At the moment it waits for its
+  whole 30-minute timeout.
 - Don't record such a run as failed. The agent may never have run, and `RunAgent` would
   sign that as the agent's work.
 - `writ-vm agent run` also keeps trying when it checks the broker's version, which it
