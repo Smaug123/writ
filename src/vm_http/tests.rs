@@ -77,7 +77,7 @@ pub(super) fn session_for_subnet(ipv4: Ipv4Cidr) -> VmHttpSession {
     VmHttpSession::new(
         "51b8fd0f-6c10-454c-b0e6-7df1d60e2e6d".parse().unwrap(),
         ipv4,
-        token(),
+        token().hash(),
     )
 }
 
@@ -407,14 +407,13 @@ async fn prepare_on_listener_uses_the_provided_bearer_and_bound_port() {
         .unwrap();
     let port = listener.broker_port().get();
     let bearer = VmHttpBearerToken::generate();
-    let bearer_str = bearer.as_str().to_string();
 
     let prepared = prepare_vm_http_session_on_listener(
         Arc::clone(&state),
         &config,
         "51b8fd0f-6c10-454c-b0e6-7df1d60e2e6d".parse().unwrap(),
         loopback_net(),
-        bearer,
+        bearer.hash(),
         listener,
         None,
         None,
@@ -424,7 +423,7 @@ async fn prepare_on_listener_uses_the_provided_bearer_and_bound_port() {
     // Unlike the ephemeral/generated host-broker path, both the port and the
     // bearer come from the caller (the broker-VM placement needs them fixed).
     assert_eq!(prepared.broker_port().get(), port);
-    assert_eq!(prepared.bearer_token().as_str(), bearer_str);
+    assert_eq!(prepared.session().token_hash, bearer.hash());
 }
 
 fn request(source: Ipv4Addr, authorization: Option<String>) -> VmHttpRequest {
@@ -637,6 +636,107 @@ proptest! {
         let session = session_for_subnet(subnet);
         let request = VmHttpRequest::new("GET", "/v1/session", authorization, peer_addr);
         let _ = authorize_vm_http_request(&session, &request);
+    }
+}
+
+/// How the broker used to check credentials, when it still had the token: build the
+/// only header it would accept and compare.
+fn is_exactly_the_right_header(
+    scheme: VmHttpAuthScheme,
+    token: &VmHttpBearerToken,
+    header: &str,
+) -> bool {
+    header
+        == match scheme {
+            VmHttpAuthScheme::Bearer => bearer(token.as_str()),
+            VmHttpAuthScheme::Basic => basic(token.as_str()),
+        }
+}
+
+fn arbitrary_token() -> impl Strategy<Value = VmHttpBearerToken> {
+    "[A-Za-z0-9._~-]{1,80}".prop_map(|raw| VmHttpBearerToken::new(raw).unwrap())
+}
+
+/// A small change to a correct header.
+#[derive(Clone, Debug)]
+enum HeaderEdit {
+    None,
+    Insert(prop::sample::Index, char),
+    Remove(prop::sample::Index),
+    Replace(prop::sample::Index, char),
+    /// Leave out Base64 padding, or add some.
+    SetPadding(usize),
+}
+
+impl HeaderEdit {
+    fn apply(self, header: &str) -> String {
+        let mut chars: Vec<char> = header.chars().collect();
+        match self {
+            Self::None => {}
+            Self::Insert(at, c) => chars.insert(at.index(chars.len() + 1), c),
+            Self::Remove(at) => drop(chars.remove(at.index(chars.len()))),
+            Self::Replace(at, c) => {
+                let at = at.index(chars.len());
+                chars[at] = c;
+            }
+            Self::SetPadding(count) => {
+                while chars.last() == Some(&'=') {
+                    chars.pop();
+                }
+                chars.extend(std::iter::repeat_n('=', count));
+            }
+        }
+        chars.into_iter().collect()
+    }
+}
+
+fn arbitrary_header_edit() -> impl Strategy<Value = HeaderEdit> {
+    // Mostly characters that can appear in a real header.
+    let char = || prop_oneof![9 => prop::char::range('+', 'z'), 1 => any::<char>()];
+    let at = || any::<prop::sample::Index>();
+    prop_oneof![
+        Just(HeaderEdit::None),
+        (at(), char()).prop_map(|(at, c)| HeaderEdit::Insert(at, c)),
+        at().prop_map(HeaderEdit::Remove),
+        (at(), char()).prop_map(|(at, c)| HeaderEdit::Replace(at, c)),
+        (0usize..4).prop_map(HeaderEdit::SetPadding),
+    ]
+}
+
+proptest! {
+    /// Checking a token against its hash accepts the same headers as comparing it
+    /// with the token itself.
+    #[test]
+    fn a_token_hash_accepts_exactly_the_right_header(
+        token in arbitrary_token(),
+        other in arbitrary_token(),
+        use_other in prop::bool::weighted(0.1),
+        send_basic in any::<bool>(),
+        expect_basic in any::<bool>(),
+        edit in arbitrary_header_edit(),
+    ) {
+        let subnet = Ipv4Cidr::new(Ipv4Addr::new(10, 1, 2, 0), 24).unwrap();
+        let session = VmHttpSession::new(
+            "51b8fd0f-6c10-454c-b0e6-7df1d60e2e6d".parse().unwrap(),
+            subnet,
+            token.hash(),
+        );
+        let sent = if use_other { &other } else { &token };
+        let correct = if send_basic { basic(sent.as_str()) } else { bearer(sent.as_str()) };
+        let header = edit.apply(&correct);
+        let scheme = if expect_basic { VmHttpAuthScheme::Basic } else { VmHttpAuthScheme::Bearer };
+
+        let got = authorize_vm_http_request_with_scheme(
+            &session,
+            &request(Ipv4Addr::new(10, 1, 2, 42), Some(header.clone())),
+            scheme,
+        );
+
+        prop_assert_eq!(
+            got == VmHttpAuthorization::Allow,
+            is_exactly_the_right_header(scheme, &token, &header),
+            "{:?} {:?}", scheme, header
+        );
     }
 }
 
@@ -1070,7 +1170,7 @@ async fn session_route_does_not_read_declared_body() {
 }
 
 #[tokio::test]
-async fn prepare_vm_http_session_returns_in_range_broker_port_and_redacted_token() {
+async fn prepare_vm_http_session_returns_in_range_broker_port() {
     let github = MockServer::start().await;
     let state = make_broker_state(&github);
     let temp = tempfile::tempdir().unwrap();
@@ -1096,6 +1196,7 @@ async fn prepare_vm_http_session_returns_in_range_broker_port_and_redacted_token
         &config,
         session_id,
         source_ipv4,
+        token().hash(),
         None,
         None,
     )
@@ -1105,8 +1206,6 @@ async fn prepare_vm_http_session_returns_in_range_broker_port_and_redacted_token
     assert!(range.contains(prepared.broker_port()));
     assert_eq!(prepared.session().session_id(), session_id);
     assert_eq!(prepared.session().source_ipv4(), source_ipv4);
-    assert!(prepared.bearer_token().as_str().starts_with("writ-vm-"));
-    assert!(!format!("{:?}", prepared.bearer_token()).contains(prepared.bearer_token().as_str()));
 }
 
 #[tokio::test]
@@ -1134,27 +1233,26 @@ async fn running_runtime_serves_session_and_shuts_down() {
         &config,
         session_id,
         source_ipv4,
+        token().hash(),
         None,
         None,
     )
     .await
     .unwrap();
     let addr = prepared.local_addr().unwrap();
-    let token = prepared.bearer_token().as_str().to_string();
 
     let running = prepared.spawn();
     let response = request_over_tcp(
         addr,
         &format!(
             "GET /v1/session HTTP/1.1\r\nHost: localhost\r\nAuthorization: {}\r\n\r\n",
-            bearer(&token)
+            bearer(token().as_str())
         ),
     )
     .await;
 
     assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
     assert!(response.contains(&session_id.to_string()), "{response}");
-    assert_eq!(running.bearer_token().as_str(), token);
     running.shutdown().await.unwrap();
 }
 
@@ -1225,7 +1323,7 @@ async fn vm_http_server_serves_authenticated_session_request() {
     let session = VmHttpSession::new(
         "51b8fd0f-6c10-454c-b0e6-7df1d60e2e6d".parse().unwrap(),
         loopback_net(),
-        token(),
+        token().hash(),
     );
     let server = tokio::spawn(serve_until_aborted(bound.into_listener(), session.clone()));
 
@@ -1256,7 +1354,7 @@ async fn vm_http_server_rejects_missing_auth() {
     let session = VmHttpSession::new(
         "51b8fd0f-6c10-454c-b0e6-7df1d60e2e6d".parse().unwrap(),
         loopback_net(),
-        token(),
+        token().hash(),
     );
     let server = tokio::spawn(serve_until_aborted(bound.into_listener(), session));
 
@@ -1280,7 +1378,7 @@ async fn vm_http_server_exits_when_shutdown_signal_set() {
     let session = VmHttpSession::new(
         "51b8fd0f-6c10-454c-b0e6-7df1d60e2e6d".parse().unwrap(),
         loopback_net(),
-        token(),
+        token().hash(),
     );
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let server = tokio::spawn(serve_bare(bound.into_listener(), session, shutdown_rx));
@@ -1318,7 +1416,7 @@ async fn nix_cli_can_authenticate_to_vm_http_nix_cache_route_with_netrc() {
     let session = VmHttpSession::new(
         "51b8fd0f-6c10-454c-b0e6-7df1d60e2e6d".parse().unwrap(),
         loopback_net(),
-        token.clone(),
+        token.hash(),
     );
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let server = tokio::spawn(serve_bare(bound.into_listener(), session, shutdown_rx));
@@ -1426,7 +1524,7 @@ fn source_subnet_can_be_taken_from_agent_network_ipv4() {
     let session = VmHttpSession::new(
         session_for_subnet(network.ipv4()).session_id(),
         network.ipv4(),
-        token(),
+        token().hash(),
     );
     assert_eq!(session.source_ipv4(), network.ipv4());
 }
@@ -1871,9 +1969,7 @@ mod brokered_route_audit_oracle {
                 VmHttpRequest::new(
                     "GET",
                     "/v1/nix/cache/nix-cache-info",
-                    Some(basic(&super::basic_authorization_value(
-                        &session_for_subnet(loopback_host()),
-                    ))),
+                    Some(basic(token().as_str())),
                     SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 34567)),
                 ),
                 Vec::new(),
