@@ -1,0 +1,390 @@
+# Keep agent VMs running when `writd` restarts
+
+Implement this plan with each stage on its own branch, stacked as necessary on
+previous branches, so that a reviewer can review each branch in isolation.
+
+## The problem
+
+When `writd` starts, it stops every agent VM left over from the previous process.
+Installing a new `writd`, or closing the terminal it runs in, therefore destroys
+any work an agent hasn't pushed yet.
+
+The VMs themselves are fine. They run under Apple's `container` service, so they
+keep going when `writd` exits, and so do their networks and firewall rules.
+`writd` stops them because it can no longer serve them. It kept these things only
+in memory:
+
+| What was lost | What the guest needs it for |
+| --- | --- |
+| The session's token | Every request to the broker |
+| The listener on the session's port | Every request to the broker |
+| The run's prompt and model | Starting the agent, once |
+| The task that waits for the run to finish | Stopping the VM afterwards |
+| The run's slot | Enforcing `max_concurrent_agent_runs` |
+| The list of Nix packages the session may download | Nix downloads (see stage 4) |
+
+The rest is already on disk. The session record has the port, subnet, VM
+name and IPv6 mode, and the audit log says whether the session is still open and
+whether its run has finished.
+
+## What should happen instead
+
+After a restart, each saved session ends up in one of three states:
+
+- **Resumed.** `writd` listens on the same port and accepts the same token. The
+  agent sees an outage and then carries on.
+- **Stopped.** This is what happens to every session today. It applies when the
+  session can't or shouldn't continue.
+- **Detached.** The VM keeps running without a broker, and `writ agent-vm list`
+  shows it as detached. You can still open a shell in it with `container exec`,
+  stop it, or restart `writd` to try again. This happens when `writd` couldn't find
+  out whether the session can continue, for example because `container` didn't
+  answer. It also happens if the new `writd` expects a different version of
+  `writ-vm`.
+
+These guarantees must hold:
+
+1. `writd` never serves a session whose audit session is closed.
+2. `writd` never serves a VM until it has reinstalled that VM's firewall rules and
+   read them back.
+3. Every VM has a session record until it has been removed.
+4. `writd` doesn't store the token, only a hash of it.
+5. The audit log records each time `writd` resumes a session.
+
+### This changes what a restart means
+
+At the moment, restarting `writd` takes away every agent's access. After this
+change it doesn't. An agent still can't use the broker while `writd` is stopped,
+but it can again once `writd` is back. To end a session for good, use
+`writ agent-vm stop`.
+
+### What isn't covered
+
+- **Runs still waiting for a slot.** They exist only in memory and are lost, as
+  they are now. Keeping them would mean storing prompts on disk.
+- **VMs that are still starting.** They are stopped. No agent work has happened
+  yet.
+- **`RunAgent` runs, which `bailiff` uses.** The caller waits on a connection that
+  the restart breaks, and the details needed to sign the result are lost with it.
+  These VMs are stopped, as they are now.
+- **Rebooting the Mac.** That stops the VMs themselves.
+- **Broker VMs, and every IPv6 mode except `ipv4_only_no_guest_ipv6`.** That is the
+  only mode that can start a session on current versions of `container`. Any other
+  sessions are stopped.
+- **Upgrades that change how `writ-vm` talks to `writd`.** The broker only accepts
+  clones, pushes and results from a `writ-vm` with the same contract version. If
+  that changes, running sessions become detached. Push anything you want to keep
+  before such an upgrade.
+- **Requests in progress when `writd` stops.** They fail and have to be retried.
+  Both agents already retry model requests (see below), but a `nix` command may need
+  running again. If `writd` crashes after saving a push but before replying, the
+  agent may push again, and you will see the same push twice in `writ promote list`.
+
+## How agents cope with an outage
+
+I measured this on 2026-12-31 with the current guest image, which has Claude Code
+2.1.358 and Codex 0.180.0. A fake model server on an isolated network dropped the
+connection halfway through an answer, then refused new connections for a while.
+Each result comes from a single run.
+
+| Outage | Claude Code | Codex |
+| --- | --- | --- |
+| 15 seconds | Finished | Finished |
+| 1 minute | Finished | Finished |
+| 3 minutes | Failed | Finished |
+| 10 minutes | Failed | Not measured |
+
+I also tried refusing connections from the start. Both agents finished after 47
+seconds and after 2 minutes 47 seconds. After nearly 10 minutes, Codex finished but
+Claude Code had failed.
+
+Claude Code gave up between 2 minutes 20 seconds and 3 minutes into the outage. In a
+separate 4-minute outage it failed with its default settings, but finished with
+`CLAUDE_CODE_MAX_RETRIES` set to either 15 or 300. I haven't tested 300 with a longer
+outage.
+
+How long is an outage likely to be? I have logs of ten starts on this Mac. Four took
+less than 0.3 seconds, five took between 7 and 113 seconds, and one never finished.
+Each slow start spent almost all of its time reading the signing key from the
+Keychain, which is where macOS can stop to ask for permission. It can ask again
+after a new build, so an upgrade is when the outage is likely to be longest.
+
+The other weak point is `writ-vm`, which reports a run's result only once. If
+`writd` is down at that moment, the result is lost, and because `writd` never
+hears that the run ended, the VM stays up until somebody stops it. The same thing
+happens if `writ-vm` can't fetch its prompt.
+
+## Alternatives
+
+- **Run a separate broker process for each VM.** Those processes would survive a
+  `writd` restart, so agents wouldn't notice it at all. But each would hold
+  credentials, run an old version after an upgrade, and need its own protocol to
+  talk to `writd`. That is a lot to maintain to avoid a short outage that agents
+  can already handle.
+- **Pass the open sockets from the old `writd` to the new one.** This doesn't help
+  after a crash. It also still needs everything in this plan, because the new
+  process has to learn the same facts.
+- **Store the token itself.** `writd` only ever compares it with what the guest
+  sends, so a hash is enough. The token has 244 random bits, so nobody can
+  find it from the hash by guessing.
+
+## Design
+
+### The session record
+
+Add an optional section to the record, and raise the schema version to 4:
+
+```rust
+/// Present once the session can be resumed.
+struct Resumable {
+    token_hash: TokenHash, // SHA-256
+    contract: u32,         // VM_HTTP_CONTRACT_VERSION when the VM started
+    workload: Workload,
+}
+enum Workload { Command, AgentRun(AgentRunId) }
+```
+
+`writd` writes it once the session no longer depends on anything in memory:
+
+- for a command, such as `writ agent interactive`, when the guest reports that
+  setup succeeded
+- for an agent run, when setup has succeeded *and* the guest has fetched its prompt
+
+A record without this section is always stopped. That covers old records, VMs that
+were still starting, and `RunAgent` runs, which never get one. No separate rules
+are needed for them.
+
+Writing this section must fail if the record has been removed. Otherwise it could
+recreate the record of a session that was stopped at the same moment.
+
+An older `writd` refuses to start if it finds a version 4 record. Stop all agent
+VMs before going back to an older version. The change from version 2 to version 3
+had the same restriction.
+
+### Deciding what to do
+
+A pure function takes the record, what the audit log says and the current
+configuration. It returns `Resume` with the validated details, or `Stop` or `Detach`
+with a reason.
+
+It returns `Stop` unless all of these are true:
+
+- the record has a `Resumable` section
+- the audit session exists and is open
+- the run, if there is one, has no recorded result
+- the broker runs on the host, and the IPv6 mode is `ipv4_only_no_guest_ipv6`, both
+  in the record and in the current configuration
+- the subnet pool is the one configured now, and the port is in the configured
+  range
+
+If they are all true but the contract version has changed, it returns `Detach`.
+Resuming would leave an agent that can think but can't push. If the VM turns out to
+have gone, stop the session instead, because there is nothing left to keep.
+
+The pool and port matter because the configuration may have changed. Until now no
+session has outlived the configuration it started with. In particular, `writd`
+avoids overlapping subnets by comparing their index within the pool, which only
+works if every session uses the same pool.
+
+Requests from a resumed session follow the new configuration. If you remove a
+repository from the policy and restart, agents lose access to it.
+
+### Starting up
+
+The order matters:
+
+1. Load the records and decide what to do with each one.
+2. Stop the sessions that can't continue.
+3. For each session to resume:
+   1. Check with `container` that the VM is running on the expected network.
+   2. Listen on the recorded port. Don't answer requests yet.
+   3. Reinstall the firewall rules with the existing `install --deny-guest-ipv6`
+      command. It replaces the rules atomically and reads them back, so the
+      privileged helper doesn't need to change.
+4. Look for audit rows without an outcome, as now. This has to happen before any
+   guest is served, or it would report requests that are still in progress.
+5. For each resumed session, record that in the audit log, then start answering
+   requests.
+6. Accept connections from the `writ` command. New sessions can't start before
+   this, so they can't take a port or subnet that a resumed session needs.
+
+If step 3 finds that the VM is gone, that its network is wrong or that the firewall
+rules can't be confirmed, stop the session. If `container` fails or times out, or
+the port is in use, leave the session detached.
+
+New sessions must not use the port of a detached one. The detached VM's firewall
+rules still allow that port, so its requests would reach the wrong broker. Subnets
+are already protected in this way, because `writd` checks the saved records before
+choosing one.
+
+One stuck VM must not keep the others offline, so every command in steps 2 and 3
+needs a time limit, and has to be killed when it runs out. If stopping a session
+fails, `writd` currently refuses to start. Instead, leave that session detached,
+keep its record and carry on. Its audit session has already been closed, so it can
+never be served again. If closing the audit session is what failed, `writd` still
+refuses to start.
+
+## Stages
+
+Stages 1 to 5 don't depend on each other. Stage 5 is worth having even if we go no
+further, and so is the part of stage 1 that reports a failed run. The others only
+matter once VMs survive a restart.
+
+### Stage 1: make the guest keep trying to report its result
+
+**Depends on**: nothing. Needs a new guest image.
+
+- `writ-vm` retries when it can't connect or gets a response that might be
+  temporary. It waits longer each time, up to 30 seconds, and doesn't give up. The
+  VM has nothing else to do by then, and stopping the session still ends it.
+- List the responses that are final, and retry everything else. For example, 426
+  means the contract version is wrong, which won't change. The broker also uses 400
+  for an upload that was cut off, which is worth retrying, so give that case a
+  different status.
+- If it can't fetch the prompt or start the agent, it reports a failed run. At the
+  moment the VM waits forever.
+- Set `CLAUDE_CODE_MAX_RETRIES=300` for Claude, so that it waits longer than two
+  minutes for the broker.
+- Increase `VM_HTTP_CONTRACT_VERSION`. Otherwise `writd` could later resume a run
+  whose old `writ-vm` had already tried to report its result, once, and given up.
+
+**How we know it works**
+
+- Property: for any sequence of connection failures and responses, `writ-vm` sends
+  the same result each time, stops at the first final response, and never waits
+  more than 30 seconds. Test this with a pure function that chooses the next step,
+  so that the test doesn't need to sleep.
+- Test: a server that is down when the agent finishes gets the result once it is
+  back.
+- Test: if the prompt is missing, the server gets a failed result.
+
+### Stage 2: make saving a run's output safe to retry
+
+**Depends on**: nothing.
+
+`writd` writes the output files directly to their final names. If it crashes
+halfway through, a retry finds a file with different contents and fails every time.
+Until now that couldn't happen, because the VM didn't outlive the crash. Write to a
+temporary file and rename it.
+
+**How we know it works**
+
+- Test, which fails today: leave behind each possible partial write, retry the
+  upload, and check that it succeeds and the files are complete.
+- The existing tests that refuse different contents still pass.
+
+### Stage 3: check tokens against a hash
+
+**Depends on**: nothing. Doesn't change behaviour.
+
+The HTTP session holds a `TokenHash` instead of the token. Nix sends the token as a
+Basic password, so decode that header and check the login and the hash separately.
+
+**How we know it works**
+
+- Property: for any header, the new check and the old one give the same answer.
+  Keep the old check in the test.
+- The type of a running session no longer contains the token.
+
+### Stage 4: let Nix recover from a restart
+
+**Depends on**: nothing.
+
+The broker only lets a guest download a package after it has served that package's
+description, and it remembers this in memory. Nix, however, remembers descriptions
+for 30 days. After a restart it would skip straight to the download, and the broker
+would refuse it every time.
+
+Set `narinfo-cache-positive-ttl` to about a minute in the guest's `nix.conf`, so
+that Nix soon asks for the description again. `writd` generates that file, so this
+doesn't need a new image. It does mean more requests, so measure how long a VM with
+`--warm devshell` takes to start before and after. If it is noticeably slower, save
+the list to disk instead.
+
+**How we know it works**
+
+- Test with the real `nix` and a new broker process: look up a package, restart the
+  broker, wait for the cached description to expire, and download the package. This
+  fails today.
+
+### Stage 5: don't let one stuck VM stop `writd` from starting
+
+**Depends on**: nothing.
+
+Add the time limits to stopping a session, leave a session detached if stopping it
+fails, and don't give its port to a new session.
+
+**How we know it works**
+
+- Test: with one session whose `container` command never returns, `writd` still
+  starts, stops the others and lists that one as detached. The command is killed.
+- Test: if the audit session can't be closed, `writd` refuses to start.
+- Property: a new session never gets a port or subnet from any saved record.
+
+### Stage 6: record which sessions can be resumed
+
+**Depends on**: stage 3.
+
+Add `Resumable` and schema version 4, and write it at the times given above.
+`writd` still stops every session when it starts.
+
+**How we know it works**
+
+- Property: any record can be written and read back unchanged. Version 2 and 3
+  records still load, and never have the new section.
+- Property: for any order of "setup finished", "prompt fetched" and "stopped", the
+  section is written exactly when it should be, and a removed record never comes
+  back.
+- The token never appears in the state directory.
+
+### Stage 7: resume interactive sessions
+
+**Depends on**: stages 4, 5 and 6.
+
+Add the decision, the startup order and the audit table, which needs schema version
+13. Resume `Workload::Command` sessions, and keep stopping agent runs. The network
+health monitor has to start as well, because at the moment it only starts with the
+first new session.
+
+**How we know it works**
+
+- Property: the decision matches a simple list of the rules, over every
+  combination of its inputs.
+- Property: start sessions, stop some, crash at a random point, change the
+  configuration and restart. The guarantees above hold every time. Drive this
+  through the crash points that the approve tests already use, with the fake
+  `container` and firewall tools.
+- Test: a client with the old token gets an answer from the new daemon on the same
+  port. A client with the wrong token doesn't.
+- Test: each failure in step 3 leaves the session stopped or detached, as described,
+  and doesn't stop another session from resuming.
+
+### Stage 8: resume agent runs
+
+**Depends on**: stages 1, 2 and 7.
+
+Resume `Workload::AgentRun` sessions, and start the task that waits for the run and
+then stops its VM. Each run takes a slot if one is free. If the limit was lowered
+and there aren't enough, the run continues without one, because stopping it would
+lose work. New runs still wait for a free slot.
+
+**How we know it works**
+
+- Extend the stage 7 property to runs. Each run gets at most one result, and its VM
+  is stopped once it has one, even if `writd` crashes between the two.
+- Property: resumed runs with a slot plus new runs never exceed the limit.
+
+### Stage 9: prove it on a real VM
+
+**Depends on**: stage 8.
+
+Add `scripts/prove-agent-vm-restart.sh`. Start an interactive session and a run,
+kill `writd` with `SIGKILL` and start it again. Then check that:
+
+- both VMs are still running, and both can use the broker
+- the run's result arrives and its VM stops
+- neither VM can reach the internet, before, during or after the restart
+- a session whose VM was removed during the outage is cleaned up
+
+Then update `docs/design/architecture.md`, which says that a restart stops every VM,
+and explain in the README what a restart does now.
