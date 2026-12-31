@@ -67,6 +67,9 @@ use guest_command::{
     build_agent_run_guest_command, workspace_bootstrap_audit_record, wrap_guest_command,
 };
 
+#[cfg(test)]
+pub(crate) use guest_command::nix_conf_prologue_script_for_test;
+
 mod run_outcome;
 pub(crate) use run_outcome::wait_for_agent_run_end;
 pub use run_outcome::{WaitForAgentRunOutcomeError, wait_for_agent_run_outcome};

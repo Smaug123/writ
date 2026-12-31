@@ -10,7 +10,8 @@ use std::sync::Arc;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use super::super::tests::{broker_with_open_session, loopback_net};
+use super::super::run_vm_http_runtime_until_shutdown;
+use super::super::tests::{broker_with_open_session, loopback_net, token};
 
 use super::test_support::*;
 use super::*;
@@ -1413,5 +1414,131 @@ async fn nar_admitted_via_prewarm_view_is_served_locally_through_the_cache_view(
             .is_some_and(|url| url.starts_with("file://")),
         "the NAR must be served from the pinned local dir, got {:?}",
         entries[1].upstream_url,
+    );
+}
+
+/// Run real Nix in the guest's configuration, with its own home directory.
+struct GuestNix {
+    /// The canonical path of `_temp`. Nix rejects a store path that contains a
+    /// symlink, and on macOS the temporary directory's path does.
+    dir: std::path::PathBuf,
+    _temp: tempfile::TempDir,
+}
+
+impl GuestNix {
+    fn new(cache_url: &str) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let guest = Self {
+            dir: temp.path().canonicalize().unwrap(),
+            _temp: temp,
+        };
+        let mut setup = guest.command("sh");
+        setup
+            .arg("-c")
+            .arg(crate::agent_vm_daemon::nix_conf_prologue_script_for_test())
+            .args(["writ-agent-vm-nix-setup", "true"])
+            .env("WRIT_BROKER_TOKEN", token().as_str())
+            .env("WRIT_NIX_CACHE_URL", cache_url)
+            .env("WRIT_NIX_BASIC_LOGIN", VM_NIX_BASIC_LOGIN)
+            .env("WRIT_NIX_NETRC", guest.dir.join("netrc"));
+        let setup = writ_core::process_spawn::output(&mut setup).unwrap();
+        assert!(setup.status.success(), "{setup:?}");
+        guest
+    }
+
+    fn command(&self, program: &str) -> std::process::Command {
+        let mut command = std::process::Command::new(program);
+        command
+            .env("HOME", self.dir.join("home"))
+            .env("XDG_CACHE_HOME", self.dir.join("cache"))
+            .env("NIX_CONF_DIR", self.dir.join("nix-conf"))
+            .env_remove("NIX_CONFIG")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        command
+    }
+
+    fn nix(&self, args: &[&str]) -> std::process::Output {
+        let output = writ_core::process_spawn::output(self.command("nix").args(args)).unwrap();
+        eprintln!("nix {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        output
+    }
+
+    /// Make everything that Nix remembers about binary caches this much older.
+    fn age_cache(&self, seconds: u32) {
+        let caches = std::fs::read_dir(self.dir.join("cache").join("nix")).unwrap();
+        let mut remembered = 0;
+        for entry in caches {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap();
+            if name.starts_with("binary-cache-") && name.ends_with(".sqlite") {
+                remembered += rusqlite::Connection::open(&path)
+                    .unwrap()
+                    .execute("UPDATE NARs SET timestamp = timestamp - ?1", [seconds])
+                    .unwrap();
+            }
+        }
+        assert!(remembered > 0, "Nix should have remembered the description");
+    }
+}
+
+/// A new broker doesn't know which package descriptions the last one served, and it
+/// refuses to serve the packages themselves until it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Nix"]
+async fn nix_can_download_a_package_that_it_looked_up_before_the_broker_restarted() {
+    let github = MockServer::start().await;
+    let (state, session) = broker_with_open_session(&github, loopback_net());
+    let cache = tempfile::tempdir().unwrap();
+    let start_broker = |listener: tokio::net::TcpListener| {
+        let nix_cache = nix_cache_service_with_local_cache(
+            &state,
+            DEAD_UPSTREAM,
+            cache.path(),
+            64 * 1024,
+            1024 * 1024,
+        );
+        let (shutdown, stopped) = tokio::sync::watch::channel(false);
+        let server = tokio::spawn(run_vm_http_runtime_until_shutdown(
+            listener,
+            session.clone(),
+            services_with_nix_cache(nix_cache),
+            stopped,
+        ));
+        (shutdown, server)
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = format!("http://{addr}{VM_NIX_CACHE_PATH_PREFIX}");
+    let guest = GuestNix::new(&url);
+
+    // Put a package in the broker's cache.
+    let source = guest.dir.join("source");
+    std::fs::write(&source, "hello").unwrap();
+    let store = guest.dir.join("store").display().to_string();
+    let source = source.to_str().unwrap();
+    let added = guest.nix(&["store", "add", "--store", &store, "--name", "hello", source]);
+    let package = String::from_utf8(added.stdout).unwrap().trim().to_string();
+    let cache_url = format!("file://{}", cache.path().display());
+    let copied = guest.nix(&["copy", "--from", &store, "--to", &cache_url, &package]);
+    assert!(copied.status.success());
+
+    let (shutdown, server) = start_broker(listener);
+    assert!(
+        guest
+            .nix(&["path-info", "--store", &url, &package])
+            .status
+            .success()
+    );
+    shutdown.send(true).unwrap();
+    server.await.unwrap().unwrap();
+
+    let (_shutdown, _server) = start_broker(tokio::net::TcpListener::bind(addr).await.unwrap());
+    guest.age_cache(61);
+    let destination = guest.dir.join("guest").display().to_string();
+    let downloaded = guest.nix(&["copy", "--from", &url, "--to", &destination, &package]);
+    assert!(
+        downloaded.status.success(),
+        "the download should work again"
     );
 }
