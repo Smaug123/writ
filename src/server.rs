@@ -289,7 +289,10 @@ async fn stop_when_finished<S: SecretStore + Send + Sync + 'static>(
         Ok(()) => agent_vm
             .stop_session(state, session_id)
             .await
-            .map_err(|err| format!("{err}; writd will keep trying to stop it")),
+            .map_err(|err| match agent_vm.will_retry_stop(session_id) {
+                true => format!("{err}; writd will keep trying to stop it"),
+                false => format!("{err}; stop it with `writ agent-vm stop`"),
+            }),
         Err(err) => Err(format!(
             "cannot tell whether the run has finished: {err}; stop it with `writ agent-vm stop`"
         )),

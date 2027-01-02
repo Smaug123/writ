@@ -1384,13 +1384,13 @@ async fn a_failed_stop_is_retried() {
     let state = make_state();
 
     daemon.stop_session(&state, session_id).await.unwrap_err();
-    assert!(daemon.failed_stops.lock().unwrap().contains(&session_id));
+    assert!(daemon.will_retry_stop(session_id));
 
     // An unknown session has nothing to clean up, even if we weren't sure of that before.
     let unknown = SessionId::new();
     daemon.failed_stops.lock().unwrap().insert(unknown);
     daemon.stop_session(&state, unknown).await.unwrap_err();
-    assert!(!daemon.failed_stops.lock().unwrap().contains(&unknown));
+    assert!(!daemon.will_retry_stop(unknown));
 }
 
 /// One VM that `container` can't remove must not keep the daemon from starting, or from
@@ -1517,6 +1517,57 @@ async fn a_requested_stop_does_not_wait_for_the_retries() {
     drop(busy);
     attempts.remove(&waiting).unwrap().await.unwrap();
     assert!(daemon.failed_stops.lock().unwrap().is_empty());
+}
+
+/// Once a VM has gone, its broker can take any length of time to finish its last requests.
+/// Other retries must not have to wait for that.
+#[tokio::test]
+async fn a_retry_gives_up_its_place_once_the_vm_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let args_log = dir.path().join("args.log");
+    let fake_tool = write_fake_vm_present_tool(dir.path(), &args_log, &dir.path().join("none"));
+    let (started, go) = (dir.path().join("started"), dir.path().join("go"));
+    let script = fs::read_to_string(&fake_tool).unwrap();
+    let wait = format!(
+        "#!/bin/sh\n: > {}\nwhile [ ! -e {} ]; do sleep 0.05; done\n",
+        shell_quote_path(&started),
+        shell_quote_path(&go),
+    );
+    fs::write(&fake_tool, script.replacen("#!/bin/sh\n", &wait, 1)).unwrap();
+    let (config, state_store) = daemon_config(dir.path(), &fake_tool);
+    occupy_subnet(&state_store, 252);
+    let session_id = state_store.load_all().unwrap()[0].session_id();
+    let daemon = Arc::new(AgentVmDaemon::new(config));
+    let state = make_state();
+    let until = async |done: &dyn Fn() -> bool| {
+        let wait = async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), wait).await
+    };
+
+    daemon.failed_stops.lock().unwrap().insert(session_id);
+    let mut attempts = HashMap::new();
+    daemon.start_stop_attempts(&state, &mut attempts);
+    until(&|| started.exists()).await.unwrap();
+    assert_eq!(
+        daemon.cleanup_permits.available_permits(),
+        MAX_CONCURRENT_CLEANUPS - 1
+    );
+
+    // Hold up everything after the VM's removal.
+    let running = daemon.running.lock().await;
+    fs::write(&go, "").unwrap();
+    until(&|| daemon.cleanup_permits.available_permits() == MAX_CONCURRENT_CLEANUPS)
+        .await
+        .expect("the attempt should have given up its place");
+    assert!(!attempts[&session_id].is_finished());
+
+    drop(running);
+    attempts.remove(&session_id).unwrap().await.unwrap();
+    assert!(state_store.load_all().unwrap().is_empty());
 }
 
 /// If the daemon can't take away a VM's access to the broker and can't stop it either, it

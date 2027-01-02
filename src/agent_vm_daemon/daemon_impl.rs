@@ -429,10 +429,20 @@ impl AgentVmDaemon {
         state: &Arc<BrokerState<S>>,
         session_id: SessionId,
     ) -> Result<(), AgentVmDaemonError> {
+        self.stop_session_with(state, session_id, None).await
+    }
+
+    /// Like [`Self::stop_session`]. Gives up the permit once the VM is gone.
+    async fn stop_session_with<S: SecretStore + Send + Sync + 'static>(
+        &self,
+        state: &Arc<BrokerState<S>>,
+        session_id: SessionId,
+        permit: Option<tokio::sync::SemaphorePermit<'_>>,
+    ) -> Result<(), AgentVmDaemonError> {
         let session_lock = self.session_lock_handle(session_id).await;
         let _session_guard = session_lock.lock().await;
 
-        let result = self.stop_session_locked(state, session_id).await;
+        let result = self.stop_session_locked(state, session_id, permit).await;
         match result {
             Ok(()) => {
                 self.failed_stops.lock().unwrap().remove(&session_id);
@@ -480,6 +490,11 @@ impl AgentVmDaemon {
         }
     }
 
+    /// Whether [`Self::retry_failed_stops`] will try to stop this session.
+    pub fn will_retry_stop(&self, session_id: SessionId) -> bool {
+        self.failed_stops.lock().unwrap().contains(&session_id)
+    }
+
     /// Keep trying to stop the sessions that couldn't be stopped before. Never returns.
     pub async fn retry_failed_stops<S: SecretStore + Send + Sync + 'static>(
         self: Arc<Self>,
@@ -508,8 +523,9 @@ impl AgentVmDaemon {
                 tokio::spawn(async move {
                     // Wait for this before taking the session's lock, so that an operator can
                     // still stop the session in the meantime.
-                    let _permit = daemon.background_cleanup_permit().await;
-                    match daemon.stop_session(&state, session_id).await {
+                    let permit = daemon.background_cleanup_permit().await;
+                    let stop = daemon.stop_session_with(&state, session_id, Some(permit));
+                    match stop.await {
                         Ok(()) => {
                             tracing::info!(session_id = %session_id, "stopped agent VM at last");
                         }
@@ -646,6 +662,7 @@ impl AgentVmDaemon {
         &self,
         state: &Arc<BrokerState<S>>,
         session_id: SessionId,
+        permit: Option<tokio::sync::SemaphorePermit<'_>>,
     ) -> Result<(), AgentVmDaemonError> {
         // A session id can name a run that has been accepted but not started —
         // `StartAgentRun` hands the id back before the VM exists, precisely so
@@ -736,7 +753,10 @@ impl AgentVmDaemon {
             Ok(())
         };
 
-        if let Err(err) = self.run_cleanup_session(session_id).await {
+        let cleanup = self.run_cleanup_session(session_id).await;
+        // What follows can take any length of time, and other cleanups may be waiting.
+        drop(permit);
+        if let Err(err) = cleanup {
             // Teardown failed: it leaves the material dir (and log) for the retry, so
             // the guest may still be live. Authority is already revoked (audit
             // closed); the in-process broker is left attached but de-authorised,
