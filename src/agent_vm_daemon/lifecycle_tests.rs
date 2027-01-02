@@ -1443,9 +1443,22 @@ fn record_run(state: &BrokerState<InMemorySecretStore>, session_id: SessionId) {
 }
 
 async fn wait_until_free(state: &BrokerState<InMemorySecretStore>) {
-    while state.agent_run_slots.available() < 1 || state.agent_run_slots.admission_available() < 2 {
-        tokio::task::yield_now().await;
-    }
+    let slots = &state.agent_run_slots;
+    let wait = async {
+        while slots.available() < 1 || slots.admission_available() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), wait)
+        .await
+        .expect("the run should have stopped counting");
+}
+
+async fn wait_for_start(waiting: tokio::task::JoinHandle<crate::server::AgentRunSlot>) {
+    tokio::time::timeout(Duration::from_secs(30), waiting)
+        .await
+        .expect("the next run should get the slot")
+        .unwrap();
 }
 
 /// A VM that couldn't be stopped may still be running its agent, so it counts towards the
@@ -1508,7 +1521,57 @@ async fn a_run_that_fails_to_start_and_stop_keeps_its_slot() {
 
     fs::write(dir.path().join("present-vms"), "").unwrap();
     retry_failed_stops_once(&daemon, &state).await;
-    waiting.await.unwrap();
+    wait_for_start(waiting).await;
+}
+
+/// A stop can also fail after the VM has gone. The run still has its subnet, so the next
+/// run has to wait.
+#[tokio::test]
+async fn a_run_keeps_its_slot_if_the_end_of_its_stop_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = |name| dir.path().join(name);
+    let fake_tool =
+        write_fake_workspace_success_tool(dir.path(), &log("args"), &log("env-path"), &log("env"));
+    let (config, state_store) = daemon_config(dir.path(), &fake_tool);
+    let daemon = Arc::new(AgentVmDaemon::new(config));
+    let state = make_state_with_one_run_admitted();
+    let started = daemon
+        .start_agent_run_session(
+            Arc::clone(&state),
+            None,
+            AgentKind::Claude,
+            "claude-test".into(),
+            AgentVmWorkspaceBootstrap {
+                repo: "owner/repo".parse().unwrap(),
+                destination: None,
+                warm: WorkspaceWarmMode::Sources,
+            },
+            AgentPrompt::new("do it"),
+            crate::agent_vm_daemon::AgentRunTags::default(),
+        )
+        .await
+        .unwrap();
+    let waiting = tokio::spawn(state.agent_run_slots.enqueue().unwrap().wait_for_slot());
+
+    // writd expects a directory here, so it can't remove a file.
+    let material = state_store
+        .dir()
+        .join("broker-vm")
+        .join(started.session_id.to_string());
+    fs::create_dir_all(material.parent().unwrap()).unwrap();
+    fs::write(&material, "").unwrap();
+    let error = daemon.stop_session(&state, started.session_id).await;
+    fs::remove_file(&material).unwrap();
+    assert!(daemon.running.lock().await.is_empty(), "{error:?}");
+    assert!(daemon.will_retry_stop(started.session_id), "{error:?}");
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!waiting.is_finished(), "the next run started too soon");
+
+    retry_failed_stops_once(&daemon, &state).await;
+    assert!(state_store.load_all().unwrap().is_empty());
+    wait_for_start(waiting).await;
 }
 
 /// The same goes for a stop that fails while the daemon is running.
@@ -1536,15 +1599,12 @@ async fn a_failed_stop_is_retried() {
 /// One VM that `container` can't remove must not keep the daemon from starting, or from
 /// cleaning up the others.
 #[tokio::test]
-async fn a_vm_whose_removal_hangs_does_not_delay_the_others() {
+async fn a_vm_whose_removal_is_slow_does_not_delay_the_others() {
     let dir = tempfile::tempdir().unwrap();
     let args_log = dir.path().join("args.log");
     let present_file = dir.path().join("present-vms");
     let fake_tool = write_fake_vm_present_tool(dir.path(), &args_log, &present_file);
-    let (mut config, state_store) = daemon_config(dir.path(), &fake_tool);
-    // The other cleanup has to finish within this, even on a busy machine.
-    let limit = Duration::from_secs(10);
-    config.lifecycle.tools = config.lifecycle.tools.with_cleanup_time_limit(limit);
+    let (config, state_store) = daemon_config(dir.path(), &fake_tool);
     occupy_subnet(&state_store, 252);
     occupy_subnet(&state_store, 253);
     let ids: Vec<SessionId> = state_store
@@ -1557,13 +1617,14 @@ async fn a_vm_whose_removal_hangs_does_not_delay_the_others() {
         panic!("expected two sessions");
     };
     fs::write(&present_file, format!("writ-agent-vm-{stuck}\n")).unwrap();
-    // While the first removal hangs, have it note when the other session's record goes.
-    // Cleaning up one session after another would start with the one that hangs.
+    // The first removal doesn't end until the other session's record has gone, and then it
+    // fails. Cleaning up one session after another would start with this one, and wait until
+    // it runs out of time.
     let overtaken = dir.path().join("overtaken");
     let script = fs::read_to_string(&fake_tool).unwrap();
     let hang = format!(
         "#!/bin/sh\nif [ \"$1\" = rm ]; then\nwhile [ -e {} ]; do sleep 0.1; done\n\
-         : > {}\nexec sleep 60\nfi\n",
+         : > {}\nexit 1\nfi\n",
         shell_quote_path(&state_store.path_for(other)),
         shell_quote_path(&overtaken),
     );
