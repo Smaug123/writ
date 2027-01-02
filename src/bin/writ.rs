@@ -858,6 +858,24 @@ fn require_terminal() -> Result<(), &'static str> {
 
 /// Run the agent for a session in this terminal. When it exits, ask whether to
 /// stop the VM, and only stop it if the answer is yes.
+fn session_to_attach(
+    sessions: Vec<writ::protocol::AgentVmSessionInfo>,
+    session_id: SessionId,
+) -> Result<writ::protocol::AgentVmSessionInfo, String> {
+    let session = sessions
+        .into_iter()
+        .find(|session| session.session_id == session_id)
+        .ok_or_else(|| format!("there is no agent VM with session id {session_id}"))?;
+    if !session.runtime_attached {
+        return Err(format!(
+            "the agent in {} can't work any more, because its VM has lost its connection to \
+             writd. writd may remove the VM at any time",
+            session.vm_name
+        ));
+    }
+    Ok(session)
+}
+
 fn attach_to_agent(
     socket: &Path,
     container: &Path,
@@ -869,10 +887,7 @@ fn attach_to_agent(
         ServerMessage::Error { message } => return Err(message.into()),
         other => return Err(format!("unexpected response: {other:?}").into()),
     };
-    let session = sessions
-        .into_iter()
-        .find(|session| session.session_id == session_id)
-        .ok_or_else(|| format!("there is no agent VM with session id {session_id}"))?;
+    let session = session_to_attach(sessions, session_id)?;
 
     let terminal: Vec<_> = ["TERM", "COLORTERM"]
         .into_iter()
@@ -1462,6 +1477,29 @@ fn reply_preview(reply: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// If writd restarts and can't stop an old VM, it keeps trying. Don't let anybody work
+    /// in that VM in the meantime.
+    #[test]
+    fn only_a_vm_that_writd_is_connected_to_can_be_attached() {
+        let info = |runtime_attached| writ::protocol::AgentVmSessionInfo {
+            session_id: SessionId::new(),
+            status: writ::agent_vm_lifecycle::AgentVmSessionStateStatus::Running,
+            subnet_index: 252,
+            vm_name: "writ-agent-vm-sample".into(),
+            network_name: "writ-agent-net-sample".into(),
+            broker_urls: vec![],
+            runtime_attached,
+            network_health: writ::agent_vm_lifecycle::NetworkHealth::Unknown,
+        };
+        let sessions = vec![info(false), info(true)];
+        let attach = |id| session_to_attach(sessions.clone(), id);
+        assert_eq!(attach(sessions[1].session_id).unwrap(), sessions[1]);
+        let error = attach(sessions[0].session_id).unwrap_err();
+        assert!(error.contains("lost its connection"), "{error}");
+        let error = attach(SessionId::new()).unwrap_err();
+        assert!(error.contains("there is no agent VM"), "{error}");
+    }
 
     /// **The call's timeout is a budget for the call, not for each read.**
     ///

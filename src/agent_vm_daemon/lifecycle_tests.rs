@@ -877,6 +877,35 @@ async fn daemon_stop_does_not_close_audit_session_when_vm_state_is_missing() {
     assert!(audit_session.closed_at.is_none());
 }
 
+/// The guest may still be running after a failed start, so close its session before
+/// anything that takes time, or that could be cancelled.
+#[tokio::test]
+async fn a_failed_start_closes_its_audit_session_straight_away() {
+    let Harness { daemon, .. } = Harness::new();
+    let state = make_state();
+    let session_id = SessionId::new();
+    state
+        .audit
+        .open_session(&SessionRecord {
+            session_id,
+            label: None,
+            agent_kind: None,
+            agent_model: None,
+            opened_at: UnixMillis::now(),
+            closed_at: None,
+        })
+        .unwrap();
+
+    // Stop at the first thing that it waits for.
+    let mut ending = Box::pin(daemon.end_failed_start(&state, session_id));
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    let _ = ending.as_mut().poll(&mut context);
+    drop(ending);
+
+    let session = state.audit.get_session(session_id).unwrap().unwrap();
+    assert!(session.closed_at.is_some());
+}
+
 #[tokio::test]
 async fn daemon_start_failure_after_audit_open_closes_audit_session() {
     let Harness {
@@ -1232,8 +1261,9 @@ async fn daemon_reconcile_preserves_state_record_when_cleanup_fails() {
     let report = daemon.reconcile_persisted_sessions(&audit).await.unwrap();
 
     assert!(report.cleaned().is_empty());
-    assert_eq!(report.failed().len(), 1);
-    let failure = &report.failed()[0];
+    assert!(report.is_clean(), "the daemon can start and try again");
+    assert_eq!(report.detached().len(), 1);
+    let failure = &report.detached()[0];
     assert_eq!(failure.session_id(), session_id);
     assert_eq!(failure.stage(), AgentVmReconcileStage::Cleanup);
     let remaining = state_store.load_all().unwrap();
@@ -1279,8 +1309,9 @@ async fn daemon_reconcile_preserves_firewall_and_revokes_authority_when_vm_absen
     let report = daemon.reconcile_persisted_sessions(&audit).await.unwrap();
 
     assert!(report.cleaned().is_empty());
-    assert_eq!(report.failed().len(), 1);
-    assert_eq!(report.failed()[0].stage(), AgentVmReconcileStage::Cleanup);
+    assert!(report.is_clean(), "the daemon can start and try again");
+    assert_eq!(report.detached().len(), 1);
+    assert_eq!(report.detached()[0].stage(), AgentVmReconcileStage::Cleanup);
 
     // Problem A — the PF anchor (and the shared network) MUST NOT be removed while
     // the agent VM cannot be proven absent.
@@ -1310,6 +1341,271 @@ async fn daemon_reconcile_preserves_firewall_and_revokes_authority_when_vm_absen
     let remaining = state_store.load_all().unwrap();
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].session_id(), session_id);
+}
+
+/// The daemon keeps trying to stop a VM that it couldn't stop when it started.
+#[tokio::test]
+async fn a_vm_that_could_not_be_stopped_at_startup_is_stopped_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let args_log = dir.path().join("args.log");
+    let present_file = dir.path().join("present-vms");
+    let fake_tool = write_fake_vm_present_tool(dir.path(), &args_log, &present_file);
+    let (config, state_store) = daemon_config(dir.path(), &fake_tool);
+    occupy_subnet(&state_store, 252);
+    let session_id = state_store.load_all().unwrap().pop().unwrap().session_id();
+    fs::write(&present_file, format!("writ-agent-vm-{session_id}\n")).unwrap();
+    let daemon = Arc::new(AgentVmDaemon::new(config));
+    let state = make_state();
+    let report = daemon
+        .reconcile_persisted_sessions(&state.audit)
+        .await
+        .unwrap();
+    assert_eq!(report.detached().len(), 1);
+
+    retry_failed_stops_once(&daemon, &state).await;
+    assert_eq!(state_store.load_all().unwrap().len(), 1);
+
+    fs::write(&present_file, "").unwrap();
+    retry_failed_stops_once(&daemon, &state).await;
+    assert!(state_store.load_all().unwrap().is_empty());
+    assert!(daemon.failed_stops.lock().unwrap().is_empty());
+}
+
+/// The same goes for a stop that fails while the daemon is running.
+#[tokio::test]
+async fn a_failed_stop_is_retried() {
+    let dir = tempfile::tempdir().unwrap();
+    let args_log = dir.path().join("args.log");
+    let fake_tool = write_fake_pf_remove_failure_tool(dir.path(), &args_log);
+    let (config, state_store) = daemon_config(dir.path(), &fake_tool);
+    occupy_subnet(&state_store, 252);
+    let session_id = state_store.load_all().unwrap().pop().unwrap().session_id();
+    let daemon = AgentVmDaemon::new(config);
+    let state = make_state();
+
+    daemon.stop_session(&state, session_id).await.unwrap_err();
+    assert!(daemon.will_retry_stop(session_id));
+
+    // An unknown session has nothing to clean up, even if we weren't sure of that before.
+    let unknown = SessionId::new();
+    daemon.failed_stops.lock().unwrap().insert(unknown);
+    daemon.stop_session(&state, unknown).await.unwrap_err();
+    assert!(!daemon.will_retry_stop(unknown));
+}
+
+/// One VM that `container` can't remove must not keep the daemon from starting, or from
+/// cleaning up the others.
+#[tokio::test]
+async fn a_vm_whose_removal_hangs_does_not_delay_the_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let args_log = dir.path().join("args.log");
+    let present_file = dir.path().join("present-vms");
+    let fake_tool = write_fake_vm_present_tool(dir.path(), &args_log, &present_file);
+    let (mut config, state_store) = daemon_config(dir.path(), &fake_tool);
+    // The other cleanup has to finish within this, even on a busy machine.
+    let limit = Duration::from_secs(10);
+    config.lifecycle.tools = config.lifecycle.tools.with_cleanup_time_limit(limit);
+    occupy_subnet(&state_store, 252);
+    occupy_subnet(&state_store, 253);
+    let ids: Vec<SessionId> = state_store
+        .load_all()
+        .unwrap()
+        .iter()
+        .map(|state| state.session_id())
+        .collect();
+    let [stuck, other] = ids[..] else {
+        panic!("expected two sessions");
+    };
+    fs::write(&present_file, format!("writ-agent-vm-{stuck}\n")).unwrap();
+    // While the first removal hangs, have it note when the other session's record goes.
+    // Cleaning up one session after another would start with the one that hangs.
+    let overtaken = dir.path().join("overtaken");
+    let script = fs::read_to_string(&fake_tool).unwrap();
+    let hang = format!(
+        "#!/bin/sh\nif [ \"$1\" = rm ]; then\nwhile [ -e {} ]; do sleep 0.1; done\n\
+         : > {}\nexec sleep 60\nfi\n",
+        shell_quote_path(&state_store.path_for(other)),
+        shell_quote_path(&overtaken),
+    );
+    fs::write(&fake_tool, script.replacen("#!/bin/sh\n", &hang, 1)).unwrap();
+    let daemon = AgentVmDaemon::new(config);
+    let audit = Arc::new(AuditLog::open_in_memory().unwrap());
+
+    let report = daemon.reconcile_persisted_sessions(&audit).await.unwrap();
+
+    assert!(overtaken.exists(), "the other cleanup waited");
+    assert!(report.is_clean());
+    assert_eq!(report.cleaned(), &[other]);
+    assert_eq!(report.detached().len(), 1);
+    assert_eq!(report.detached()[0].session_id(), stuck);
+}
+
+/// Trying again to stop one VM doesn't wait for another, and there is only ever one attempt
+/// for each.
+#[tokio::test]
+async fn attempts_to_stop_vms_do_not_wait_for_each_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let args_log = dir.path().join("args.log");
+    let present_file = dir.path().join("present-vms");
+    let fake_tool = write_fake_vm_present_tool(dir.path(), &args_log, &present_file);
+    let (config, state_store) = daemon_config(dir.path(), &fake_tool);
+    occupy_subnet(&state_store, 252);
+    occupy_subnet(&state_store, 253);
+    let ids: Vec<SessionId> = state_store
+        .load_all()
+        .unwrap()
+        .iter()
+        .map(|state| state.session_id())
+        .collect();
+    let daemon = Arc::new(AgentVmDaemon::new(config));
+    daemon.failed_stops.lock().unwrap().extend(&ids);
+    let state = make_state();
+    // Hold the first session's lock, so that an attempt to stop it can't get anywhere.
+    let lock = daemon.session_lock_handle(ids[0]).await;
+    let busy = lock.lock().await;
+
+    let mut attempts = HashMap::new();
+    daemon.start_stop_attempts(&state, &mut attempts);
+    attempts.remove(&ids[1]).unwrap().await.unwrap();
+    let remaining = state_store.load_all().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].session_id(), ids[0]);
+
+    let first_attempt = attempts[&ids[0]].id();
+    daemon.start_stop_attempts(&state, &mut attempts);
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[&ids[0]].id(), first_attempt);
+
+    drop(busy);
+    attempts.remove(&ids[0]).unwrap().await.unwrap();
+    assert!(state_store.load_all().unwrap().is_empty());
+}
+
+/// However many old VMs are waiting to be cleaned up, an operator can stop any VM at once.
+#[tokio::test]
+async fn a_requested_stop_does_not_wait_for_the_retries() {
+    let dir = tempfile::tempdir().unwrap();
+    let args_log = dir.path().join("args.log");
+    let present_file = dir.path().join("present-vms");
+    let fake_tool = write_fake_vm_present_tool(dir.path(), &args_log, &present_file);
+    let (config, state_store) = daemon_config(dir.path(), &fake_tool);
+    occupy_subnet(&state_store, 252);
+    occupy_subnet(&state_store, 253);
+    let sessions = state_store.load_all().unwrap();
+    let daemon = Arc::new(AgentVmDaemon::new(config));
+    let state = make_state();
+    let all = u32::try_from(MAX_CONCURRENT_CLEANUPS).unwrap();
+    let busy = daemon.cleanup_permits.acquire_many(all).await.unwrap();
+
+    let waiting = sessions[0].session_id();
+    daemon.failed_stops.lock().unwrap().insert(waiting);
+    let mut attempts = HashMap::new();
+    daemon.start_stop_attempts(&state, &mut attempts);
+    // Let the attempt get as far as it can.
+    tokio::task::yield_now().await;
+
+    // Stop the other VM first, then the one that is waiting.
+    for session in sessions.iter().rev() {
+        let stop = daemon.stop_session(&state, session.session_id());
+        tokio::time::timeout(Duration::from_secs(30), stop)
+            .await
+            .expect("the stop should not have to wait")
+            .unwrap();
+    }
+    assert!(!attempts[&waiting].is_finished());
+
+    drop(busy);
+    attempts.remove(&waiting).unwrap().await.unwrap();
+    assert!(daemon.failed_stops.lock().unwrap().is_empty());
+}
+
+/// Once a VM has gone, its broker can take any length of time to finish its last requests.
+/// Other retries must not have to wait for that.
+#[tokio::test]
+async fn a_retry_gives_up_its_place_once_the_vm_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let args_log = dir.path().join("args.log");
+    let fake_tool = write_fake_vm_present_tool(dir.path(), &args_log, &dir.path().join("none"));
+    let (started, go) = (dir.path().join("started"), dir.path().join("go"));
+    let script = fs::read_to_string(&fake_tool).unwrap();
+    let wait = format!(
+        "#!/bin/sh\n: > {}\nwhile [ ! -e {} ]; do sleep 0.05; done\n",
+        shell_quote_path(&started),
+        shell_quote_path(&go),
+    );
+    fs::write(&fake_tool, script.replacen("#!/bin/sh\n", &wait, 1)).unwrap();
+    let (config, state_store) = daemon_config(dir.path(), &fake_tool);
+    occupy_subnet(&state_store, 252);
+    let session_id = state_store.load_all().unwrap()[0].session_id();
+    let daemon = Arc::new(AgentVmDaemon::new(config));
+    let state = make_state();
+    let until = async |done: &dyn Fn() -> bool| {
+        let wait = async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), wait).await
+    };
+
+    daemon.failed_stops.lock().unwrap().insert(session_id);
+    let mut attempts = HashMap::new();
+    daemon.start_stop_attempts(&state, &mut attempts);
+    until(&|| started.exists()).await.unwrap();
+    assert_eq!(
+        daemon.cleanup_permits.available_permits(),
+        MAX_CONCURRENT_CLEANUPS - 1
+    );
+
+    // Hold up everything after the VM's removal.
+    let running = daemon.running.lock().await;
+    fs::write(&go, "").unwrap();
+    until(&|| daemon.cleanup_permits.available_permits() == MAX_CONCURRENT_CLEANUPS)
+        .await
+        .expect("the attempt should have given up its place");
+    assert!(!attempts[&session_id].is_finished());
+
+    drop(running);
+    attempts.remove(&session_id).unwrap().await.unwrap();
+    assert!(state_store.load_all().unwrap().is_empty());
+}
+
+/// If the daemon can't take away a VM's access to the broker and can't stop it either, it
+/// must not start.
+#[tokio::test]
+async fn a_vm_that_keeps_its_authority_stops_the_daemon_from_starting() {
+    let dir = tempfile::tempdir().unwrap();
+    let args_log = dir.path().join("args.log");
+    let fake_tool = write_fake_pf_remove_failure_tool(dir.path(), &args_log);
+    let (config, state_store) = daemon_config(dir.path(), &fake_tool);
+    occupy_subnet(&state_store, 252);
+    let audit_path = dir.path().join("audit.db");
+    let audit = Arc::new(AuditLog::open(&audit_path).unwrap());
+    rusqlite::Connection::open(&audit_path)
+        .unwrap()
+        .execute("DROP TABLE session", [])
+        .unwrap();
+    let daemon = AgentVmDaemon::new(config);
+
+    let report = daemon.reconcile_persisted_sessions(&audit).await.unwrap();
+
+    assert!(!report.is_clean());
+    assert!(report.detached().is_empty());
+    assert_eq!(
+        report.failed()[0].stage(),
+        AgentVmReconcileStage::AuditClose
+    );
+}
+
+/// A session's firewall rules let it reach its port even when nothing listens there.
+#[test]
+fn a_saved_session_reserves_its_port() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = AgentVmSessionStateStore::new(dir.path().join("state"));
+    assert!(saved_broker_ports(&store).unwrap().is_empty());
+    occupy_subnet(&store, 252);
+    let reserved = saved_broker_ports(&store).unwrap();
+    assert_eq!(reserved, BTreeSet::from([BrokerPort::new(51375).unwrap()]));
 }
 
 /// The stop path's managed-session classification: a present record is managed, a

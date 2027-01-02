@@ -496,6 +496,11 @@ impl AgentVmSessionState {
         &self.names
     }
 
+    /// The ports that this session's firewall rules let it reach.
+    pub fn broker_ports(&self) -> &BrokerPorts {
+        &self.broker_ports
+    }
+
     pub fn ipv6_mode(&self) -> Ipv6IsolationMode {
         self.ipv6_mode
     }
@@ -642,7 +647,7 @@ impl AgentVmSessionStateStore {
     ) -> Result<(), AgentVmSessionStateError> {
         for existing in self.load_all_unlocked()? {
             if existing.session_id() != requested.session_id()
-                && existing.subnet_index() == requested.subnet_index()
+                && existing.network().overlaps(requested.network())
             {
                 return Err(AgentVmSessionStateError::SubnetIndexAlreadyAllocated {
                     subnet_index: requested.subnet_index(),

@@ -119,7 +119,7 @@ http = { version = "1", optional = true }
 http-body = { version = "1", optional = true }
 http-body-util = { version = "0.1", optional = true }
 bytes = { version = "1", optional = true }
-futures-util = { version = "0.3", default-features = false, optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"], optional = true }
 xz2 = { version = "0.1", features = ["static"], optional = true }
 zstd = { version = "0.13", optional = true }
 libc = "0.2"

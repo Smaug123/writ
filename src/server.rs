@@ -289,16 +289,20 @@ async fn stop_when_finished<S: SecretStore + Send + Sync + 'static>(
         Ok(()) => agent_vm
             .stop_session(state, session_id)
             .await
-            .map_err(|err| err.to_string()),
-        Err(err) => Err(format!("cannot tell whether the run has finished: {err}")),
+            .map_err(|err| match agent_vm.will_retry_stop(session_id) {
+                true => format!("{err}; writd will keep trying to stop it"),
+                false => format!("{err}; stop it with `writ agent-vm stop`"),
+            }),
+        Err(err) => Err(format!(
+            "cannot tell whether the run has finished: {err}; stop it with `writ agent-vm stop`"
+        )),
     };
     if let Err(error) = stopped {
         tracing::error!(
             session_id = %session_id,
             run_id = %run_id,
             error,
-            "agent VM was not stopped after its run and may still hold broker authority; \
-             stop it with `writ agent-vm stop`",
+            "agent VM was not stopped after its run and may still hold broker authority",
         );
     }
 }

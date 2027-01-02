@@ -52,6 +52,7 @@ use proxy_common::{ClaudeBackend, OpenAiBackend, ProxyEffect, ProxyStream};
 use route_table::{BrokeredRoute, ContractCheck, HostMintedRoute, PlainRoute, VmHttpRoute};
 use writ_core::byte_size::ByteSize;
 
+use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -696,6 +697,17 @@ pub async fn bind_ephemeral_vm_http_listener(
     bind_addr: Ipv4Addr,
     allowed_ports: BrokerPortRange,
 ) -> Result<BoundVmHttpListener, VmHttpBindError> {
+    bind_unreserved_vm_http_listener(bind_addr, allowed_ports, &BTreeSet::new()).await
+}
+
+/// Like [`bind_ephemeral_vm_http_listener`], but avoid `reserved_ports`. Another VM's
+/// firewall rules might still let it reach one of those, even though nothing is listening
+/// there.
+pub async fn bind_unreserved_vm_http_listener(
+    bind_addr: Ipv4Addr,
+    allowed_ports: BrokerPortRange,
+    reserved_ports: &BTreeSet<BrokerPort>,
+) -> Result<BoundVmHttpListener, VmHttpBindError> {
     let min = allowed_ports.min().get();
     let max = allowed_ports.max().get();
     let mut attempts = 0;
@@ -707,7 +719,7 @@ pub async fn bind_ephemeral_vm_http_listener(
         let Ok(broker_port) = BrokerPort::new(port) else {
             continue;
         };
-        if allowed_ports.contains(broker_port) {
+        if allowed_ports.contains(broker_port) && !reserved_ports.contains(&broker_port) {
             return Ok(BoundVmHttpListener {
                 listener,
                 broker_port,
@@ -721,6 +733,9 @@ pub async fn bind_ephemeral_vm_http_listener(
         let port = min + ((start + offset) % width) as u16;
         let broker_port =
             BrokerPort::new(port).expect("ports inside a BrokerPortRange are broker ports");
+        if reserved_ports.contains(&broker_port) {
+            continue;
+        }
         attempts += 1;
         match TcpListener::bind(SocketAddr::new(IpAddr::V4(bind_addr), port)).await {
             Ok(listener) => {
@@ -752,21 +767,27 @@ pub async fn bind_vm_http_listener(
 }
 
 /// Reserve a port in the configured range and prepare the services. Pass `None` to
-/// disable agent runs or Git pushes.
+/// disable agent runs or Git pushes. The port is never one of `reserved_ports`.
 ///
 /// Use the port and the guest's token to configure the firewall and guest before
 /// calling [`PreparedVmHttpSession::spawn`].
+#[allow(clippy::too_many_arguments)]
 pub async fn prepare_vm_http_session_with_agent_runs<S: SecretStore + Send + Sync + 'static>(
     state: Arc<BrokerState<S>>,
     config: &VmHttpRuntimeConfig,
     session_id: SessionId,
     source_ipv4: Ipv4Cidr,
     token_hash: VmHttpTokenHash,
+    reserved_ports: &BTreeSet<BrokerPort>,
     agent_runs: Option<VmHttpAgentRunService<S>>,
     git_push: Option<VmHttpGitPushService<S>>,
 ) -> Result<PreparedVmHttpSession<S>, VmHttpRuntimeError> {
-    let listener =
-        bind_ephemeral_vm_http_listener(config.bind_addr, config.broker_port_range).await?;
+    let listener = bind_unreserved_vm_http_listener(
+        config.bind_addr,
+        config.broker_port_range,
+        reserved_ports,
+    )
+    .await?;
     prepare_vm_http_session_on_listener(
         state,
         config,

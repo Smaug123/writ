@@ -469,6 +469,14 @@ impl AgentNetwork {
         self.ipv6
     }
 
+    /// Whether the two networks share any addresses. They might come from different
+    /// pools, so comparing their indices isn't enough.
+    pub fn overlaps(self, other: Self) -> bool {
+        // All agent networks have the same prefix lengths, so two subnets either are the
+        // same or have nothing in common.
+        self.ipv4 == other.ipv4 || self.ipv6 == other.ipv6
+    }
+
     /// The first host address in the session's IPv4 subnet.
     pub fn ipv4_gateway(self) -> Ipv4Addr {
         self.ipv4.first_host()
