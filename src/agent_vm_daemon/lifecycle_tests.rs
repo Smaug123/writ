@@ -877,6 +877,35 @@ async fn daemon_stop_does_not_close_audit_session_when_vm_state_is_missing() {
     assert!(audit_session.closed_at.is_none());
 }
 
+/// The guest may still be running after a failed start, so close its session before
+/// anything that takes time, or that could be cancelled.
+#[tokio::test]
+async fn a_failed_start_closes_its_audit_session_straight_away() {
+    let Harness { daemon, .. } = Harness::new();
+    let state = make_state();
+    let session_id = SessionId::new();
+    state
+        .audit
+        .open_session(&SessionRecord {
+            session_id,
+            label: None,
+            agent_kind: None,
+            agent_model: None,
+            opened_at: UnixMillis::now(),
+            closed_at: None,
+        })
+        .unwrap();
+
+    // Stop at the first thing that it waits for.
+    let mut ending = Box::pin(daemon.end_failed_start(&state, session_id));
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    let _ = ending.as_mut().poll(&mut context);
+    drop(ending);
+
+    let session = state.audit.get_session(session_id).unwrap().unwrap();
+    assert!(session.closed_at.is_some());
+}
+
 #[tokio::test]
 async fn daemon_start_failure_after_audit_open_closes_audit_session() {
     let Harness {
@@ -1372,9 +1401,6 @@ async fn a_vm_whose_removal_hangs_does_not_delay_the_others() {
     let args_log = dir.path().join("args.log");
     let present_file = dir.path().join("present-vms");
     let fake_tool = write_fake_vm_present_tool(dir.path(), &args_log, &present_file);
-    let script = fs::read_to_string(&fake_tool).unwrap();
-    let hang = "#!/bin/sh\nif [ \"$1\" = rm ]; then exec sleep 60; fi\n";
-    fs::write(&fake_tool, script.replacen("#!/bin/sh\n", hang, 1)).unwrap();
     let (mut config, state_store) = daemon_config(dir.path(), &fake_tool);
     // The other cleanup has to finish within this, even on a busy machine.
     let limit = Duration::from_secs(10);
@@ -1391,13 +1417,23 @@ async fn a_vm_whose_removal_hangs_does_not_delay_the_others() {
         panic!("expected two sessions");
     };
     fs::write(&present_file, format!("writ-agent-vm-{stuck}\n")).unwrap();
+    // While the first removal hangs, have it note when the other session's record goes.
+    // Cleaning up one session after another would start with the one that hangs.
+    let overtaken = dir.path().join("overtaken");
+    let script = fs::read_to_string(&fake_tool).unwrap();
+    let hang = format!(
+        "#!/bin/sh\nif [ \"$1\" = rm ]; then\nwhile [ -e {} ]; do sleep 0.1; done\n\
+         : > {}\nexec sleep 60\nfi\n",
+        shell_quote_path(&state_store.path_for(other)),
+        shell_quote_path(&overtaken),
+    );
+    fs::write(&fake_tool, script.replacen("#!/bin/sh\n", &hang, 1)).unwrap();
     let daemon = AgentVmDaemon::new(config);
     let audit = Arc::new(AuditLog::open_in_memory().unwrap());
 
-    let started = Instant::now();
     let report = daemon.reconcile_persisted_sessions(&audit).await.unwrap();
 
-    assert!(started.elapsed() < limit * 4, "{:?}", started.elapsed());
+    assert!(overtaken.exists(), "the other cleanup waited");
     assert!(report.is_clean());
     assert_eq!(report.cleaned(), &[other]);
     assert_eq!(report.detached().len(), 1);

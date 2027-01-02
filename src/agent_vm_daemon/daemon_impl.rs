@@ -164,14 +164,11 @@ impl AgentVmDaemon {
             .await;
 
             if start_result.is_err() {
-                self.note_failed_stop(session_id).await;
+                self.end_failed_start(&state, session_id).await;
             }
-            start_result.map_err(|err| {
-                close_audit_session_best_effort(&state, session_id);
-                AgentVmDaemonError::StartFailed {
-                    session_id,
-                    source: Box::new(err),
-                }
+            start_result.map_err(|err| AgentVmDaemonError::StartFailed {
+                session_id,
+                source: Box::new(err),
             })
         }
         .await;
@@ -345,7 +342,7 @@ impl AgentVmDaemon {
             .await;
 
             if start_result.is_err() {
-                self.note_failed_stop(session_id).await;
+                self.end_failed_start(&state, session_id).await;
             }
             start_result
                 .map(|started| AgentRunStarted {
@@ -353,12 +350,9 @@ impl AgentVmDaemon {
                     run_id,
                     broker_url: started.broker_url().to_string(),
                 })
-                .map_err(|err| {
-                    close_audit_session_best_effort(&state, session_id);
-                    AgentVmDaemonError::StartFailed {
-                        session_id,
-                        source: Box::new(err),
-                    }
+                .map_err(|err| AgentVmDaemonError::StartFailed {
+                    session_id,
+                    source: Box::new(err),
                 })
         }
         .await;
@@ -450,6 +444,19 @@ impl AgentVmDaemon {
         drop(session_lock);
         self.drop_idle_session_lock(session_id).await;
         result
+    }
+
+    /// Close the audit session of a VM that didn't start, then remember to try again if its
+    /// cleanup failed as well. Hold the session's lock.
+    pub(super) async fn end_failed_start<S: SecretStore + Send + Sync + 'static>(
+        &self,
+        state: &BrokerState<S>,
+        session_id: SessionId,
+    ) {
+        // Do this before waiting for anything. The VM may still be running, and if this task
+        // gets cancelled, nothing else would close the session.
+        close_audit_session_best_effort(state, session_id);
+        self.note_failed_stop(session_id).await;
     }
 
     /// Remember to try again if cleaning up a session left its record behind. Hold the
