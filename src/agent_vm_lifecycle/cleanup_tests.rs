@@ -175,7 +175,9 @@ fn broker_vm_cleanup_preserves_shared_network_until_agent_absent() {
 
     // Agent VM not proven absent (`remove_shared_network = false`): the shared
     // network the agent also joins must be preserved, so no `network rm` for it.
-    run_broker_vm_cleanup_until_absent(&tool, session_id(), "writ-shared-net", false).unwrap();
+    let deadline = CleanupDeadline::after(CLEANUP_TIME_LIMIT);
+    run_broker_vm_cleanup_until_absent(&tool, session_id(), "writ-shared-net", false, deadline)
+        .unwrap();
 
     let args = std::fs::read_to_string(&args_log).unwrap();
     assert!(
@@ -183,6 +185,60 @@ fn broker_vm_cleanup_preserves_shared_network_until_agent_absent() {
         "the shared internal network must be preserved while the agent VM is \
          unproven-absent; args:\n{args}"
     );
+}
+
+/// Cleaning up a session can take dozens of commands. If they all hang, the time limit
+/// applies to all of them together.
+#[test]
+fn a_cleanup_whose_commands_all_hang_ends_in_time_and_leaves_none_running() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let pids = dir.path().join("pids");
+    let tool = dir.path().join("hangs");
+    let script = format!(
+        "#!/bin/sh\necho $$ >> '{}'\nexec sleep 60\n",
+        pids.display()
+    );
+    std::fs::write(&tool, script).unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let limit = std::time::Duration::from_secs(1);
+    let mut plan = plan(7).stop_plan();
+    plan.tools = AgentVmToolPaths::new(&tool, &tool, &tool).with_cleanup_time_limit(limit);
+
+    let started = std::time::Instant::now();
+    let errors = stop_agent_vm_session(&plan).unwrap_err();
+    let elapsed = started.elapsed();
+
+    // The first command to hang was a check for the VM. Nothing had time to run after it.
+    let ProcessInvocationError::TimedOut { args, .. } = &errors.errors()[0] else {
+        panic!("{errors}");
+    };
+    assert_eq!(args, "list --all --quiet");
+    // Allow for a busy machine, but not for a second command to use up the limit.
+    assert!(elapsed < limit * 10, "took {elapsed:?}");
+    for pid in std::fs::read_to_string(&pids).unwrap().lines() {
+        // SAFETY: signal 0 only checks whether the process exists.
+        let alive = unsafe { libc::kill(pid.parse().unwrap(), 0) } == 0;
+        assert!(!alive, "{pid} is still running");
+    }
+}
+
+#[test]
+fn a_removal_that_hangs_is_reported() {
+    let timed_out = |command: &str| ProcessInvocationError::TimedOut {
+        program: "container".into(),
+        args: command.into(),
+    };
+    let still_present = || ProcessInvocation::new("container", ["list"]).resource_still_present("");
+    for probe_error in [timed_out("list"), still_present()] {
+        let cause = cause_of_failed_cleanup(probe_error, Some(timed_out("rm")));
+        assert!(matches!(cause, ProcessInvocationError::TimedOut { args, .. } if args == "rm"));
+    }
+    let cause = cause_of_failed_cleanup(still_present(), None);
+    assert!(matches!(
+        cause,
+        ProcessInvocationError::ResourceStillPresent { .. }
+    ));
 }
 
 #[test]

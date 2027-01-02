@@ -106,6 +106,9 @@ const GUEST_IPV6_PROBE_DELAY: std::time::Duration = std::time::Duration::from_mi
 // not prove absence instead of claiming success.
 const RESOURCE_ABSENCE_ATTEMPTS: usize = 30;
 const RESOURCE_ABSENCE_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
+/// How long one attempt to clean up a session may take. It normally takes a few
+/// seconds. A failed attempt keeps the session's record, so it can be repeated.
+const CLEANUP_TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 const GUEST_ENV_FILE_DISPLAY: &str = "<runtime-env-file>";
 // Keep this list in sync with guestRuntimeDirs in flake.nix. The image
 // provides conventional mount targets, and the lifecycle makes them writable
@@ -219,6 +222,8 @@ pub struct AgentVmToolPaths {
     container: PathBuf,
     pf_helper: PathBuf,
     sudo: PathBuf,
+    /// How long one attempt to clean up a session may take.
+    cleanup_time_limit: std::time::Duration,
 }
 
 /// A program and its arguments. The caller can inspect them before choosing
@@ -563,6 +568,10 @@ pub enum ProcessInvocationError {
         args: String,
         source: std::io::Error,
     },
+    /// The time ran out, either before the command started or while it was running. In
+    /// the second case it was killed, but may have done its work first.
+    #[error("{program} {args} did not finish in time")]
+    TimedOut { program: String, args: String },
     #[error("{program} {args} failed with status {status}: {stderr}")]
     Failed {
         program: String,
@@ -1100,7 +1109,15 @@ impl AgentVmToolPaths {
             container: container.into(),
             pf_helper: pf_helper.into(),
             sudo: sudo.into(),
+            cleanup_time_limit: CLEANUP_TIME_LIMIT,
         }
+    }
+
+    /// Don't make a test wait for the whole [`CLEANUP_TIME_LIMIT`].
+    #[cfg(test)]
+    pub(crate) fn with_cleanup_time_limit(mut self, limit: std::time::Duration) -> Self {
+        self.cleanup_time_limit = limit;
+        self
     }
 
     pub fn container(&self) -> &Path {
@@ -1220,7 +1237,20 @@ impl ResourcePresenceProbe {
     }
 
     fn contains_resource(&self) -> Result<bool, ProcessInvocationError> {
-        let output = self.invocation.output()?;
+        self.contains_resource_in(self.invocation.output()?)
+    }
+
+    fn contains_resource_before(
+        &self,
+        deadline: CleanupDeadline,
+    ) -> Result<bool, ProcessInvocationError> {
+        self.contains_resource_in(self.invocation.output_before(deadline)?)
+    }
+
+    fn contains_resource_in(
+        &self,
+        output: std::process::Output,
+    ) -> Result<bool, ProcessInvocationError> {
         if !output.status.success() {
             return Err(self.invocation.failed_from_output(output));
         }
@@ -1385,7 +1415,7 @@ fn run_start_step(
 /// If cleanup fails, preserve the session details and retry. An already
 /// absent VM or network counts as removed.
 pub fn stop_agent_vm_session(plan: &AgentVmSessionStopPlan) -> Result<(), CleanupErrors> {
-    run_stop_plan_cleanup(plan)
+    run_stop_plan_cleanup(plan, CleanupDeadline::after(plan.tools.cleanup_time_limit))
 }
 
 /// Reserve the subnet, boot the VM and mark the session as running. Hold the
@@ -1558,7 +1588,8 @@ fn cleanup_managed_agent_vm_session_unlocked(
     // Capture the container tool before `to_stop_plan` consumes `tools`; the vm
     // placement broker teardown needs it after the agent VM is stopped.
     let container = tools.container().to_path_buf();
-    let agent_result = stop_agent_vm_session(&state.to_stop_plan(tools));
+    let deadline = CleanupDeadline::after(tools.cleanup_time_limit);
+    let agent_result = run_stop_plan_cleanup(&state.to_stop_plan(tools), deadline);
     // A clean agent teardown means the agent VM was proven absent (and its
     // firewall/network cleanup succeeded) — the precondition for removing the shared
     // internal network the broker arm owns. A conservative proxy: if any agent-side
@@ -1584,6 +1615,7 @@ fn cleanup_managed_agent_vm_session_unlocked(
             state.session_id(),
             state.names().network(),
             agent_vm_absent,
+            deadline,
         )
     {
         errors.extend(broker.into_errors());

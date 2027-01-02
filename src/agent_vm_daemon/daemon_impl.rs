@@ -626,7 +626,7 @@ impl AgentVmDaemon {
         }
 
         // For a managed session, revoke broker authority up front — before the
-        // *unbounded* infrastructure teardown and independently of it — by closing
+        // infrastructure teardown, which can take a minute, and independently of it — by closing
         // the audit session (the broker refuses to mint once `closed_at` is set).
         // This is a bounded local write, so even if a container/PF command later
         // hangs the guest is already de-authorised. The in-process broker's graceful
@@ -1001,7 +1001,7 @@ impl AgentVmDaemon {
         audit: &Arc<AuditLog>,
         session_id: SessionId,
     ) -> Result<(), (AgentVmReconcileStage, AgentVmReconcileStageError)> {
-        // Revoke broker authority up front — before the *unbounded* infrastructure
+        // Revoke broker authority up front — before the slow infrastructure
         // teardown, and independently of it. Every persisted session here is a
         // managed agent-VM session; closing its audit row is a bounded local
         // operation that makes the broker refuse to mint (the host broker and any

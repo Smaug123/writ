@@ -101,6 +101,9 @@ impl From<SupervisorError> for CleanGitError {
             },
             SupervisorError::Spawn(source) => CleanGitError::Spawn(source),
             SupervisorError::Wait(source) => CleanGitError::Wait(source),
+            err @ SupervisorError::StillRunning { .. } => {
+                CleanGitError::Wait(std::io::Error::other(err.to_string()))
+            }
             SupervisorError::MissingProcessId => CleanGitError::MissingProcessId,
             SupervisorError::InvalidProcessId(pid) => CleanGitError::InvalidProcessId(pid),
             SupervisorError::KillProcessGroup { pgid, source } => {
