@@ -1481,6 +1481,44 @@ async fn attempts_to_stop_vms_do_not_wait_for_each_other() {
     assert!(state_store.load_all().unwrap().is_empty());
 }
 
+/// However many old VMs are waiting to be cleaned up, an operator can stop any VM at once.
+#[tokio::test]
+async fn a_requested_stop_does_not_wait_for_the_retries() {
+    let dir = tempfile::tempdir().unwrap();
+    let args_log = dir.path().join("args.log");
+    let present_file = dir.path().join("present-vms");
+    let fake_tool = write_fake_vm_present_tool(dir.path(), &args_log, &present_file);
+    let (config, state_store) = daemon_config(dir.path(), &fake_tool);
+    occupy_subnet(&state_store, 252);
+    occupy_subnet(&state_store, 253);
+    let sessions = state_store.load_all().unwrap();
+    let daemon = Arc::new(AgentVmDaemon::new(config));
+    let state = make_state();
+    let all = u32::try_from(MAX_CONCURRENT_CLEANUPS).unwrap();
+    let busy = daemon.cleanup_permits.acquire_many(all).await.unwrap();
+
+    let waiting = sessions[0].session_id();
+    daemon.failed_stops.lock().unwrap().insert(waiting);
+    let mut attempts = HashMap::new();
+    daemon.start_stop_attempts(&state, &mut attempts);
+    // Let the attempt get as far as it can.
+    tokio::task::yield_now().await;
+
+    // Stop the other VM first, then the one that is waiting.
+    for session in sessions.iter().rev() {
+        let stop = daemon.stop_session(&state, session.session_id());
+        tokio::time::timeout(Duration::from_secs(30), stop)
+            .await
+            .expect("the stop should not have to wait")
+            .unwrap();
+    }
+    assert!(!attempts[&waiting].is_finished());
+
+    drop(busy);
+    attempts.remove(&waiting).unwrap().await.unwrap();
+    assert!(daemon.failed_stops.lock().unwrap().is_empty());
+}
+
 /// If the daemon can't take away a VM's access to the broker and can't stop it either, it
 /// must not start.
 #[tokio::test]

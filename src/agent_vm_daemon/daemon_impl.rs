@@ -506,6 +506,9 @@ impl AgentVmDaemon {
                 let daemon = Arc::clone(self);
                 let state = Arc::clone(state);
                 tokio::spawn(async move {
+                    // Wait for this before taking the session's lock, so that an operator can
+                    // still stop the session in the meantime.
+                    let _permit = daemon.background_cleanup_permit().await;
                     match daemon.stop_session(&state, session_id).await {
                         Ok(()) => {
                             tracing::info!(session_id = %session_id, "stopped agent VM at last");
@@ -519,6 +522,16 @@ impl AgentVmDaemon {
                 })
             });
         }
+    }
+
+    /// Wait until fewer than [`MAX_CONCURRENT_CLEANUPS`] old sessions are being cleaned up. A
+    /// stop that somebody asked for, or the end of a run or failed start, doesn't need this.
+    /// A backlog of old sessions must not delay those.
+    async fn background_cleanup_permit(&self) -> tokio::sync::SemaphorePermit<'_> {
+        self.cleanup_permits
+            .acquire()
+            .await
+            .expect("nothing closes this semaphore")
     }
 
     /// Run the blocking VM/firewall/network teardown for `session_id` on a
@@ -537,11 +550,6 @@ impl AgentVmDaemon {
     ) -> Result<Result<(), AgentVmSessionManagerError>, tokio::task::JoinError> {
         let store = self.config.lifecycle.state_store.clone();
         let tools = self.config.lifecycle.tools.clone();
-        let _permit = self
-            .cleanup_permits
-            .acquire()
-            .await
-            .expect("nothing closes this semaphore");
         tokio::task::spawn_blocking(move || {
             cleanup_managed_agent_vm_session(&store, session_id, tools)
         })
@@ -1132,7 +1140,10 @@ impl AgentVmDaemon {
         // the daemon refuses to start while an obligation remains.
         let audit_close = audit.close_session(session_id, UnixMillis::now());
 
-        let cleanup = self.spawn_cleanup_session(session_id).await;
+        let cleanup = {
+            let _permit = self.background_cleanup_permit().await;
+            self.spawn_cleanup_session(session_id).await
+        };
 
         // A teardown failure (a still-live VM) is the more urgent condition, so
         // report it; retain any co-occurring audit-close failure in the log rather

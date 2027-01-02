@@ -208,7 +208,8 @@ pub struct AgentVmDaemon {
     /// Sessions that should have been stopped but couldn't be. Their VMs might still be
     /// running. [`Self::retry_failed_stops`] tries again.
     failed_stops: Arc<std::sync::Mutex<BTreeSet<SessionId>>>,
-    /// Limits how many VMs we clean up at the same time. See [`MAX_CONCURRENT_CLEANUPS`].
+    /// Limits how many old sessions we clean up in the background at the same time. See
+    /// [`MAX_CONCURRENT_CLEANUPS`].
     cleanup_permits: tokio::sync::Semaphore,
     // A dedicated broker VM has no entry in `running`. Keeping its log
     // forwarder here lets us report the session as attached and drain the log
@@ -801,8 +802,9 @@ impl Eq for AgentVmReconcileFailure {}
 /// tick regardless of the number of sessions.
 const NETWORK_HEALTH_PROBE_INTERVAL: Duration = Duration::from_secs(15);
 
-/// How many VMs to clean up at the same time. Each cleanup uses a thread and runs commands,
-/// so clearing a large backlog all at once could starve the rest of the daemon.
+/// How many old sessions to clean up at the same time, at startup or when trying again. Each
+/// cleanup uses a thread and runs commands, so clearing a large backlog all at once could
+/// starve the rest of the daemon.
 const MAX_CONCURRENT_CLEANUPS: usize = 8;
 
 /// How often to try again to stop the sessions that couldn't be stopped before.
