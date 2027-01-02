@@ -446,12 +446,15 @@ impl AgentVmDaemon {
         let session_lock = self.session_lock_handle(session_id).await;
         let _session_guard = session_lock.lock().await;
 
-        let result = self.stop_session_locked(state, session_id, permit).await;
+        let mut slot = None;
+        let result = self
+            .stop_session_locked(state, session_id, permit, &mut slot)
+            .await;
         match result {
             Ok(()) => {
                 self.failed_stops.lock().unwrap().remove(&session_id);
             }
-            Err(_) => self.note_failed_stop(state, session_id, None).await,
+            Err(_) => self.note_failed_stop(state, session_id, slot.take()).await,
         }
 
         drop(_session_guard);
@@ -717,11 +720,15 @@ impl AgentVmDaemon {
         .await
     }
 
+    /// The caller gets the run's slot in `slot` once [`Self::running`] no longer has it. The
+    /// next run can start as soon as the caller gives it up, and may need the subnet that this
+    /// session's state record holds. So keep it until the record has gone.
     async fn stop_session_locked<S: SecretStore + Send + Sync + 'static>(
         &self,
         state: &Arc<BrokerState<S>>,
         session_id: SessionId,
         permit: Option<tokio::sync::SemaphorePermit<'_>>,
+        slot: &mut Option<Arc<crate::server::AgentRunSlot>>,
     ) -> Result<(), AgentVmDaemonError> {
         // A session id can name a run that has been accepted but not started —
         // `StartAgentRun` hands the id back before the VM exists, precisely so
@@ -839,12 +846,12 @@ impl AgentVmDaemon {
         // guest is disconnected, and the runtime-map lock is released before awaiting
         // `shutdown()` so a slow drain cannot block listing or unrelated sessions.
         let running = self.running.lock().await.remove(&session_id);
-        // Keep the slot until the end of this function. The next run can start as
-        // soon as we give it up, and it may need the subnet that this session's
-        // state record still holds.
-        let (http_shutdown, _slot) = match running {
-            Some(RunningAgentVm { session, _slot }) => (session.shutdown().await, Some(_slot)),
-            None => (Ok(()), None),
+        let http_shutdown = match running {
+            Some(RunningAgentVm { session, _slot }) => {
+                *slot = _slot;
+                session.shutdown().await
+            }
+            None => Ok(()),
         };
 
         // If the up-front close failed transiently (e.g. `SQLITE_BUSY` from the live
